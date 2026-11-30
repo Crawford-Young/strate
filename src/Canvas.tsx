@@ -209,12 +209,19 @@ function boundsOf(positions: Positions): Bounds {
   }
 }
 
+/** `boundsOf(positions)` as one comparable value. */
+function boundsKey(positions: Positions): string {
+  const { x, y, width, height } = boundsOf(positions)
+  return `${x},${y},${width},${height}`
+}
+
 /**
  * Frames the graph on framing C (src/framing.ts) at every canvas size, through the returned ref
  * on the flow's root. The first size that has room lands at once; every later one (the console
- * opening or closing, a window resize, a return from Audit) eases there, live. A hidden canvas
- * reports 0x0 and frames nothing; its next real size eases. While `resizing` (a handle drag) the
- * graph holds still, and the drag's end eases once onto the final size.
+ * opening or closing, a window resize, a return from Audit) eases there, live, and so does a
+ * join or a leave that moves the graph's bounds. A hidden canvas reports 0x0 and frames nothing;
+ * its next real size eases. While `resizing` (a handle drag) the graph holds still, and the
+ * drag's end eases once onto the final size and layout.
  *
  * The flow's pan-zoom can come up after the first size: until then `setViewport` does nothing
  * and answers false, so `onInit` (the viewport is ready) lands the first frame at the latest
@@ -266,6 +273,21 @@ function useFraming(positions: Positions | null, resizing: boolean) {
     held.current = null
     ease(frame(size) as Viewport)
   })
+  // The canvas's size now while it has room; null while it is hidden (0x0) or not yet sized.
+  const room = useRef<{ width: number; height: number } | null>(null)
+  // A join or a leave moves the graph's bounds once its new layout lands: ease onto them at the
+  // current size, or hold for a drag like a size change does. A poll that changes no agent or
+  // edge lays nothing out, and a relayout inside the same bounds frames the same: neither moves.
+  const bounds = positions && boundsKey(positions)
+  const framedOn = useRef(bounds)
+  useLayoutEffect(() => {
+    if (bounds === framedOn.current) return
+    framedOn.current = bounds
+    const size = room.current
+    if (size === null) return
+    if (now.current.resizing) held.current = size
+    else ease(frame(size) as Viewport)
+  }, [bounds, ease, frame])
   const observe = useCallback(
     (box: HTMLDivElement) => {
       let last: string | null = null
@@ -277,6 +299,7 @@ function useFraming(positions: Positions | null, resizing: boolean) {
         if (size === last) return
         last = size
         held.current = null
+        room.current = viewport && { width, height }
         if (viewport === null) return
         latest.current = { width, height }
         if (!framed) {

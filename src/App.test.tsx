@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { audit } from '../tests/audit-fixtures'
-import { defaultLayoutOf, dragTo, resetGroups } from '../tests/resizable-mock'
+import { defaultLayoutOf, dragTo, pressHitMargin, resetGroups } from '../tests/resizable-mock'
 import { fitView, resetFlow, setViewport } from '../tests/xyflow-mock'
 import {
   agentTranscript,
@@ -1294,15 +1294,22 @@ describe('audit view', () => {
       expect(fitView).not.toHaveBeenCalled()
     })
 
+    // The library's drag state reaches the app through the handle's `data-separator`, after the
+    // event that changed it: each step lets that land before the next.
+    const step = (fire: () => void) =>
+      act(async () => {
+        fire()
+      })
+
     it('holds still while the handle is dragged and eases once when the pointer is released', async () => {
       render(<App />)
       await screen.findByTestId('flow')
       await resize(800, 600)
-      fireEvent.pointerDown(screen.getByRole('separator'))
+      await step(() => fireEvent.pointerDown(screen.getByRole('separator')))
       await resize(760, 600)
       await resize(700, 600)
       expect(setViewport).toHaveBeenCalledOnce()
-      fireEvent.pointerUp(window)
+      await step(() => fireEvent.pointerUp(window))
       expect(setViewport).toHaveBeenCalledTimes(2)
       expect(duration(1)).toBe(600)
       // The drag is over: sizes follow live again.
@@ -1310,14 +1317,40 @@ describe('audit view', () => {
       expect(setViewport).toHaveBeenCalledTimes(3)
     })
 
+    it('holds for a drag the library takes from its hit margin, off the separator itself', async () => {
+      render(<App />)
+      await screen.findByTestId('flow')
+      await resize(800, 600)
+      // The pointerdown lands on the canvas panel beside the line; the separator never sees it.
+      await step(() => pressHitMargin('canvas'))
+      await resize(760, 600)
+      await resize(700, 600)
+      expect(setViewport).toHaveBeenCalledOnce()
+      await step(() => fireEvent.pointerUp(window))
+      expect(setViewport).toHaveBeenCalledTimes(2)
+      expect(duration(1)).toBe(600)
+      await resize(650, 600)
+      expect(setViewport).toHaveBeenCalledTimes(3)
+    })
+
+    it('does not hold for a focused handle, as for keyboard resizing', async () => {
+      render(<App />)
+      await screen.findByTestId('flow')
+      await resize(800, 600)
+      await step(() => fireEvent.focus(screen.getByRole('separator')))
+      expect(screen.getByRole('separator')).toHaveAttribute('data-separator', 'focus')
+      await resize(760, 600)
+      expect(setViewport).toHaveBeenCalledTimes(2)
+    })
+
     it('ends a handle drag on pointercancel too', async () => {
       render(<App />)
       await screen.findByTestId('flow')
       await resize(800, 600)
-      fireEvent.pointerDown(screen.getByRole('separator'))
+      await step(() => fireEvent.pointerDown(screen.getByRole('separator')))
       await resize(700, 600)
       expect(setViewport).toHaveBeenCalledOnce()
-      fireEvent.pointerCancel(window)
+      await step(() => fireEvent.pointerCancel(window))
       expect(setViewport).toHaveBeenCalledTimes(2)
     })
 
@@ -1325,11 +1358,11 @@ describe('audit view', () => {
       render(<App />)
       await screen.findByTestId('flow')
       await resize(800, 600)
-      fireEvent.pointerDown(screen.getByRole('separator'))
+      await step(() => fireEvent.pointerDown(screen.getByRole('separator')))
       await resize(760, 600)
       await resize(700, 600)
       expect(setViewport).toHaveBeenCalledOnce()
-      fireEvent.blur(window)
+      await step(() => fireEvent.blur(window))
       expect(setViewport).toHaveBeenCalledTimes(2)
       expect(duration(1)).toBe(600)
       // The hold is over: sizes follow live again.

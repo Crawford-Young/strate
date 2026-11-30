@@ -70,22 +70,20 @@ export function LiveShell({ hidden, auditButtonRef, onOpenAudit }: LiveShellProp
     setSelection((s) => (s.agent === agent ? s : { ...s, agent, link: keepLink ? s.link : null }))
   const panels = usePanels()
   const canvasRef = useRef<HTMLElement>(null)
-  // A pointer drag of the panel handle, from its pointerdown to the pointer's release anywhere:
-  // the canvas holds the graph still until it ends. Keyboard resizing is no drag.
+  // A pointer drag of the panel handle, as the panel library has it: the handle reads
+  // `data-separator="active"` from a pointerdown the library takes (on the line or in the hit
+  // margin beside it, where the pointerdown lands on a panel) until the release, a pointercancel
+  // or the window's blur. The canvas holds the graph still meanwhile. Keyboard resizing is no drag.
+  const handleRef = useRef<HTMLDivElement>(null)
   const [resizing, setResizing] = useState(false)
   useEffect(() => {
-    if (!resizing) return
-    const end = () => setResizing(false)
-    window.addEventListener('pointerup', end)
-    window.addEventListener('pointercancel', end)
-    // The panel library ends a drag on blur too (an Alt-Tab mid-drag).
-    window.addEventListener('blur', end)
-    return () => {
-      window.removeEventListener('blur', end)
-      window.removeEventListener('pointerup', end)
-      window.removeEventListener('pointercancel', end)
-    }
-  }, [resizing])
+    const handle = handleRef.current as HTMLDivElement
+    const observer = new MutationObserver(() =>
+      setResizing(handle.getAttribute('data-separator') === 'active'),
+    )
+    observer.observe(handle, { attributeFilter: ['data-separator'] })
+    return () => observer.disconnect()
+  }, [])
 
   const [storeStatus, sessions, waits] =
     overview && 'value' in overview ? overview.value : [null, [], []]
@@ -198,7 +196,7 @@ export function LiveShell({ hidden, auditButtonRef, onOpenAudit }: LiveShellProp
             />
           </main>
         </ResizablePanel>
-        <ResizableHandle onPointerDown={() => setResizing(true)} />
+        <ResizableHandle elementRef={handleRef} />
         <ResizablePanel
           id="console"
           panelRef={panels.refs.console}

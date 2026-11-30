@@ -1,14 +1,25 @@
 // A stand-in for the library's resizable panels. happy-dom has no layout, so
 // the real group never measures and never reports a layout. This one keeps a
 // layout per group, applies `resize`/`collapse` to it and reports every change
-// through `onLayoutChanged`, as the real group does after an imperative call.
-import type { PanelImperativeHandle, ResizablePanelGroupProps } from '@crawfordyoung/ui'
+// through `onLayoutChanged`, as the real group does after an imperative call. Its handle
+// renders the library's drag state as `data-separator`, which happy-dom cannot reach by
+// hit-testing: `pressHitMargin` stands in for a drag taken beside the line.
+import type {
+  PanelImperativeHandle,
+  ResizableHandleProps,
+  ResizablePanelGroupProps,
+} from '@crawfordyoung/ui'
+import { screen } from '@testing-library/react'
 import {
   createContext,
   type ComponentProps,
   useContext,
+  useEffect,
   useImperativeHandle,
   useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
   type ReactNode,
   type Ref,
 } from 'react'
@@ -44,6 +55,7 @@ export function defaultLayoutOf(groupId: string): Layout {
 
 export function resetGroups() {
   groups.clear()
+  interaction = 'inactive'
 }
 
 export function ResizablePanelGroup({
@@ -107,7 +119,73 @@ export function ResizablePanel({
   )
 }
 
-/** Forwards its props, as the library handle does to the real separator (pointer handlers included). */
-export function ResizableHandle(props: ComponentProps<'div'>) {
-  return <div role="separator" {...props} />
+/**
+ * The library's one pointer-interaction state (module-level there too): `active` from a
+ * pointerdown it accepts, anywhere in a separator's hit region, until the pointer's release,
+ * a pointercancel or the window's blur.
+ */
+let interaction: 'inactive' | 'active' = 'inactive'
+const watchers = new Set<() => void>()
+function interact(next: typeof interaction) {
+  interaction = next
+  for (const watcher of watchers) watcher()
+}
+const watch = (watcher: () => void) => {
+  watchers.add(watcher)
+  return () => {
+    watchers.delete(watcher)
+  }
+}
+
+/**
+ * A pointerdown in the library's hit margin beside the 1 px line: it lands on the neighbouring
+ * panel (`panelId`), never on the separator, and the library still takes it as a drag.
+ */
+export function pressHitMargin(panelId: string) {
+  screen
+    .getByTestId(`panel-${panelId}`)
+    .dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))
+  interact('active')
+}
+
+/**
+ * Forwards its props, as the library handle does to the real separator, and renders the
+ * separator's `data-separator` the way the library does: `active` while a drag it accepted is
+ * on, else `focus` while focused (keyboard resizing is no drag), else `inactive`.
+ */
+export function ResizableHandle({ elementRef, ...props }: ResizableHandleProps) {
+  const state = useSyncExternalStore(watch, () => interaction)
+  const [focused, setFocused] = useState(false)
+  const element = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const handle = element.current as HTMLDivElement
+    const press = () => interact('active')
+    const end = () => interact('inactive')
+    // Like the library, only the window's own blur (an Alt-Tab mid-drag) ends a drag.
+    const blur = (e: Event) => {
+      if (e.target === e.currentTarget) end()
+    }
+    handle.addEventListener('pointerdown', press)
+    window.addEventListener('pointerup', end)
+    window.addEventListener('pointercancel', end)
+    window.addEventListener('blur', blur)
+    return () => {
+      handle.removeEventListener('pointerdown', press)
+      window.removeEventListener('pointerup', end)
+      window.removeEventListener('pointercancel', end)
+      window.removeEventListener('blur', blur)
+    }
+  }, [])
+  // `elementRef` gets the separator element, as the library's does.
+  useImperativeHandle(elementRef, () => element.current as HTMLDivElement)
+  return (
+    <div
+      role="separator"
+      {...(props as ComponentProps<'div'>)}
+      ref={element}
+      data-separator={state === 'active' ? 'active' : focused ? 'focus' : 'inactive'}
+      onFocus={() => setFocused(true)}
+      onBlur={() => setFocused(false)}
+    />
+  )
 }
