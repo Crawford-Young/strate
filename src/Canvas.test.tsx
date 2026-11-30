@@ -717,9 +717,12 @@ describe('framing and re-fit', () => {
         }
       }
     })
-  /** The graph's box as drawn: every node's top-left corner plus the node footprint. */
+  /** The graph's box as drawn: every staying node's top-left corner plus the node footprint. */
   const drawnBounds = () => {
-    const nodes = screen.getAllByTestId(/^node-\d+$/).map((n) => ({
+    const staying = screen
+      .getAllByTestId(/^node-\d+$/)
+      .filter((n) => !n.classList.contains('agent-node-leave'))
+    const nodes = staying.map((n) => ({
       x: Number(n.dataset.x),
       y: Number(n.dataset.y),
     }))
@@ -911,6 +914,124 @@ describe('framing and re-fit', () => {
     await resize(800, 600)
     expect(setViewport).toHaveBeenCalledOnce()
     expect(hidden()).toBe(false)
+  })
+
+  describe('on a join or a leave', () => {
+    // A late subagent under the orchestrator widens the tier below it.
+    const grown: LiveGraph = {
+      ...tiered,
+      agents: [...tiered.agents, agent({ id: 5, parent: 1, name: 'late' })],
+      edges: [...tiered.edges, dispatch(1, 5)],
+    }
+    // The helper on the bottom tier leaves, so the graph gets shorter.
+    const shrunk: LiveGraph = {
+      ...tiered,
+      agents: tiered.agents.filter((a) => a.id !== 4),
+      edges: tiered.edges.filter((e) => e.child !== 4),
+    }
+    const call = (n: number) => setViewport.mock.calls[n] as Parameters<typeof setViewport>
+
+    it('eases onto framing C of the grown graph when an agent joins', async () => {
+      const { rerender } = await drawn()
+      await resize(800, 600)
+      const before = framed(800, 600)
+      rerender(view({ graph: grown }))
+      await screen.findByTestId('node-5')
+      expect(setViewport).toHaveBeenCalledTimes(2)
+      const [viewport, options] = call(1)
+      expect(viewport).toEqual(framed(800, 600))
+      expect(viewport).not.toEqual(before)
+      expect(options?.duration).toBe(600)
+      expect(options?.ease).toBeTypeOf('function')
+    })
+
+    it('eases onto framing C of what stays when an agent leaves', async () => {
+      const { rerender } = await drawn()
+      await resize(800, 600)
+      const before = framed(800, 600)
+      rerender(view({ graph: shrunk }))
+      await vi.waitFor(() => expect(setViewport).toHaveBeenCalledTimes(2))
+      const [viewport, options] = call(1)
+      expect(viewport).toEqual(framed(800, 600))
+      expect(viewport).not.toEqual(before)
+      expect(options?.duration).toBe(600)
+    })
+
+    it('jumps there under reduced motion', async () => {
+      motion.reduced = true
+      const { rerender } = await drawn()
+      await resize(800, 600)
+      rerender(view({ graph: grown }))
+      await screen.findByTestId('node-5')
+      expect(setViewport).toHaveBeenCalledTimes(2)
+      const [viewport, options] = call(1)
+      expect(viewport).toEqual(framed(800, 600))
+      expect(options?.duration).toBe(0)
+    })
+
+    it('holds a join during a handle drag, then eases once onto the final size', async () => {
+      const { rerender } = await drawn()
+      await resize(800, 600)
+      rerender(view({ resizing: true }))
+      await resize(900, 600)
+      rerender(view({ graph: grown, resizing: true }))
+      await screen.findByTestId('node-5')
+      expect(setViewport).toHaveBeenCalledOnce()
+      rerender(view({ graph: grown, resizing: false }))
+      expect(setViewport).toHaveBeenCalledTimes(2)
+      const [viewport, options] = call(1)
+      expect(viewport).toEqual(framed(900, 600))
+      expect(options?.duration).toBe(600)
+    })
+
+    it('holds a join during a drag that changed no size, then eases once', async () => {
+      const { rerender } = await drawn()
+      await resize(800, 600)
+      rerender(view({ resizing: true }))
+      rerender(view({ graph: grown, resizing: true }))
+      await screen.findByTestId('node-5')
+      expect(setViewport).toHaveBeenCalledOnce()
+      rerender(view({ graph: grown, resizing: false }))
+      expect(setViewport).toHaveBeenCalledTimes(2)
+      expect(call(1)[0]).toEqual(framed(800, 600))
+    })
+
+    it('frames nothing on a poll that changes nothing, or only states and names', async () => {
+      const { rerender } = await drawn()
+      await resize(800, 600)
+      // A fresh read of the same graph: new objects, same agents and edges.
+      rerender(view({ graph: { ...tiered, agents: tiered.agents.map((a) => ({ ...a })) } }))
+      await act(async () => {})
+      rerender(view({ graph: { ...allAt(tiered, 'idle'), runMs: 5000 } }))
+      await act(async () => {})
+      rerender(
+        view({ graph: { ...tiered, agents: tiered.agents.map((a) => ({ ...a, name: 'x' })) } }),
+      )
+      await act(async () => {})
+      expect(setViewport).toHaveBeenCalledOnce()
+    })
+
+    it('frames nothing for a join while the canvas is hidden, and eases on its next real size', async () => {
+      const { rerender } = await drawn()
+      await resize(800, 600)
+      await resize(0, 0)
+      rerender(view({ graph: grown }))
+      await screen.findByTestId('node-5')
+      expect(setViewport).toHaveBeenCalledOnce()
+      await resize(800, 600)
+      expect(setViewport).toHaveBeenCalledTimes(2)
+      expect(call(1)[0]).toEqual(framed(800, 600))
+    })
+
+    it('lands a graph that grew before its first size on that first size, once', async () => {
+      const { rerender } = await drawn()
+      rerender(view({ graph: grown }))
+      await screen.findByTestId('node-5')
+      expect(setViewport).not.toHaveBeenCalled()
+      await resize(800, 600)
+      expect(setViewport).toHaveBeenCalledOnce()
+      expect(call(0)[0]).toEqual(framed(800, 600))
+    })
   })
 
   it('stops watching the canvas once the graph goes', async () => {
