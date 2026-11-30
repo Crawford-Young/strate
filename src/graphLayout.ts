@@ -4,9 +4,9 @@
 import type { ElkNode } from 'elkjs/lib/elk-api'
 import type { LiveGraph } from './api'
 
-/** A node card's footprint (the card is `w-48`). */
-export const NODE_WIDTH = 192
-export const NODE_HEIGHT = 80
+/** A node card's footprint (the card is `w-[232px]`). */
+export const NODE_WIDTH = 232
+export const NODE_HEIGHT = 106
 /** Space between neighbouring cards in a tier. */
 export const NODE_GAP = 24
 

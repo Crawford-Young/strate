@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { audit } from '../tests/audit-fixtures'
 import { defaultLayoutOf, dragTo, resetGroups } from '../tests/resizable-mock'
-import { fitView, resetFlow } from '../tests/xyflow-mock'
+import { fitView, resetFlow, setViewport } from '../tests/xyflow-mock'
 import {
   agentTranscript,
   auditRollup,
@@ -19,7 +19,6 @@ import {
   type Workstream,
 } from './api'
 import { App } from './App'
-import { REFIT_MS } from './Canvas'
 import { PREFS_KEY } from './layout'
 import { scrollBoxes, unpositioned } from '../tests/scroll-boxes'
 
@@ -109,6 +108,8 @@ function agent(over: Partial<GraphAgent> & Pick<GraphAgent, 'id'>): GraphAgent {
     chargeKey: null,
     chargeSource: 'unlinked',
     links: [],
+    cwd: null,
+    gitBranch: null,
     ...over,
   }
 }
@@ -129,6 +130,8 @@ const shellGraph: LiveGraph = {
       name: 'strate-17',
       lane: 'interactive',
       links: [10],
+      cwd: '/work/demo-app',
+      gitBranch: 'main',
       model: 'claude-opus-5-5',
       costUsd: 0.3,
       contextPct: 41.6,
@@ -1245,20 +1248,8 @@ describe('audit view', () => {
     expect(localStorage.getItem(PREFS_KEY)).toBe(before)
   })
 
-  it('re-fits the graph on return from Audit, but not while the canvas is hidden', async () => {
+  describe('canvas framing', () => {
     const observed = new Set<{ callback: ResizeObserverCallback; target: Element }>()
-    vi.stubGlobal(
-      'ResizeObserver',
-      class {
-        constructor(private callback: ResizeObserverCallback) {}
-        observe(target: Element) {
-          observed.add({ callback: this.callback, target })
-        }
-        disconnect() {
-          observed.clear()
-        }
-      },
-    )
     // What a real observer reports for the canvas box: a size, or 0x0 once Audit hides it.
     const resize = (width: number, height: number) =>
       act(() => {
@@ -1267,23 +1258,84 @@ describe('audit view', () => {
           callback([entry], {} as ResizeObserver)
         }
       })
-    const settle = () => act(() => vi.advanceTimersByTimeAsync(REFIT_MS))
-    render(<App />)
-    await screen.findByTestId('flow')
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    // The first size is the one the flow fit on its first draw.
-    await resize(800, 600)
-    await settle()
-    expect(fitView).not.toHaveBeenCalled()
-    openAudit()
-    await resize(0, 0)
-    await settle()
-    expect(fitView).not.toHaveBeenCalled()
-    back()
-    await resize(800, 600)
-    await settle()
-    expect(fitView).toHaveBeenCalledOnce()
-    expect(fitView).toHaveBeenCalledWith({ maxZoom: 1 })
+    const duration = (call: number) =>
+      (setViewport.mock.calls[call] as Parameters<typeof setViewport>)[1]?.duration
+
+    beforeEach(() => {
+      observed.clear()
+      vi.stubGlobal(
+        'ResizeObserver',
+        class {
+          constructor(private callback: ResizeObserverCallback) {}
+          observe(target: Element) {
+            observed.add({ callback: this.callback, target })
+          }
+          disconnect() {
+            observed.clear()
+          }
+        },
+      )
+    })
+
+    it('eases onto the framing on return from Audit, but not while the canvas is hidden', async () => {
+      render(<App />)
+      await screen.findByTestId('flow')
+      // The first size frames the first draw, with no animation.
+      await resize(800, 600)
+      expect(setViewport).toHaveBeenCalledOnce()
+      expect(duration(0) ?? 0).toBe(0)
+      openAudit()
+      await resize(0, 0)
+      expect(setViewport).toHaveBeenCalledOnce()
+      back()
+      await resize(800, 600)
+      expect(setViewport).toHaveBeenCalledTimes(2)
+      expect(duration(1)).toBe(600)
+      expect(fitView).not.toHaveBeenCalled()
+    })
+
+    it('holds still while the handle is dragged and eases once when the pointer is released', async () => {
+      render(<App />)
+      await screen.findByTestId('flow')
+      await resize(800, 600)
+      fireEvent.pointerDown(screen.getByRole('separator'))
+      await resize(760, 600)
+      await resize(700, 600)
+      expect(setViewport).toHaveBeenCalledOnce()
+      fireEvent.pointerUp(window)
+      expect(setViewport).toHaveBeenCalledTimes(2)
+      expect(duration(1)).toBe(600)
+      // The drag is over: sizes follow live again.
+      await resize(650, 600)
+      expect(setViewport).toHaveBeenCalledTimes(3)
+    })
+
+    it('ends a handle drag on pointercancel too', async () => {
+      render(<App />)
+      await screen.findByTestId('flow')
+      await resize(800, 600)
+      fireEvent.pointerDown(screen.getByRole('separator'))
+      await resize(700, 600)
+      expect(setViewport).toHaveBeenCalledOnce()
+      fireEvent.pointerCancel(window)
+      expect(setViewport).toHaveBeenCalledTimes(2)
+    })
+
+    it('ends a handle drag on window blur too, with one eased re-fit', async () => {
+      render(<App />)
+      await screen.findByTestId('flow')
+      await resize(800, 600)
+      fireEvent.pointerDown(screen.getByRole('separator'))
+      await resize(760, 600)
+      await resize(700, 600)
+      expect(setViewport).toHaveBeenCalledOnce()
+      fireEvent.blur(window)
+      expect(setViewport).toHaveBeenCalledTimes(2)
+      expect(duration(1)).toBe(600)
+      // The hold is over: sizes follow live again.
+      await resize(650, 600)
+      expect(setViewport).toHaveBeenCalledTimes(3)
+    })
   })
 })
 

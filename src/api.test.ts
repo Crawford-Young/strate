@@ -77,6 +77,8 @@ describe('commands', () => {
           chargeKey: 'issue_strate-109',
           chargeSource: 'name',
           links: [1],
+          cwd: '/work/demo-app/.worktrees/demo-12-search',
+          gitBranch: 'feat/12-search',
         },
       ],
       edges: [{ kind: 'launch', parent: 1, child: 2 }],

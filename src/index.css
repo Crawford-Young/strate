@@ -16,3 +16,129 @@ body {
   height: 100%;
   overflow: hidden;
 }
+
+/* A working agent's dot breathes; a needs-you card carries a soft warning glow that pulses. */
+@keyframes agent-breathe {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.8);
+  }
+}
+
+@keyframes agent-glow {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+.agent-dot-breathe {
+  animation: agent-breathe 2s ease-in-out infinite;
+}
+
+/* The glow lives on a pseudo-element, so the card's own box-shadow stays with its selection and
+   focus rings. */
+.agent-card-glow {
+  position: relative;
+}
+
+.agent-card-glow::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: 0 0 12px 2px rgb(var(--warning) / 0.4);
+  animation: agent-glow 3s ease-in-out infinite;
+}
+
+/* Reduced motion stops the movement; the static glow stays so the state still reads. */
+@media (prefers-reduced-motion: reduce) {
+  .agent-dot-breathe,
+  .agent-card-glow::after {
+    animation: none;
+  }
+}
+
+/* The canvas's motion (Canvas.tsx). The edge into a working agent is dotted and its dots flow
+   parent to child: the dash offset falls by one dash period (`0 8`) per cycle. */
+@keyframes agent-edge-flow {
+  to {
+    stroke-dashoffset: -8;
+  }
+}
+
+.agent-edge-flow .react-flow__edge-path {
+  animation: agent-edge-flow 500ms linear infinite;
+}
+
+/* A node wrapper is placed by an inline `transform`, so the join and leave tweens scale the card
+   inside it through this property instead: the wrapper keeps its place, and its edge handles
+   (measured off the wrapper) never scale. */
+@property --agent-node-scale {
+  syntax: '<transform-function>';
+  inherits: true;
+  initial-value: scale(1);
+}
+
+.agent-node {
+  /* A staying node glides to its new place. */
+  transition: transform 600ms cubic-bezier(0.25, 1, 0.5, 1);
+}
+
+.agent-node > [data-agent] {
+  transform: var(--agent-node-scale);
+}
+
+@keyframes agent-node-join {
+  from {
+    opacity: 0;
+    --agent-node-scale: scale(0.92);
+  }
+}
+
+@keyframes agent-node-leave {
+  to {
+    opacity: 0;
+    --agent-node-scale: scale(0.92);
+  }
+}
+
+.agent-node-join {
+  animation: agent-node-join 600ms cubic-bezier(0.25, 1, 0.5, 1);
+}
+
+.agent-node-leave {
+  /* Held at its end until the canvas drops the node; inert (Canvas.tsx sets `inert` too). */
+  animation: agent-node-leave 600ms cubic-bezier(0.25, 1, 0.5, 1) forwards;
+  pointer-events: none;
+}
+
+.react-flow__background {
+  /* The dot grid fades toward the canvas edges. Static, so reduced motion keeps it. */
+  mask-image: radial-gradient(ellipse closest-side at center, #000 55%, transparent 100%);
+}
+
+/* Reduced motion: no flow, join, leave or glide; the edge dots stay, still. */
+@media (prefers-reduced-motion: reduce) {
+  .agent-edge-flow .react-flow__edge-path {
+    animation: none;
+  }
+
+  .agent-node-join,
+  .agent-node-leave {
+    animation: none;
+  }
+
+  .agent-node {
+    transition: none;
+  }
+}

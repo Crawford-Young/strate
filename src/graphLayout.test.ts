@@ -37,6 +37,8 @@ function agent(id: number, parent: number | null = null): GraphAgent {
     chargeKey: null,
     chargeSource: 'unlinked',
     links: [],
+    cwd: null,
+    gitBranch: null,
   }
 }
 
@@ -167,6 +169,16 @@ describe('layoutGraph', () => {
   it('drops edges to agents that are not in the graph', async () => {
     const { positions } = await layoutGraph(elk, graph([agent(1)], [dispatch(1, 2)]))
     expect([...positions.keys()]).toEqual([1])
+  })
+
+  it('uses the 232 x 106 chips card as its footprint', async () => {
+    expect(NODE_WIDTH).toBe(232)
+    expect(NODE_HEIGHT).toBe(106)
+    const fake: ElkLike = { layout: vi.fn(async (g) => g) }
+    await layoutGraph(fake, graph([agent(1)], []))
+    expect(vi.mocked(fake.layout).mock.calls[0]?.[0].children).toEqual([
+      { id: '1', width: 232, height: 106 },
+    ])
   })
 
   it('asks ELK for a layered, top-down layout of fixed-size nodes', async () => {

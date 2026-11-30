@@ -5,6 +5,7 @@
 import type { PanelImperativeHandle, ResizablePanelGroupProps } from '@crawfordyoung/ui'
 import {
   createContext,
+  type ComponentProps,
   useContext,
   useImperativeHandle,
   useLayoutEffect,
@@ -106,6 +107,7 @@ export function ResizablePanel({
   )
 }
 
-export function ResizableHandle() {
-  return <div role="separator" />
+/** Forwards its props, as the library handle does to the real separator (pointer handlers included). */
+export function ResizableHandle(props: ComponentProps<'div'>) {
+  return <div role="separator" {...props} />
 }

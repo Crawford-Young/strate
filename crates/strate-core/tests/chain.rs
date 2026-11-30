@@ -731,3 +731,53 @@ fn an_earlier_links_subagent_wait_ends_with_its_link() {
     ingest_link(&mut store, U2);
     assert_eq!(waits(&db)[1], (U2.into(), None, next + 70_000, None));
 }
+
+/// d (cwd, empty branch) spawned the running unit pu, whose latest link u2
+/// has a cwd and a branch; u1, its earlier link, has neither.
+const CWD_BRANCH: &str = "
+    INSERT INTO sessions (session_id, path, started_at, process_root) VALUES
+        ('d', '/p/d.jsonl', '2026-10-02T09:00:00.000Z', 'd'),
+        ('u1', '/p/u1.jsonl', '2026-10-02T10:00:00.000Z', 'pu'),
+        ('u2', '/p/u2.jsonl', '2026-10-02T11:00:00.000Z', 'pu');
+    INSERT INTO agents (id, session_id, agent_id, kind, cwd, git_branch) VALUES
+        (1, 'd', NULL, 'orchestrator', '/work/demo-app', ''),
+        (2, 'u1', NULL, 'orchestrator', NULL, NULL),
+        (3, 'u2', NULL, 'orchestrator', '/work/demo-app/.worktrees/demo-12-search', 'feat/12-search');
+    INSERT INTO edges (kind, parent, child, tool_use_id) VALUES
+        ('message', 1, 2, NULL), ('message', 1, 3, NULL);
+";
+
+#[test]
+fn the_live_graph_carries_each_drawn_agents_cwd_and_git_branch() {
+    let t = Temp::new("cwd-branch");
+    let db = synthetic(&t, CWD_BRANCH);
+    background(&t, "u1", "running");
+    let g = views::live_graph(&db, 1).expect("query").expect("graph");
+    let got: Vec<(i64, Option<&str>, Option<&str>)> = g
+        .agents
+        .iter()
+        .map(|a| (a.id, a.cwd.as_deref(), a.git_branch.as_deref()))
+        .collect();
+    // An empty branch reads as none; the unit draws as its latest link.
+    assert_eq!(
+        got,
+        [
+            (1, Some("/work/demo-app"), None),
+            (
+                3,
+                Some("/work/demo-app/.worktrees/demo-12-search"),
+                Some("feat/12-search")
+            ),
+        ]
+    );
+}
+
+#[test]
+fn the_live_graph_serialises_cwd_and_git_branch_camel_cased() {
+    let t = Temp::new("cwd-branch-json");
+    let db = synthetic(&t, CWD_BRANCH);
+    let g = views::live_graph(&db, 1).expect("query").expect("graph");
+    let json = serde_json::to_value(&g.agents[0]).expect("json");
+    assert_eq!(json["cwd"], "/work/demo-app");
+    assert!(json["gitBranch"].is_null(), "{json}");
+}
