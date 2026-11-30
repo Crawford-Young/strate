@@ -222,6 +222,12 @@ pub struct GraphAgent {
     /// its `/clear` chain, itself included, in start order: an earlier
     /// link's row id names this node (#133). Empty on a worker.
     pub links: Vec<i64>,
+    /// The working path the agent runs in (`agents.cwd`); `None` when
+    /// unrecorded or empty.
+    pub cwd: Option<String>,
+    /// The git branch it works on (`agents.git_branch`); `None` when
+    /// unrecorded or empty.
+    pub git_branch: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -892,7 +898,8 @@ fn session_agents(
                   WHERE e.session_id = a.session_id AND e.agent_id = a.agent_id
                     AND e.type IN ('user', 'assistant'))
              END,
-             a.session_id, a.role, l.lane
+             a.session_id, a.role, l.lane,
+             NULLIF(a.cwd, ''), NULLIF(a.git_branch, '')
          FROM agents AS a JOIN agent_lanes AS l ON l.agent = a.id
          WHERE a.session_id = ?1
          ORDER BY a.agent_id IS NOT NULL, a.id"
@@ -945,6 +952,8 @@ fn session_agents(
                 charge_key: None,
                 charge_source: ChargeSource::Unlinked,
                 links: Vec::new(),
+                cwd: r.get(20)?,
+                git_branch: r.get(21)?,
             },
             edge,
         ))
@@ -2305,6 +2314,8 @@ mod tests {
             charge_key: Some("issue_strate-109".into()),
             charge_source: ChargeSource::Parent,
             links: vec![1],
+            cwd: Some("/work/demo".into()),
+            git_branch: None,
         };
         assert_eq!(
             serde_json::to_value(agent.state).expect("json"),
@@ -2323,7 +2334,9 @@ mod tests {
                 "contextPct",
                 "contextTokens",
                 "costUsd",
+                "cwd",
                 "description",
+                "gitBranch",
                 "id",
                 "kind",
                 "lane",

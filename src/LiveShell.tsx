@@ -15,7 +15,7 @@ import {
   Tabs,
 } from '@crawfordyoung/ui'
 import { X } from 'lucide-react'
-import { useRef, useState, type RefObject } from 'react'
+import { useEffect, useRef, useState, type RefObject } from 'react'
 import { liveGraph, needsYou, status, workstreams, type GraphAgent, type Workstream } from './api'
 import { Canvas, agentName } from './Canvas'
 import { AgentTranscript } from './Console'
@@ -70,6 +70,22 @@ export function LiveShell({ hidden, auditButtonRef, onOpenAudit }: LiveShellProp
     setSelection((s) => (s.agent === agent ? s : { ...s, agent, link: keepLink ? s.link : null }))
   const panels = usePanels()
   const canvasRef = useRef<HTMLElement>(null)
+  // A pointer drag of the panel handle, from its pointerdown to the pointer's release anywhere:
+  // the canvas holds the graph still until it ends. Keyboard resizing is no drag.
+  const [resizing, setResizing] = useState(false)
+  useEffect(() => {
+    if (!resizing) return
+    const end = () => setResizing(false)
+    window.addEventListener('pointerup', end)
+    window.addEventListener('pointercancel', end)
+    // The panel library ends a drag on blur too (an Alt-Tab mid-drag).
+    window.addEventListener('blur', end)
+    return () => {
+      window.removeEventListener('blur', end)
+      window.removeEventListener('pointerup', end)
+      window.removeEventListener('pointercancel', end)
+    }
+  }, [resizing])
 
   const [storeStatus, sessions, waits] =
     overview && 'value' in overview ? overview.value : [null, [], []]
@@ -178,10 +194,11 @@ export function LiveShell({ hidden, auditButtonRef, onOpenAudit }: LiveShellProp
               graph={graph}
               selected={agentId}
               onSelect={selectAgent}
+              resizing={resizing}
             />
           </main>
         </ResizablePanel>
-        <ResizableHandle />
+        <ResizableHandle onPointerDown={() => setResizing(true)} />
         <ResizablePanel
           id="console"
           panelRef={panels.refs.console}

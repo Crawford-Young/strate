@@ -2,12 +2,12 @@
 // every running agent beneath it, across lanes and at any depth, laid out by ELK and drawn by
 // React Flow. Selecting a node opens its transcript in the console.
 import {
-  AgentNodeCard,
-  AgentNodeCharge,
   BorderTrace,
   Button,
   EmptyState,
+  MOTION,
   TabsContent,
+  useReducedMotionSafe,
 } from '@crawfordyoung/ui'
 import {
   Background,
@@ -25,14 +25,31 @@ import {
 } from '@xyflow/react'
 import '@xyflow/react/dist/base.css'
 import { Minus, Plus } from 'lucide-react'
-import { useCallback, useState, type CSSProperties } from 'react'
-import type { GraphAgent, LiveGraph, Status, Workstream } from './api'
-import { STATE_LABEL, laneLabel, money, nodeState, sessionLine } from './format'
-import { NODE_HEIGHT, NODE_WIDTH, drawnEdges } from './graphLayout'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react'
+import type { GraphAgent, GraphEdge, LiveGraph, Status, Workstream } from './api'
+import { AgentCard } from './AgentCard'
+import { sessionLine } from './format'
+import {
+  EASE_OUT,
+  MAX_ZOOM,
+  MIN_ZOOM,
+  REFIT_DURATION_MS,
+  frameC,
+  type Bounds,
+  type Viewport,
+} from './framing'
+import { NODE_HEIGHT, NODE_WIDTH, drawnEdges, type Point, type Positions } from './graphLayout'
 import { useClock } from './hooks'
 import { useGraphLayout } from './useGraphLayout'
 
-export const agentName = (a: GraphAgent) => a.name ?? a.agentType ?? a.kind
+export { agentName } from './AgentCard'
 
 interface CanvasProps {
   error: string | null
@@ -42,9 +59,19 @@ interface CanvasProps {
   graph: LiveGraph | null | undefined
   selected: number | null
   onSelect: (agent: number) => void
+  /** A panel handle is being dragged: the graph holds still until the drag ends. */
+  resizing?: boolean
 }
 
-export function Canvas({ error, status, active, graph, selected, onSelect }: CanvasProps) {
+export function Canvas({
+  error,
+  status,
+  active,
+  graph,
+  selected,
+  onSelect,
+  resizing = false,
+}: CanvasProps) {
   // Outlives tab switches, so a session's count goes on while another tab shows.
   const [firstSeen] = useState(() => new Map<string, FirstSeen>())
   if (error !== null) return <EmptyState message={`Couldn't read the store: ${error}`} />
@@ -70,7 +97,7 @@ export function Canvas({ error, status, active, graph, selected, onSelect }: Can
       {graph && (
         // One flow per tab and session: another one lays out and fits fresh.
         <ReactFlowProvider key={`${active.id}:${graph.sessionId}`}>
-          <GraphView graph={graph} selected={selected} onSelect={onSelect} />
+          <GraphView graph={graph} selected={selected} onSelect={onSelect} resizing={resizing} />
         </ReactFlowProvider>
       )}
     </TabsContent>
@@ -80,21 +107,33 @@ export function Canvas({ error, status, active, graph, selected, onSelect }: Can
 type AgentNodeData = {
   agent: GraphAgent
   selected: boolean
+  /** Set on a node whose agent left: called with its id once its fade-out ends. */
+  onGone?: (id: string) => void
 }
 
 type AgentFlowNode = Node<AgentNodeData, 'agent'>
 
+/** How long a node takes to fade in on joining, or out on leaving (`.agent-node-*` in index.css). */
+const TWEEN_MS = MOTION.hero
+
 /**
- * A library node card, with hidden handles for the edges to meet it. The card
+ * The node card, with hidden handles for the edges to meet it. The card
  * is the tab stop; a card that takes focus off-screen is centred, since the
  * flow resets any scroll the browser does to reveal it.
  */
 function AgentNode({
-  data: { agent: a, selected },
+  id,
+  data: { agent: a, selected, onGone },
   positionAbsoluteX,
   positionAbsoluteY,
 }: NodeProps<AgentFlowNode>) {
   const { setCenter, getZoom, flowToScreenPosition } = useReactFlow()
+  // A departed node stays drawn through its fade, then goes.
+  useEffect(() => {
+    if (!onGone) return
+    const timer = setTimeout(() => onGone(id), TWEEN_MS)
+    return () => clearTimeout(timer)
+  }, [id, onGone])
   const reveal = (card: HTMLElement) => {
     // From the flow's own transform: mid-focus, the card's DOM box reflects the
     // browser's reveal scroll, which the flow is about to undo.
@@ -119,21 +158,7 @@ function AgentNode({
   return (
     <>
       <Handle type="target" position={Position.Top} isConnectable={false} className="opacity-0" />
-      <AgentNodeCard
-        className="w-48"
-        name={a.role ?? agentName(a)}
-        state={nodeState(a.state)}
-        lane={laneLabel(a.lane)}
-        charge={<AgentNodeCharge chargeKey={a.chargeKey} source={a.chargeSource} />}
-        cost={money(a.costUsd)}
-        stateLabel={STATE_LABEL[a.state]}
-        context={a.contextPct ?? undefined}
-        contextLabel={a.contextPct === null ? undefined : `${Math.round(a.contextPct)}%`}
-        selected={selected}
-        title={a.description ?? undefined}
-        data-agent={a.id}
-        onFocus={(e) => reveal(e.currentTarget)}
-      />
+      <AgentCard agent={a} selected={selected} onFocus={(e) => reveal(e.currentTarget)} />
       <Handle
         type="source"
         position={Position.Bottom}
@@ -155,14 +180,158 @@ const EDGE_STYLES: ReadonlyMap<string, CSSProperties> = new Map<string, CSSPrope
   // reads as the stronger link.
   ['directs', { ...EDGE_STYLE, stroke: 'rgb(var(--muted-foreground))' }],
 ])
-const FIT_VIEW_OPTIONS = { maxZoom: 1 }
-/** How long the canvas size holds still before the graph re-fits: a handle drag fits once, at its end. */
-export const REFIT_MS = 150
+/** A drawn edge, parent to child, as the flow's step edge. */
+const edgeOf = (e: GraphEdge) => ({
+  id: `${e.kind}:${e.parent}>${e.child}`,
+  source: String(e.parent),
+  target: String(e.child),
+  type: 'step',
+})
+
+/** An edge into a working agent: dots (zero-length dashes, round caps) that flow down it. */
+const FLOW_STYLE: CSSProperties = { strokeDasharray: '0 8', strokeLinecap: 'round' }
+
+/** A departed node, fading: out of the pointer's and the keyboard's reach. */
+const LEAVING_STYLE: CSSProperties = { pointerEvents: 'none' }
+const LEAVING_ATTRS = { inert: true }
+
+/** The graph's box in flow coordinates: every node's top-left corner plus the node footprint. */
+function boundsOf(positions: Positions): Bounds {
+  const xs = [...positions.values()].map((p) => p.x)
+  const ys = [...positions.values()].map((p) => p.y)
+  const x = Math.min(...xs)
+  const y = Math.min(...ys)
+  return {
+    x,
+    y,
+    width: Math.max(...xs) + NODE_WIDTH - x,
+    height: Math.max(...ys) + NODE_HEIGHT - y,
+  }
+}
+
+/**
+ * Frames the graph on framing C (src/framing.ts) at every canvas size, through the returned ref
+ * on the flow's root. The first size that has room lands at once; every later one (the console
+ * opening or closing, a window resize, a return from Audit) eases there, live. A hidden canvas
+ * reports 0x0 and frames nothing; its next real size eases. While `resizing` (a handle drag) the
+ * graph holds still, and the drag's end eases once onto the final size.
+ *
+ * The flow's pan-zoom can come up after the first size: until then `setViewport` does nothing
+ * and answers false, so `onInit` (the viewport is ready) lands the first frame at the latest
+ * size instead. `shown` stays false until a first frame has landed, so nothing paints off it.
+ */
+function useFraming(positions: Positions | null, resizing: boolean) {
+  const flow = useReactFlow()
+  const reduced = useReducedMotionSafe()
+  const now = useRef({ positions, resizing, reduced })
+  useLayoutEffect(() => {
+    now.current = { positions, resizing, reduced }
+  })
+  // The size a drag held back, to ease onto when it ends.
+  const held = useRef<{ width: number; height: number } | null>(null)
+  // The latest size with room, for `onInit` to land the first frame on if it has not landed.
+  const latest = useRef<{ width: number; height: number } | null>(null)
+  const [shown, setShown] = useState(false)
+  const landed = useRef(false)
+  const frame = useCallback(
+    (size: { width: number; height: number }) =>
+      frameC(boundsOf(now.current.positions as Positions), size),
+    [],
+  )
+  /** Sets `viewport` at once, as the first frame; the flow shows once one lands. */
+  const land = useCallback(
+    (viewport: Viewport) =>
+      void flow.setViewport(viewport).then((done) => {
+        if (!done) return
+        landed.current = true
+        setShown(true)
+      }),
+    [flow],
+  )
+  const onInit = useCallback(() => {
+    if (landed.current || latest.current === null) return
+    land(frame(latest.current) as Viewport)
+  }, [land, frame])
+  const ease = useCallback(
+    (viewport: Viewport) =>
+      void flow.setViewport(viewport, {
+        duration: now.current.reduced ? 0 : REFIT_DURATION_MS,
+        ease: EASE_OUT,
+      }),
+    [flow],
+  )
+  useLayoutEffect(() => {
+    const size = held.current
+    if (resizing || size === null) return
+    held.current = null
+    ease(frame(size) as Viewport)
+  })
+  const observe = useCallback(
+    (box: HTMLDivElement) => {
+      let last: string | null = null
+      let framed = false
+      const observer = new ResizeObserver(([entry]) => {
+        const { width, height } = (entry as ResizeObserverEntry).contentRect
+        const viewport = frame({ width, height })
+        const size = viewport && `${width}x${height}`
+        if (size === last) return
+        last = size
+        held.current = null
+        if (viewport === null) return
+        latest.current = { width, height }
+        if (!framed) {
+          framed = true
+          land(viewport)
+        } else if (now.current.resizing) held.current = { width, height }
+        else ease(viewport)
+      })
+      observer.observe(box)
+      return () => observer.disconnect()
+    },
+    [land, ease, frame],
+  )
+  return { observe, onInit, shown }
+}
+
+/** What the canvas last drew, kept so a departed agent can fade where it stood. */
+interface Drawn {
+  graph: LiveGraph
+  positions: Positions
+  /** The agents of the first draw: they never fade in. */
+  first: ReadonlySet<number>
+  /** Agents that left, at their last position, while they fade out. */
+  gone: ReadonlyMap<number, { agent: GraphAgent; position: Point }>
+}
+
+/** `drawn` moved on to `graph` at `positions`: its departed agents fade, unless motion is reduced. */
+function advance(
+  drawn: Drawn | null,
+  graph: LiveGraph,
+  positions: Positions,
+  reduced: boolean,
+): Drawn {
+  const ids = new Set(graph.agents.map((a) => a.id))
+  const left =
+    reduced || drawn === null
+      ? []
+      : drawn.graph.agents.flatMap((agent) => {
+          const position = drawn.positions.get(agent.id)
+          return !ids.has(agent.id) && position ? [[agent.id, { agent, position }] as const] : []
+        })
+  return {
+    graph,
+    positions,
+    first: drawn?.first ?? ids,
+    // An agent drawn again is no longer leaving.
+    gone: new Map([...(drawn?.gone ?? []), ...left].filter(([id]) => !ids.has(id))),
+  }
+}
 
 interface GraphViewProps {
   graph: LiveGraph
   selected: number | null
   onSelect: (agent: number) => void
+  resizing: boolean
 }
 
 /**
@@ -171,9 +340,11 @@ interface GraphViewProps {
  * reported through `onNodesChange`; without it the flow re-hides the node
  * and drops its edges on every render.
  */
-function GraphView({ graph, selected, onSelect }: GraphViewProps) {
+function GraphView({ graph, selected, onSelect, resizing }: GraphViewProps) {
   const { positions, error } = useGraphLayout(graph)
   const [measured, setMeasured] = useState<ReadonlyMap<string, Dimensions>>(new Map())
+  const [drawn, setDrawn] = useState<Drawn | null>(null)
+  const reduced = useReducedMotionSafe()
   const flow = useReactFlow()
   const onNodesChange = useCallback((changes: NodeChange<AgentFlowNode>[]) => {
     const sizes = changes.flatMap((c) =>
@@ -181,32 +352,14 @@ function GraphView({ graph, selected, onSelect }: GraphViewProps) {
     )
     if (sizes.length > 0) setMeasured((m) => new Map([...m, ...sizes]))
   }, [])
-  // The flow fits once, on its first draw; this re-fits on every later canvas size: the console
-  // opening or closing, a handle drag, a window resize, a return from Audit. A hidden canvas
-  // reports 0x0 and fits nothing; its next real size fits.
-  const refitOnResize = useCallback(
-    (box: HTMLDivElement) => {
-      let last: string | null | undefined
-      let timer: ReturnType<typeof setTimeout> | undefined
-      const observer = new ResizeObserver(([entry]) => {
-        const { width, height } = (entry as ResizeObserverEntry).contentRect
-        const size = width > 0 && height > 0 ? `${width}x${height}` : null
-        if (size === last) return
-        const first = last === undefined
-        last = size
-        clearTimeout(timer)
-        if (!first && size !== null) {
-          timer = setTimeout(() => void flow.fitView(FIT_VIEW_OPTIONS), REFIT_MS)
-        }
-      })
-      observer.observe(box)
-      return () => {
-        observer.disconnect()
-        clearTimeout(timer)
-      }
-    },
-    [flow],
+  const drop = useCallback(
+    (id: string) =>
+      setDrawn(
+        (d) => d && { ...d, gone: new Map([...d.gone].filter(([gone]) => gone !== Number(id))) },
+      ),
+    [],
   )
+  const { observe, onInit, shown } = useFraming(positions, resizing)
   const onNodeClick = useCallback(
     (_: unknown, node: AgentFlowNode) => onSelect(Number(node.id)),
     [onSelect],
@@ -222,34 +375,56 @@ function GraphView({ graph, selected, onSelect }: GraphViewProps) {
       )
     )
   }
-  // While a relayout runs, nodes that joined wait for their position.
-  const nodes: AgentFlowNode[] = graph.agents.flatMap((agent) => {
-    const position = positions.get(agent.id)
-    return position
-      ? [
-          {
-            id: String(agent.id),
-            type: 'agent' as const,
-            position,
-            measured: measured.get(String(agent.id)),
-            data: { agent, selected: agent.id === selected },
-          },
-        ]
-      : []
-  })
+  const current =
+    drawn !== null && drawn.graph === graph && drawn.positions === positions
+      ? drawn
+      : advance(drawn, graph, positions, reduced)
+  if (current !== drawn) setDrawn(current)
+  // While a relayout runs, nodes that joined wait for their position. A node that joins after
+  // the first draw fades in; one that stays glides to a new position (index.css).
+  const nodes: AgentFlowNode[] = [
+    ...graph.agents.flatMap((agent) => {
+      const position = positions.get(agent.id)
+      return position
+        ? [
+            {
+              id: String(agent.id),
+              type: 'agent' as const,
+              position,
+              measured: measured.get(String(agent.id)),
+              className: current.first.has(agent.id) ? 'agent-node' : 'agent-node agent-node-join',
+              data: { agent, selected: agent.id === selected },
+            },
+          ]
+        : []
+    }),
+    ...[...current.gone.values()].map(({ agent, position }) => ({
+      id: String(agent.id),
+      type: 'agent' as const,
+      position,
+      measured: measured.get(String(agent.id)),
+      className: 'agent-node agent-node-leave',
+      style: LEAVING_STYLE,
+      domAttributes: LEAVING_ATTRS,
+      data: { agent, selected: agent.id === selected, onGone: drop },
+    })),
+  ]
+  const working = new Set(graph.agents.filter((a) => a.state === 'working').map((a) => a.id))
   const edges: Edge[] = drawnEdges(graph)
     .filter((e) => positions.has(e.parent) && positions.has(e.child))
-    .map((e) => ({
-      id: `${e.kind}:${e.parent}>${e.child}`,
-      source: String(e.parent),
-      target: String(e.child),
-      type: 'step',
-      style: EDGE_STYLES.get(e.kind) ?? EDGE_STYLE,
-    }))
+    .map((e) => {
+      const style = EDGE_STYLES.get(e.kind) ?? EDGE_STYLE
+      // The edge into a working agent flows, parent to child (index.css); its dots stay under
+      // reduced motion, still.
+      return working.has(e.child)
+        ? { ...edgeOf(e), className: 'agent-edge-flow', style: { ...style, ...FLOW_STYLE } }
+        : { ...edgeOf(e), style }
+    })
   return (
     <>
       <ReactFlow
-        ref={refitOnResize}
+        ref={observe}
+        onInit={onInit}
         nodes={nodes}
         edges={edges}
         nodeTypes={nodeTypes}
@@ -258,10 +433,9 @@ function GraphView({ graph, selected, onSelect }: GraphViewProps) {
         // card's click (or Enter) bubbles up to it.
         onNodeClick={onNodeClick}
         colorMode="dark"
-        fitView
-        fitViewOptions={FIT_VIEW_OPTIONS}
-        minZoom={0.3}
-        maxZoom={2}
+        // No `fitView`: the framing is ours (useFraming), so the first draw lands on it directly.
+        minZoom={MIN_ZOOM}
+        maxZoom={MAX_ZOOM}
         nodesDraggable={false}
         nodesConnectable={false}
         nodesFocusable={false}
@@ -270,7 +444,8 @@ function GraphView({ graph, selected, onSelect }: GraphViewProps) {
         deleteKeyCode={null}
         // The default (Space) swallows Space app-wide.
         panActivationKeyCode={null}
-        className="bg-transparent"
+        // Hidden (still laid out and measured) until the first frame lands: no paint off framing C.
+        className={shown ? 'bg-transparent' : 'bg-transparent invisible'}
       >
         <Background
           variant={BackgroundVariant.Dots}

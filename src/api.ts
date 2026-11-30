@@ -105,6 +105,10 @@ export interface GraphAgent {
    * included, in start order: an earlier link's id names this node. Empty on a worker.
    */
   links: number[]
+  /** The working path it runs in; null when unrecorded. */
+  cwd: string | null
+  /** The git branch it works on; null when unrecorded. */
+  gitBranch: string | null
 }
 
 /**

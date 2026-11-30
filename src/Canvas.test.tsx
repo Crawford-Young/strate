@@ -3,18 +3,34 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import type { ElkNode } from 'elkjs/lib/elk-api'
 import ELK from 'elkjs/lib/elk.bundled.js'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { centerCalls, fitView, flowProps, resetFlow, zoomCalls } from '../tests/xyflow-mock'
+import {
+  centerCalls,
+  fitView,
+  flowProps,
+  initFlow,
+  resetFlow,
+  setViewport,
+  zoomCalls,
+} from '../tests/xyflow-mock'
 import type { GraphAgent, GraphEdge, LiveGraph, Workstream } from './api'
-import { Canvas, REFIT_MS } from './Canvas'
+import { Canvas } from './Canvas'
+import { frameC } from './framing'
 import { NODE_HEIGHT, NODE_WIDTH } from './graphLayout'
 
 const layout = vi.hoisted(() => vi.fn<(graph: ElkNode) => Promise<ElkNode>>())
+/** What `useReducedMotionSafe()` answers; a real one reads the OS setting, which a test cannot flip. */
+const motion = vi.hoisted(() => ({ reduced: false }))
 
 vi.mock('./elk', () => ({ elk: () => ({ layout }) }))
 
 vi.mock('@xyflow/react', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@xyflow/react')>()),
   ...(await import('../tests/xyflow-mock')),
+}))
+
+vi.mock('@crawfordyoung/ui', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@crawfordyoung/ui')>()),
+  useReducedMotionSafe: () => motion.reduced,
 }))
 
 const real = new ELK()
@@ -63,6 +79,8 @@ function agent(over: Partial<GraphAgent> & Pick<GraphAgent, 'id'>): GraphAgent {
     chargeKey: null,
     chargeSource: 'unlinked',
     links: [],
+    cwd: null,
+    gitBranch: null,
     ...over,
   }
 }
@@ -86,14 +104,27 @@ const tiered: LiveGraph = {
   edges: [dispatch(1, 2), { kind: 'teammate', parent: 1, child: 3 }, dispatch(2, 4)],
 }
 
+/** `g` with every agent at `state`: a working child's edge flows, so the static-edge tests settle them. */
+const allAt = (g: LiveGraph, state: GraphAgent['state']): LiveGraph => ({
+  ...g,
+  agents: g.agents.map((a) => ({ ...a, state })),
+})
+
 interface Props {
   graph?: LiveGraph | null
   active?: Workstream
   selected?: number | null
   onSelect?: (id: number) => void
+  resizing?: boolean
 }
 
-function view({ graph = tiered, active = ws(1), selected = null, onSelect = () => {} }: Props) {
+function view({
+  graph = tiered,
+  active = ws(1),
+  selected = null,
+  onSelect = () => {},
+  resizing,
+}: Props) {
   return (
     <Tabs value={String(active.id)}>
       <Canvas
@@ -103,6 +134,7 @@ function view({ graph = tiered, active = ws(1), selected = null, onSelect = () =
         graph={graph}
         selected={selected}
         onSelect={onSelect}
+        resizing={resizing}
       />
     </Tabs>
   )
@@ -117,6 +149,7 @@ const chip = (card: HTMLElement) =>
   card.querySelector('[data-slot="meta"] [data-slot="charge"]') as HTMLElement
 
 beforeEach(() => {
+  motion.reduced = false
   resetFlow()
   layout.mockReset().mockImplementation((g) => real.layout(g))
 })
@@ -132,7 +165,7 @@ describe('live graph', () => {
   })
 
   it('draws dispatch edges solid and teammate edges dashed, in the muted colour', async () => {
-    render(view({}))
+    render(view({ graph: allAt(tiered, 'idle') }))
     await screen.findByTestId('flow')
     const solid = screen.getByTestId('edge-1-2')
     const dashed = screen.getByTestId('edge-1-3')
@@ -152,7 +185,7 @@ describe('live graph', () => {
       ],
       edges: [...tiered.edges, { kind: 'directs', parent: 1, child: 5 }, dispatch(5, 6)],
     }
-    render(view({ graph: directed }))
+    render(view({ graph: allAt(directed, 'idle') }))
     await screen.findByTestId('flow')
     const directs = screen.getByTestId('edge-1-5')
     expect(directs.dataset.dash).toBeUndefined()
@@ -168,7 +201,7 @@ describe('live graph', () => {
       agents: [...tiered.agents, agent({ id: 5, kind: 'orchestrator', parent: 1, lane: 'cloud' })],
       edges: [...tiered.edges, { kind: 'launch', parent: 1, child: 5 }],
     }
-    render(view({ graph: launched }))
+    render(view({ graph: allAt(launched, 'idle') }))
     await screen.findByTestId('flow')
     const edge = screen.getByTestId('edge-1-5')
     expect(edge.dataset.dash).toBeUndefined()
@@ -187,11 +220,12 @@ describe('live graph', () => {
     expect(handles.getByTestId('handle-source')).toHaveAttribute('data-connectable', 'false')
   })
 
-  it('draws dark, fits the first layout, and puts the dots on the panning surface', async () => {
+  it('draws dark, frames the first layout itself, and puts the dots on the panning surface', async () => {
     render(view({}))
     await screen.findByTestId('flow')
     expect(flowProps().colorMode).toBe('dark')
-    expect(flowProps().fitView).toBe(true)
+    // The framing is ours: the flow's own fit-on-first-draw would pass through the wrong frame.
+    expect(flowProps().fitView).toBeFalsy()
     // Space must stay a normal key everywhere else in the app.
     expect(flowProps().panActivationKeyCode).toBeNull()
     const dots = screen.getByTestId('background')
@@ -219,6 +253,20 @@ describe('node cards', () => {
     expect(card('mate')).toHaveAttribute('aria-pressed', 'true')
     expect(card('builder')).toHaveAttribute('aria-pressed', 'false')
     expect(card('builder')).toHaveAttribute('data-agent', '2')
+  })
+
+  it('draws each node as the chips card, with its path and branch', async () => {
+    const graph: LiveGraph = {
+      ...tiered,
+      agents: [agent({ id: 2, name: 'builder', cwd: '/work/demo-app/src', gitBranch: 'feat/x' })],
+      edges: [],
+    }
+    render(view({ graph }))
+    await screen.findByTestId('flow')
+    const node = card('builder')
+    expect(node).toHaveClass('w-[232px]')
+    expect(node.querySelector('[data-slot="path-leaf"]')).toHaveTextContent('src')
+    expect(node.querySelector('[data-slot="branch-chip"]')).toHaveAttribute('title', 'feat/x')
   })
 
   it('shows role, charge chip, lane, state, $ and context % on a node', async () => {
@@ -657,7 +705,7 @@ describe('layout', () => {
   })
 })
 
-describe('re-fit on resize', () => {
+describe('framing and re-fit', () => {
   let observers: { callback: ResizeObserverCallback; targets: Set<Element> }[] = []
   /** Every observed element reports `width` x `height`, as a real observer would on a resize. */
   const resize = (width: number, height: number) =>
@@ -669,13 +717,26 @@ describe('re-fit on resize', () => {
         }
       }
     })
-  const settle = (ms = REFIT_MS) => act(() => vi.advanceTimersByTimeAsync(ms))
+  /** The graph's box as drawn: every node's top-left corner plus the node footprint. */
+  const drawnBounds = () => {
+    const nodes = screen.getAllByTestId(/^node-\d+$/).map((n) => ({
+      x: Number(n.dataset.x),
+      y: Number(n.dataset.y),
+    }))
+    const left = Math.min(...nodes.map((n) => n.x))
+    const top = Math.min(...nodes.map((n) => n.y))
+    return {
+      x: left,
+      y: top,
+      width: Math.max(...nodes.map((n) => n.x)) + NODE_WIDTH - left,
+      height: Math.max(...nodes.map((n) => n.y)) + NODE_HEIGHT - top,
+    }
+  }
+  const framed = (width: number, height: number) => frameC(drawnBounds(), { width, height })
 
-  /** The graph drawn, then fake timers for the fit delay. */
-  async function drawn() {
-    const rendered = render(view({}))
+  async function drawn(props: Props = {}) {
+    const rendered = render(view(props))
     await screen.findByTestId('flow')
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     return rendered
   }
 
@@ -706,55 +767,266 @@ describe('re-fit on resize', () => {
     vi.unstubAllGlobals()
   })
 
-  it('fits the graph to a new canvas size once the size settles', async () => {
+  it('lands the first draw on framing C, with no animation and no flow fit', async () => {
     await drawn()
-    // The first size is the one the flow already fit on its first draw.
+    expect(setViewport).not.toHaveBeenCalled()
     await resize(800, 600)
-    await settle()
+    expect(setViewport).toHaveBeenCalledOnce()
+    const [viewport, options] = setViewport.mock.calls[0] as Parameters<typeof setViewport>
+    expect(viewport).toEqual(framed(800, 600))
+    expect(options?.duration ?? 0).toBe(0)
     expect(fitView).not.toHaveBeenCalled()
-    // A handle drag: many sizes, one fit at the last.
+  })
+
+  it('eases every later size onto framing C at once, over 600 ms, ease-out, with no settle wait', async () => {
+    await drawn()
+    await resize(800, 600)
     await resize(900, 600)
-    await resize(1000, 600)
-    await settle(REFIT_MS - 1)
+    expect(setViewport).toHaveBeenCalledTimes(2)
+    await resize(1000, 640)
+    expect(setViewport).toHaveBeenCalledTimes(3)
+    const [viewport, options] = setViewport.mock.calls[2] as Parameters<typeof setViewport>
+    expect(viewport).toEqual(framed(1000, 640))
+    expect(options?.duration).toBe(600)
+    const ease = options?.ease as (t: number) => number
+    expect(ease(0)).toBeCloseTo(0, 6)
+    expect(ease(1)).toBeCloseTo(1, 6)
+    expect(ease(0.5)).toBeGreaterThan(0.5)
     expect(fitView).not.toHaveBeenCalled()
-    await settle(1)
-    expect(fitView).toHaveBeenCalledOnce()
-    expect(fitView).toHaveBeenCalledWith({ maxZoom: 1 })
     // The same size again is no change.
+    await resize(1000, 640)
+    expect(setViewport).toHaveBeenCalledTimes(3)
+  })
+
+  it('skips the hidden 0x0 size and eases onto the next real one, as on return from Audit', async () => {
+    await drawn()
+    await resize(800, 600)
+    await resize(0, 0)
+    expect(setViewport).toHaveBeenCalledOnce()
+    await resize(800, 600)
+    expect(setViewport).toHaveBeenCalledTimes(2)
+    expect((setViewport.mock.calls[1] as Parameters<typeof setViewport>)[1]?.duration).toBe(600)
+  })
+
+  it('frames a graph first drawn while hidden on its first real size', async () => {
+    await drawn()
+    await resize(0, 0)
+    expect(setViewport).not.toHaveBeenCalled()
+    await resize(800, 600)
+    expect(setViewport).toHaveBeenCalledOnce()
+    expect((setViewport.mock.calls[0] as Parameters<typeof setViewport>)[0]).toEqual(
+      framed(800, 600),
+    )
+  })
+
+  it('holds the graph still during a handle drag, then eases once onto the final size', async () => {
+    const { rerender } = await drawn()
+    await resize(800, 600)
+    expect(setViewport).toHaveBeenCalledOnce()
+    rerender(view({ resizing: true }))
+    await resize(900, 600)
     await resize(1000, 600)
-    await settle()
-    expect(fitView).toHaveBeenCalledOnce()
+    expect(setViewport).toHaveBeenCalledOnce()
+    rerender(view({ resizing: false }))
+    expect(setViewport).toHaveBeenCalledTimes(2)
+    const [viewport, options] = setViewport.mock.calls[1] as Parameters<typeof setViewport>
+    expect(viewport).toEqual(framed(1000, 600))
+    expect(options?.duration).toBe(600)
   })
 
-  it('skips the hidden 0x0 size and fits on the next one, as on return from Audit', async () => {
+  it('re-fits live on a size change when no drag is on, as for keyboard resizing', async () => {
+    const { rerender } = await drawn({ resizing: false })
+    await resize(800, 600)
+    rerender(view({ resizing: false }))
+    await resize(850, 600)
+    expect(setViewport).toHaveBeenCalledTimes(2)
+  })
+
+  it('re-fits in no time under reduced motion, and still lands the first draw', async () => {
+    motion.reduced = true
     await drawn()
     await resize(800, 600)
     await resize(900, 600)
-    // Audit opens before that fit lands: nothing fits a hidden canvas.
-    await resize(0, 0)
-    await settle()
-    expect(fitView).not.toHaveBeenCalled()
-    await resize(900, 600)
-    await settle()
-    expect(fitView).toHaveBeenCalledOnce()
+    expect(setViewport).toHaveBeenCalledTimes(2)
+    const [viewport, options] = setViewport.mock.calls[1] as Parameters<typeof setViewport>
+    expect(viewport).toEqual(framed(900, 600))
+    expect(options?.duration).toBe(0)
   })
 
-  it('fits on the first size of a graph first drawn while hidden', async () => {
+  const hidden = () => (flowProps().className ?? '').split(/\s+/).includes('invisible')
+
+  it('keeps the flow hidden until its first frame lands, then shows it', async () => {
     await drawn()
+    expect(hidden()).toBe(true)
     await resize(0, 0)
+    expect(hidden()).toBe(true)
     await resize(800, 600)
-    await settle()
-    expect(fitView).toHaveBeenCalledOnce()
+    expect(hidden()).toBe(false)
   })
 
-  it('stops watching, and drops a pending fit, once the graph goes', async () => {
+  it('lands the first frame from onInit when the flow was not ready for it, at the latest size', async () => {
+    // With no pan-zoom yet, the real setViewport does nothing and answers false.
+    setViewport.mockResolvedValueOnce(false).mockResolvedValueOnce(false)
+    await drawn()
+    await resize(800, 600)
+    await resize(900, 600)
+    expect(setViewport).toHaveBeenCalledTimes(2)
+    expect(hidden()).toBe(true)
+    await act(async () => {
+      initFlow()
+    })
+    expect(setViewport).toHaveBeenCalledTimes(3)
+    const [viewport, options] = setViewport.mock.calls[2] as Parameters<typeof setViewport>
+    expect(viewport).toEqual(framed(900, 600))
+    expect(options?.duration ?? 0).toBe(0)
+    expect(hidden()).toBe(false)
+  })
+
+  it('stays hidden when the frame onInit re-applies does not land either', async () => {
+    setViewport.mockResolvedValueOnce(false).mockResolvedValueOnce(false)
+    await drawn()
+    await resize(800, 600)
+    await act(async () => {
+      initFlow()
+    })
+    expect(setViewport).toHaveBeenCalledTimes(2)
+    expect(hidden()).toBe(true)
+  })
+
+  it('re-applies nothing from onInit once the first frame has landed', async () => {
+    await drawn()
+    await resize(800, 600)
+    await act(async () => {
+      initFlow()
+    })
+    expect(setViewport).toHaveBeenCalledOnce()
+  })
+
+  it('frames nothing from onInit before the canvas has a size, and lands the first real one', async () => {
+    await drawn()
+    await act(async () => {
+      initFlow()
+    })
+    expect(setViewport).not.toHaveBeenCalled()
+    await resize(800, 600)
+    expect(setViewport).toHaveBeenCalledOnce()
+    expect(hidden()).toBe(false)
+  })
+
+  it('stops watching the canvas once the graph goes', async () => {
     const { unmount } = await drawn()
     await resize(800, 600)
-    await resize(900, 600)
     unmount()
-    await settle()
-    expect(fitView).not.toHaveBeenCalled()
     expect(observers.every((o) => o.targets.size === 0)).toBe(true)
+  })
+})
+
+describe('join and leave', () => {
+  const grown: LiveGraph = {
+    ...tiered,
+    agents: [...tiered.agents, agent({ id: 5, parent: 1, name: 'late' })],
+    edges: [...tiered.edges, dispatch(1, 5)],
+  }
+  const shrunk: LiveGraph = {
+    ...tiered,
+    agents: tiered.agents.filter((a) => a.id !== 4),
+    edges: tiered.edges.filter((e) => e.child !== 4),
+  }
+
+  afterEach(() => vi.useRealTimers())
+
+  it('gives every node of the first draw the node class and no join or leave marker', async () => {
+    render(view({}))
+    await screen.findByTestId('flow')
+    for (const id of [1, 2, 3, 4]) {
+      expect(node(id)).toHaveClass('agent-node')
+      expect(node(id)).not.toHaveClass('agent-node-join')
+      expect(node(id)).not.toHaveClass('agent-node-leave')
+      expect(node(id)).not.toHaveAttribute('inert')
+    }
+  })
+
+  it('marks a node that joins after the first draw, and only that node', async () => {
+    const { rerender } = render(view({}))
+    await screen.findByTestId('flow')
+    rerender(view({ graph: grown }))
+    const joined = await screen.findByTestId('node-5')
+    expect(joined).toHaveClass('agent-node', 'agent-node-join')
+    for (const id of [1, 2, 3, 4]) expect(node(id)).not.toHaveClass('agent-node-join')
+  })
+
+  it('keeps a departed node drawn, fading and inert, for the 600 ms tween, then drops it', async () => {
+    const { rerender } = render(view({}))
+    await screen.findByTestId('flow')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    rerender(view({ graph: shrunk }))
+    await act(() => vi.advanceTimersByTimeAsync(100))
+    expect(node(4)).toHaveClass('agent-node-leave')
+    expect(node(4)).toHaveAttribute('inert')
+    expect(node(4).style.pointerEvents).toBe('none')
+    expect(node(2)).not.toHaveClass('agent-node-leave')
+    await act(() => vi.advanceTimersByTimeAsync(400))
+    expect(screen.queryByTestId('node-4')).toBeInTheDocument()
+    await act(() => vi.advanceTimersByTimeAsync(200))
+    expect(screen.queryByTestId('node-4')).not.toBeInTheDocument()
+    expect(node(2)).toBeInTheDocument()
+  })
+
+  it('clears the leave timer when the canvas unmounts mid-tween', async () => {
+    const { rerender, unmount } = render(view({}))
+    await screen.findByTestId('flow')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    rerender(view({ graph: shrunk }))
+    await act(() => vi.advanceTimersByTimeAsync(100))
+    expect(vi.getTimerCount()).toBeGreaterThan(0)
+    unmount()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('drops a departed node at once under reduced motion', async () => {
+    motion.reduced = true
+    const { rerender } = render(view({}))
+    await screen.findByTestId('flow')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    rerender(view({ graph: shrunk }))
+    await act(() => vi.advanceTimersByTimeAsync(100))
+    expect(screen.queryByTestId('node-4')).not.toBeInTheDocument()
+  })
+})
+
+describe('edge flow', () => {
+  // 1 -> 2 working, 1 -> 3 teammate idle, 2 -> 4 done.
+  const mixed: LiveGraph = {
+    ...tiered,
+    agents: tiered.agents.map((a) => ({
+      ...a,
+      state: a.id === 2 ? ('working' as const) : a.id === 3 ? ('idle' as const) : ('done' as const),
+    })),
+  }
+
+  it('draws the edge into a working child dotted, round-capped and flowing; others as before', async () => {
+    render(view({ graph: mixed }))
+    await screen.findByTestId('flow')
+    const flowing = screen.getByTestId('edge-1-2')
+    expect(flowing).toHaveClass('agent-edge-flow')
+    expect(flowing.dataset.dash).toBeTruthy()
+    expect(flowing.dataset.linecap).toBe('round')
+    expect(flowing.dataset.stroke).toBe('rgb(var(--muted-foreground) / 0.5)')
+    const teammate = screen.getByTestId('edge-1-3')
+    expect(teammate).not.toHaveClass('agent-edge-flow')
+    expect(teammate.dataset.dash).toBe('6 4')
+    expect(teammate.dataset.linecap).toBeUndefined()
+    const done = screen.getByTestId('edge-2-4')
+    expect(done).not.toHaveClass('agent-edge-flow')
+    expect(done.dataset.dash).toBeUndefined()
+    expect(done.dataset.linecap).toBeUndefined()
+  })
+
+  it('keeps the edge dotted under reduced motion; the stillness is the stylesheet', async () => {
+    motion.reduced = true
+    render(view({ graph: mixed }))
+    await screen.findByTestId('flow')
+    expect(screen.getByTestId('edge-1-2').dataset.dash).toBeTruthy()
   })
 })
 

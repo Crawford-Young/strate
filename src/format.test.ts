@@ -25,6 +25,8 @@ function agent(costUsd: number | null): GraphAgent {
     chargeKey: null,
     chargeSource: 'unlinked',
     links: [],
+    cwd: null,
+    gitBranch: null,
   }
 }
 

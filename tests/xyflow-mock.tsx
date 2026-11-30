@@ -22,8 +22,17 @@ export const centerCalls: { x: number; y: number; zoom?: number }[] = []
 /** Every `fitView` call, as the flow's own re-fit would make it. */
 export const fitView = vi.fn<(options?: unknown) => Promise<boolean>>(() => Promise.resolve(true))
 
+/** Every `setViewport` call: the viewport asked for and the options (duration, ease) it came with. */
+export const setViewport = vi.fn<
+  (
+    viewport: { x: number; y: number; zoom: number },
+    options?: { duration?: number; ease?: (t: number) => number },
+  ) => Promise<boolean>
+>(() => Promise.resolve(true))
+
 export function resetFlow() {
   fitView.mockClear()
+  setViewport.mockClear()
   zoomCalls.length = 0
   centerCalls.length = 0
   renders.length = 0
@@ -38,9 +47,17 @@ const flow = {
   setCenter: (x: number, y: number, options?: { zoom?: number }) =>
     Promise.resolve(centerCalls.push({ x, y, zoom: options?.zoom }) > 0),
   fitView,
+  setViewport,
 }
 
 export const useReactFlow = () => flow
+
+/**
+ * Calls the flow's `onInit`, as the real flow does once its viewport is ready (after its
+ * pan-zoom exists, so a `setViewport` from then on lands). Until then a test can make
+ * `setViewport` answer as the real one does with no pan-zoom: `setViewport.mockResolvedValueOnce(false)`.
+ */
+export const initFlow = () => flowProps().onInit?.(flow as never)
 
 export function ReactFlowProvider({ children }: { children?: ReactNode }) {
   return <>{children}</>
@@ -93,6 +110,11 @@ export function ReactFlow({ ref, ...rest }: ReactFlowProps & { ref?: Ref<HTMLDiv
           <div
             key={n.id}
             data-testid={`node-${n.id}`}
+            // The node object's own class, style and DOM attributes (`inert`), as the real flow
+            // puts them on the node wrapper.
+            className={n.className}
+            style={n.style}
+            {...n.domAttributes}
             data-x={n.position.x}
             data-y={n.position.y}
             data-measured={String(measured.has(n.id))}
@@ -118,6 +140,8 @@ export function ReactFlow({ ref, ...rest }: ReactFlowProps & { ref?: Ref<HTMLDiv
             data-type={e.type}
             data-stroke={e.style?.stroke}
             data-dash={e.style?.strokeDasharray}
+            data-linecap={e.style?.strokeLinecap}
+            className={e.className}
           />
         ))}
       {children}
