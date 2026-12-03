@@ -777,6 +777,138 @@ mod tests {
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 
+    /// Content cannot fail an insert, so the engine's retry is for the
+    /// store's own failures (full disk, I/O, busy). Checked step by step
+    /// (#199): events go in `INSERT OR IGNORE`; the model step writes keyed
+    /// upserts (`charges.key`), edges unique per `(kind, child)` rebuilt
+    /// from a map keyed by child (a launch or message that would make an
+    /// agent its own ancestor is refused), and `INSERT OR IGNORE` launches;
+    /// what it reads back is NOT NULL or an `Option`. Two content-shaped
+    /// failures were found and fixed: a token count that overflowed a u64
+    /// sum (`cost`), and a clock step that ended a permission wait before it
+    /// started (`live::end_wait`). This batch is the hostile case: extreme
+    /// and repeated ids, unparsable times, a launch naming its own session,
+    /// and a peer message echoing the session's own sent id.
+    #[test]
+    fn hostile_content_never_fails_an_insert() {
+        let dir = test_dir("ingest-hostile");
+        let mut store = Store::open(dir.join("strate.db")).expect("open");
+        let path: std::sync::Arc<Path> = dir.join("projects/-work-x/s1.jsonl").into();
+        let record = |offset: u64, value: Value| TailEvent::Record {
+            path: path.clone(),
+            offset,
+            value,
+        };
+        let launch = serde_json::json!({"type": "assistant", "uuid": "a1",
+            "timestamp": "not a time", "gitBranch": "no/such", "session_id": "s1",
+            "message": {"model": "m", "content": [{"type": "tool_use", "id": "t1",
+                "name": "Bash", "input": {"command":
+                    "claude --bg --name s1 --resume s1 && claude --bg -n \"\" --resume=s1"}}]}});
+        let batch = Batch {
+            path: path.clone(),
+            events: vec![
+                record(
+                    0,
+                    serde_json::json!({"type": "agent-name", "uuid": "n1",
+                    "agentName": "unit-18446744073709551615"}),
+                ),
+                record(10, launch.clone()),
+                // The same uuid at another offset, and a result for the launch.
+                record(20, launch),
+                record(
+                    30,
+                    serde_json::json!({"type": "user", "uuid": "u1",
+                    "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
+                        "content": [{"type": "text", "text": "id s1"}]}]}}),
+                ),
+                record(
+                    40,
+                    serde_json::json!({"type": "user", "uuid": "u2",
+                    "message": {"content": "Lorem."},
+                    "origin": {"kind": "peer", "msg_id": "m1", "name": "s1"}}),
+                ),
+                record(
+                    50,
+                    serde_json::json!({"type": "user", "uuid": "u3",
+                    "message": {"content": "Lorem."}, "toolUseResult": {"msg_id": "m1"}}),
+                ),
+                TailEvent::Reset {
+                    path: path.clone(),
+                    reason: crate::tail::ResetReason::Truncated,
+                },
+            ],
+            checkpoint: None,
+        };
+        store.ingest_deferred(&batch).expect("a first insert");
+        store.ingest_deferred(&batch).expect("the same batch again");
+        drop(store);
+        let conn = Store::open_reader(dir.join("strate.db")).expect("reader");
+        let launches: i64 = conn
+            .query_row("SELECT count(*) FROM launches", [], |r| r.get(0))
+            .expect("launches");
+        assert_eq!(launches, 2, "the launch step ran");
+        let edges = |kind: &str| -> i64 {
+            conn.query_row("SELECT count(*) FROM edges WHERE kind = ?1", [kind], |r| {
+                r.get(0)
+            })
+            .expect(kind)
+        };
+        assert_eq!(edges("launch"), 0, "a launch of its own session is refused");
+        assert_eq!(edges("message"), 0, "a session never messages itself");
+        let echoed: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM events WHERE peer_msg_id = 'm1' OR sent_msg_id = 'm1'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("echoed");
+        assert_eq!(echoed, 2, "both ends of the self-message were stored");
+        drop(conn);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// A wall-clock step back can leave a record's time before the open
+    /// wait's start: the wait ends no earlier than it started, or its end
+    /// would break `end_ms >= start_ms` on every retry of the batch (#199).
+    #[test]
+    fn a_clock_step_back_does_not_end_a_wait_before_it_starts() {
+        use crate::hooks::{Hook, HookEvent};
+        let dir = test_dir("ingest-clock-step");
+        let mut store = Store::open(dir.join("strate.db")).expect("open");
+        let ask = |ms| Hook {
+            received_ms: ms,
+            event: HookEvent::PermissionRequest {
+                session_id: "w1".into(),
+                agent_id: None,
+                tool_name: Some("Bash".into()),
+            },
+        };
+        store.apply_hook(&ask(1_767_225_602_000)).expect("first");
+        store.apply_hook(&ask(1_767_225_600_000)).expect("second");
+        let path: std::sync::Arc<Path> = dir.join("projects/-work-x/w1.jsonl").into();
+        let batch = Batch {
+            path: path.clone(),
+            events: vec![TailEvent::Record {
+                path,
+                offset: 0,
+                value: serde_json::json!({"type": "user", "uuid": "w-u1",
+                    "timestamp": "2026-01-01T00:00:01Z", "message": {"content": "Lorem."}}),
+            }],
+            checkpoint: None,
+        };
+        store.ingest_deferred(&batch).expect("the batch is stored");
+        drop(store);
+        let conn = Store::open_reader(dir.join("strate.db")).expect("reader");
+        let (start, end): (i64, i64) = conn
+            .query_row("SELECT start_ms, end_ms FROM permission_waits", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .expect("one closed wait");
+        assert_eq!(end, start);
+        drop(conn);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
     #[test]
     fn owner_comes_from_the_transcript_layout() {
         let session = owner_of(Path::new("/cfg/projects/-work-x/s1.jsonl"));
