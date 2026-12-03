@@ -80,6 +80,7 @@ const tree: Audit = audit(
         unpriced: 2,
         agentMs: 4 * HOUR,
         activeMs: 2 * HOUR,
+        peerMessages: 1,
         byDay: [slice('2026-10-12', 2.5, 3 * HOUR), slice('2026-10-13', 4, HOUR)],
         byRole: [slice('implementer', 4, 4 * HOUR), slice('main', 2.5)],
         byModel: [slice('model-a', 6.5, 4 * HOUR)],
@@ -102,6 +103,7 @@ const tree: Audit = audit(
       tokens: { input: 1000, output: 200, cacheRead: 3000, cacheWrite: 300 },
       sessions: 3,
       agents: 5,
+      peerMessages: 4,
       waitMs: 30 * 60_000,
       elapsedMs: 90 * 60_000,
     }),
@@ -587,6 +589,7 @@ describe('tree table', () => {
       'Tokens',
       'Sessions',
       'Agents',
+      'Peer messages',
       'Progress',
     ])
   })
@@ -610,6 +613,7 @@ describe('tree table', () => {
       '4.5k',
       '3',
       '5',
+      '4',
       '—',
     ])
   })
@@ -625,12 +629,14 @@ describe('tree table', () => {
     expect(tableRows()).toEqual(['acme/api', 'acme/web', 'Unlinked'])
   })
 
-  it('sorts by elapsed, agent-hours and progress, a missing value lowest', async () => {
+  it('sorts by elapsed, agent-hours, peer messages and progress, a missing value lowest', async () => {
     await show()
     sortBy('Elapsed')
     expect(tableRows()).toEqual(['acme/api', 'acme/web', 'Unlinked'])
     sortBy('Agent-hours (wall)')
     expect(tableRows()).toEqual(['acme/web', 'acme/api', 'Unlinked'])
+    sortBy('Peer messages')
+    expect(tableRows()).toEqual(['acme/api', 'acme/web', 'Unlinked'])
     fireEvent.click(screen.getByRole('button', { name: 'Expand repo acme/web' }))
     sortBy('Progress')
     expect(tableRows().slice(1, 3)).toEqual(['#10 Epic', '#13 Guess'])
@@ -669,7 +675,7 @@ describe('tree table', () => {
       .getAllByRole('cell')
       .map((c) => c.textContent)
     expect(epic[1]).toBe('2d 0h · open')
-    expect(epic[12]).toBe('1/2')
+    expect(epic.at(-1)).toBe('1/2')
   })
 
   it('selects a row by its path', async () => {

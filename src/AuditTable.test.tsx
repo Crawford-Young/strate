@@ -118,6 +118,34 @@ describe('level badges', () => {
   })
 })
 
+describe('peer messages', () => {
+  it('shows each row its own peer-message count, agent rows included', () => {
+    const issue = node(
+      'issue',
+      '11',
+      { peerMessages: 3 },
+      [
+        node('agent', 'p-1/acme-11', { peerMessages: 2 }, [], { label: 'acme-11' }),
+        node('agent', 's-1/a-1', { peerMessages: 1 }, [], { label: 'implementer' }),
+        node('agent', 's-1/a-2', {}, [], { label: 'reviewer' }),
+      ],
+      { label: '#11 Fix' },
+    )
+    render(table([issue]))
+    fireEvent.click(screen.getByRole('button', { name: 'Expand all' }))
+    const at = screen
+      .getAllByRole('columnheader')
+      .map((h) => h.textContent)
+      .indexOf('Peer messages')
+    expect(at).toBeGreaterThan(0)
+    const count = (name: string) => within(row(name)).getAllByRole('cell')[at]?.textContent
+    expect(count('#11 Fix')).toBe('3')
+    expect(count('acme-11')).toBe('2')
+    expect(count('implementer')).toBe('1')
+    expect(count('reviewer')).toBe('0')
+  })
+})
+
 describe('breakdown columns', () => {
   // Oct 5 and 7 have work; a main agent and an implementer on two models.
   const busy = node('repo', 'acme/web', {

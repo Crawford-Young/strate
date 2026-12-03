@@ -821,6 +821,11 @@ fn check_sums(node: &AuditNode, path: &str) {
     assert_eq!(m.agent_ms, sum(|k| k.agent_ms), "{path}: agent ms");
     assert_eq!(m.sessions, sum(|k| k.sessions), "{path}: sessions");
     assert_eq!(m.agents, sum(|k| k.agents), "{path}: agents");
+    assert_eq!(
+        m.peer_messages,
+        sum(|k| k.peer_messages),
+        "{path}: peer messages"
+    );
     // Subagents run in parallel with their main agent: a node's active and
     // waiting are its main agents', not its subagents' too.
     let line = || node.children.iter().filter(|c| !is_subagent(c));
@@ -853,6 +858,7 @@ fn cell_totals(db: &Connection, from: &str, to: &str) -> (f64, [i64; 4], [i64; 3
                  AND c.unpriced = 0
                  AND c.input_tokens + c.output_tokens + c.cache_read_tokens
                      + c.cache_write_tokens = 0
+                 AND c.peer_messages = 0
                  AND (c.agent_id IS NULL OR c.wall_ms = 0))",
         [from, to],
         |r| {
@@ -989,6 +995,7 @@ fn the_filter_and_tree_use_the_webview_shape() {
             "costUsd",
             "elapsedMs",
             "open",
+            "peerMessages",
             "progress",
             "sessions",
             "tokens",

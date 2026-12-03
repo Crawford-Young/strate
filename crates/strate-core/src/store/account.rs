@@ -14,12 +14,12 @@ use jiff::tz::TimeZone;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use super::{Result, model};
+use super::{Result, model, transcript};
 use crate::cost::{self, SYNTHETIC, Usage, truthy};
 use crate::time::{self, Cat, IDLE_GAP_MS, Record, Split, Timed};
 
 /// The accounting columns of one event (see `0003_cost_time.sql`,
-/// `0008_performance.sql` and `0009_directs.sql`).
+/// `0008_performance.sql`, `0009_directs.sql` and `0026_peer_messages.sql`).
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Fields {
     pub request_key: Option<String>,
@@ -37,6 +37,9 @@ pub(super) struct Fields {
     pub sent_msg_id: Option<String>,
     pub peer_msg_id: Option<String>,
     pub peer_name: Option<String>,
+    /// How many peer messages the record holds ([`transcript::peer_messages`],
+    /// #179, #197); `None` for none, so the partial index holds only them.
+    pub peer_message: Option<i64>,
 }
 
 impl Fields {
@@ -135,6 +138,7 @@ fn user_fields(value: &Value) -> Fields {
         sent_msg_id: id(&value["toolUseResult"]["msg_id"]),
         peer_msg_id: peer.then(|| id(&origin["msg_id"])).flatten(),
         peer_name: peer.then(|| id(&origin["name"])).flatten(),
+        peer_message: Some(transcript::peer_messages(value) as i64).filter(|&n| n > 0),
         ..Fields::notified(text.as_deref())
     }
 }
@@ -429,8 +433,9 @@ fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
 /// event columns and the agents' outcome, follow-ups and context peak (v8).
 /// 4: the sent and peer msg_id event columns, and `directs` from them (v9).
 /// 5: cells per (session, agent, day, model), no longer cut at `/rename`
-/// windows (#107).
-const ROLLUP_VERSION: &str = "5";
+/// windows (#107). 6: `events.peer_message` and `audit_cells.peer_messages`
+/// (v26, #179).
+const ROLLUP_VERSION: &str = "6";
 
 /// Recomputes every rollup and audit cell unless the store was last
 /// accounted at the vendored prices, at [`cost::PRICING_LOGIC_VERSION`], in
@@ -493,7 +498,8 @@ fn reread_fields(conn: &Connection) -> Result<()> {
                 "UPDATE events SET request_key = ?2, model = ?3, usage = ?4, output_tokens = ?5,
                      cost_usd = ?6, tool_uses = ?7, tool_results = ?8, prompt = ?9,
                      notification_task = ?10, notification_status = ?11, message_to = ?12,
-                     api_error = ?13, sent_msg_id = ?14, peer_msg_id = ?15, peer_name = ?16
+                     api_error = ?13, sent_msg_id = ?14, peer_msg_id = ?15, peer_name = ?16,
+                     peer_message = ?17
                  WHERE id = ?1",
             )?
             .execute(params![
@@ -512,7 +518,8 @@ fn reread_fields(conn: &Connection) -> Result<()> {
                 f.api_error,
                 f.sent_msg_id,
                 f.peer_msg_id,
-                f.peer_name
+                f.peer_name,
+                f.peer_message
             ])?;
         }
         after = last;
@@ -563,13 +570,19 @@ struct Requests {
     tokens: [i64; 4],
 }
 
-/// One (agent, day) bucket: its time and its requests per model.
+/// One (agent, day) bucket: its time, its peer messages and its requests
+/// per model.
 #[derive(Default)]
 struct Bucket {
     /// Wall, active, wait and ask ms.
     time: [i64; 4],
+    peer_messages: i64,
     models: BTreeMap<Option<String>, Requests>,
 }
+
+/// One audit cell of a bucket: its model and requests, and whether it
+/// carries the bucket's own time and peer messages.
+type Cell<'a> = (Option<&'a str>, Option<&'a Requests>, bool);
 
 impl Bucket {
     fn time(&mut self, split: &Split) {
@@ -599,28 +612,22 @@ impl Bucket {
         }
     }
 
-    /// One cell per model, the time on the model that took the most
-    /// requests (the latest winning ties); a bucket with no requests is one
-    /// cell with no model.
-    fn cells(&self) -> Vec<(Option<&str>, [i64; 4], Option<&Requests>)> {
+    /// One cell per model, the time and peer messages on the model that
+    /// took the most requests (the latest winning ties), so neither is
+    /// split or repeated across a bucket's models; a bucket with no
+    /// requests is one cell with no model.
+    fn cells(&self) -> Vec<Cell<'_>> {
         let dominant = self
             .models
             .iter()
             .max_by_key(|(_, r)| (r.count, r.latest))
             .map(|(model, _)| model);
         if dominant.is_none() {
-            return vec![(None, self.time, None)];
+            return vec![(None, None, true)];
         }
         self.models
             .iter()
-            .map(|(model, r)| {
-                let time = if Some(model) == dominant {
-                    self.time
-                } else {
-                    [0; 4]
-                };
-                (model.as_deref(), time, Some(r))
-            })
+            .map(|(model, r)| (model.as_deref(), Some(r), Some(model) == dominant))
             .collect()
     }
 }
@@ -808,16 +815,32 @@ fn session(conn: &Connection, session_id: &str, tz: &TimeZone) -> Result<()> {
             .request(n, model, &usage, r.get(4)?);
         n += 1;
     }
+    // A record's peer messages count on the day of the record.
+    let mut stmt = conn.prepare_cached(
+        "SELECT agent_id, timestamp, peer_message FROM events
+         WHERE session_id = ?1 AND peer_message IS NOT NULL",
+    )?;
+    let mut rows = stmt.query([session_id])?;
+    while let Some(r) = rows.next()? {
+        let at: Option<String> = r.get(1)?;
+        let day = at
+            .as_deref()
+            .and_then(time::parse_timestamp)
+            .and_then(|ms| time::local_day(tz, ms));
+        let count: i64 = r.get(2)?;
+        buckets.entry((r.get(0)?, day)).or_default().peer_messages += count;
+    }
     conn.prepare_cached("DELETE FROM audit_cells WHERE session_id = ?1")?
         .execute([session_id])?;
     let mut insert = conn.prepare_cached(
         "INSERT INTO audit_cells (session_id, agent_id, day, wall_ms, active_ms, wait_ms,
              ask_ms, cost_usd, unpriced, input_tokens, output_tokens, cache_read_tokens,
-             cache_write_tokens, model)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             cache_write_tokens, model, peer_messages)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
     )?;
     for ((agent, day), bucket) in &buckets {
-        for (model, [wall, active, wait, ask], r) in bucket.cells() {
+        for (model, r, own) in bucket.cells() {
+            let [wall, active, wait, ask] = if own { bucket.time } else { [0; 4] };
             let [input, output, cache_read, cache_write] = r.map_or([0; 4], |r| r.tokens);
             insert.execute(params![
                 session_id,
@@ -833,7 +856,8 @@ fn session(conn: &Connection, session_id: &str, tz: &TimeZone) -> Result<()> {
                 output,
                 cache_read,
                 cache_write,
-                model
+                model,
+                if own { bucket.peer_messages } else { 0 }
             ])?;
         }
     }

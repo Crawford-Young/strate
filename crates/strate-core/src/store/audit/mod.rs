@@ -41,8 +41,9 @@
 //! additive from the main agents up. A subagent's node shows its own active
 //! and waiting time, which is not summed into its parent, since subagents
 //! run in parallel with their main agent. Elapsed and epic progress are per
-//! level. Cells with no activity, requests or subagent run (a session
-//! sitting open overnight) are left out, so they put no node on a day.
+//! level. Cells with no activity, requests, subagent run or peer message
+//! (a session sitting open overnight) are left out, so they put no node on
+//! a day.
 //!
 //! Modules: `gh` reads the GitHub cache, `cells` the cells in a filter and
 //! the agents, sessions and chain rows they belong to, `tree` builds
@@ -149,6 +150,9 @@ pub struct Metrics {
     pub sessions: i64,
     /// Subagents.
     pub agents: i64,
+    /// Peer messages received (#179): the cross-session and teammate
+    /// messages the console shows as one (#138).
+    pub peer_messages: i64,
     /// First session start to the close (epic, issue) or merge (PR), else
     /// to the last activity. A main agent's is the time its sessions cover
     /// in range, a subagent's its run.

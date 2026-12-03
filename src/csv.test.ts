@@ -22,6 +22,7 @@ const tree = audit([
         open: true,
         progress: { completed: 1, total: 2 },
         tokens: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4 },
+        peerMessages: 5,
       },
       [node('issue', '11', { costUsd: 4 }, [], { label: '#11 Fix', github: true })],
       { label: '#10 Epic', github: true },
@@ -50,6 +51,7 @@ const HEADER = [
   'Cache write tokens',
   'Sessions',
   'Agents',
+  'Peer messages',
   'Progress completed',
   'Progress total',
 ]
@@ -136,6 +138,7 @@ describe('toCsv', () => {
     expect(at(epic, 'Output tokens')).toBe('2')
     expect(at(epic, 'Cache read tokens')).toBe('3')
     expect(at(epic, 'Cache write tokens')).toBe('4')
+    expect(at(epic, 'Peer messages')).toBe('5')
     expect(at(epic, 'Progress completed')).toBe('1')
     expect(at(epic, 'Progress total')).toBe('2')
     expect(at(web, 'GitHub')).toBe('false')

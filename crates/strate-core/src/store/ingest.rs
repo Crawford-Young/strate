@@ -392,9 +392,9 @@ fn record(
                  request_id, timestamp, file, byte_offset, raw, cwd, git_branch, custom_title,
                  request_key, model, usage, output_tokens, cost_usd, tool_uses, tool_results,
                  prompt, notification_task, notification_status, message_to, api_error,
-                 sent_msg_id, peer_msg_id, peer_name)
+                 sent_msg_id, peer_msg_id, peer_name, peer_message)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
         )?
         .execute(params![
             owner.session_id,
@@ -426,6 +426,7 @@ fn record(
             acct.sent_msg_id,
             acct.peer_msg_id,
             acct.peer_name,
+            acct.peer_message,
         ])? > 0;
     if !inserted {
         return Ok(Stored::default());

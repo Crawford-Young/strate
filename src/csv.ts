@@ -54,6 +54,7 @@ const METRICS: [header: string, value: (n: AuditNode) => Cell][] = [
   ['Cache write tokens', (n) => n.metrics.tokens.cacheWrite],
   ['Sessions', (n) => n.metrics.sessions],
   ['Agents', (n) => n.metrics.agents],
+  ['Peer messages', (n) => n.metrics.peerMessages],
   ['Progress completed', (n) => n.metrics.progress?.completed ?? null],
   ['Progress total', (n) => n.metrics.progress?.total ?? null],
 ]

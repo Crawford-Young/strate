@@ -28,6 +28,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     include_str!("0023_every_lane.sql"),
     include_str!("0024_drop_intents.sql"),
     include_str!("0025_cloud.sql"),
+    include_str!("0026_peer_messages.sql"),
 ];
 
 /// Applies every migration past the db's `user_version`, each in its own
