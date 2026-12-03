@@ -863,6 +863,7 @@ mod tests {
             )
             .expect("echoed");
         assert_eq!(echoed, 2, "both ends of the self-message were stored");
+        drop(conn);
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 
@@ -904,6 +905,7 @@ mod tests {
             })
             .expect("one closed wait");
         assert_eq!(end, start);
+        drop(conn);
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 
