@@ -1,9 +1,6 @@
 pub mod commands;
 pub mod config;
 
-/// The ingest engine this app hosts, from strate-core.
-pub use strate_core::engine;
-
 use std::sync::{Mutex, PoisonError};
 
 use strate_core::engine::Engine;

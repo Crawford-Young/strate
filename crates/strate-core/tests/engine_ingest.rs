@@ -10,13 +10,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use strate_core::engine::{Config, Engine, Status};
 use strate_core::github;
 use strate_core::hooks::HookOptions;
 use strate_core::registry::{PollOptions, Runner};
 use strate_core::store::views::{self, AgentState};
 use strate_core::store::{Store, gh_issues, gh_repos};
 use strate_core::tail::TailOptions;
-use strate_lib::engine::{Config, Engine, Status};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -352,7 +352,7 @@ fn an_opted_in_hook_receiver_feeds_the_store_and_stop_ends_everything() {
 
 fn gh_fixture(name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../crates/strate-core/tests/fixtures/github")
+        .join("tests/fixtures/github")
         .join(name);
     fs::read(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"))
 }

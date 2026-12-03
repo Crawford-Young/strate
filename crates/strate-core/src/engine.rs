@@ -59,6 +59,8 @@ pub struct Config {
     /// Runs `gh` for [`Refresher::request`]; `None` leaves GitHub off, so a
     /// request is done at once.
     pub github: Option<github::Runner>,
+    /// How often, and with what buffering, the registry is polled. Used
+    /// only when `registry` is `Some`.
     pub poll: PollOptions,
     /// `Some` starts the hook receiver (opt-in).
     pub hooks: Option<HookOptions>,
@@ -66,6 +68,8 @@ pub struct Config {
     /// `every` (opt-in). `None` fetches nothing, and drops at start the
     /// rows an earlier run stored, as does a different source.
     pub cloud: Option<cloud::Options>,
+    /// How the transcript tailer reads: batch and chunk sizes and the rescan
+    /// interval.
     pub tail: TailOptions,
     /// Shortest gap between two change notifications.
     pub debounce: Duration,
@@ -102,7 +106,8 @@ pub enum Status {
     Live,
 }
 
-/// What the engine thread publishes for commands to read.
+/// What the engine thread publishes for the host to read from any thread,
+/// e.g. a Tauri command.
 #[derive(Debug, Default)]
 pub struct Progress {
     live: AtomicBool,
@@ -110,6 +115,8 @@ pub struct Progress {
 }
 
 impl Progress {
+    /// [`Status::Live`] once the initial scan has caught up, else
+    /// [`Status::Indexing`]. It never goes back to indexing in this run.
     pub fn status(&self) -> Status {
         if self.live.load(Ordering::Acquire) {
             Status::Live
@@ -250,6 +257,9 @@ impl Engine {
         })
     }
 
+    /// The handle the engine thread publishes its [`Status`] and bytes read
+    /// through. Clones share the same state, so a host keeps one after the
+    /// engine is stopped.
     pub fn progress(&self) -> Arc<Progress> {
         self.progress.clone()
     }
@@ -691,7 +701,8 @@ impl<F: FnMut()> Ingest<F> {
 
     /// Recomputes every session a deferred batch left stale; whether that
     /// ran. A session whose own rollup fails stays stale without failing
-    /// it ([`Store::roll_up`]).
+    /// it, and is skipped until its own records arrive or its backoff runs
+    /// out ([`Store::roll_up`], #173).
     fn roll_up(&mut self) -> bool {
         self.store
             .roll_up()
@@ -994,13 +1005,18 @@ mod tests {
 
     /// A one-record batch on session `s1` under `root`, at `10:<at>`.
     fn s1_batch(root: &Path, offset: u64, at: &str) -> Batch {
-        let path: Arc<Path> = root.join("projects/-work-x/s1.jsonl").into();
+        session_batch(root, "s1", offset, at)
+    }
+
+    /// A one-record batch on session `sid` under `root`, at `10:<at>`.
+    fn session_batch(root: &Path, sid: &str, offset: u64, at: &str) -> Batch {
+        let path: Arc<Path> = root.join(format!("projects/-work-x/{sid}.jsonl")).into();
         Batch {
             path: path.clone(),
             events: vec![TailEvent::Record {
                 path,
                 offset,
-                value: serde_json::json!({"type": "user", "uuid": format!("u{offset}"),
+                value: serde_json::json!({"type": "user", "uuid": format!("{sid}-u{offset}"),
                     "timestamp": format!("2026-10-03T10:{at}.000Z"),
                     "message": {"content": "Lorem."}}),
             }],
@@ -1175,22 +1191,196 @@ mod tests {
     /// Writes a trigger into the store at `root` that rolls back the whole
     /// transaction of any rollup of `s1`, so `Store::roll_up` fails.
     fn fail_s1_rollups(root: &Path) {
+        fail_s1_rollups_with(root, "ROLLBACK");
+    }
+
+    /// Makes every rollup of `s1` in the store at `root` fail: `raise` is
+    /// `ABORT` (only s1's rollup fails) or `ROLLBACK` (the whole transaction).
+    fn fail_s1_rollups_with(root: &Path, raise: &str) {
         rusqlite::Connection::open(root.join("strate.db"))
             .expect("db")
-            .execute_batch(
+            .execute_batch(&format!(
                 "CREATE TRIGGER fail_s1 BEFORE UPDATE OF run_ms ON sessions
                  WHEN NEW.session_id = 's1'
-                 BEGIN SELECT RAISE(ROLLBACK, 'lorem'); END;",
-            )
+                 BEGIN SELECT RAISE({raise}, 'lorem'); END;"
+            ))
             .expect("trigger");
+    }
+
+    fn heal_s1_rollups(root: &Path) {
+        rusqlite::Connection::open(root.join("strate.db"))
+            .expect("db")
+            .execute_batch("DROP TRIGGER fail_s1")
+            .expect("heal");
+    }
+
+    /// What a change signal finds in the store at `db`.
+    #[derive(Debug)]
+    struct Seen {
+        at: Instant,
+        s1_stale: bool,
+        s1_run_ms: Option<i64>,
+        s2_events: i64,
+    }
+
+    fn seen(db: &Path) -> Seen {
+        let db = Store::open_reader(db).expect("reader");
+        let one = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).expect(sql) };
+        Seen {
+            at: Instant::now(),
+            s1_stale: one("SELECT count(*) FROM meta WHERE key = 'rollup_stale:s1'") == 1,
+            s1_run_ms: db
+                .query_row(
+                    "SELECT run_ms FROM sessions WHERE session_id = 's1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("s1"),
+            s2_events: one("SELECT count(*) FROM events WHERE session_id = 's2'"),
+        }
+    }
+
+    /// The real loop over a store with s1 left stale and every rollup of it
+    /// failing on its own, its retries `first` apart at first; the loop's
+    /// caught-up rollup has failed it once, then it was healed, so any retry
+    /// from here rolls it up. Returns the batch feed, the signals, the
+    /// loop's stop and thread, and when it started.
+    fn failed_s1_loop(name: &str, first: Duration) -> FailedLoop {
+        let dir = temp(name);
+        let db = dir.join("strate.db");
+        let (tell, signals) = unbounded();
+        let mut ingest = ingest_in(dir.clone(), None, move || {
+            let _ = tell.send(seen(&db));
+        });
+        ingest.store.set_retry_after(first);
+        ingest
+            .store
+            .ingest_deferred(&s1_batch(&dir, 0, "00:00"))
+            .expect("s1 left stale");
+        fail_s1_rollups_with(&dir, "ABORT");
+        let (feed, batches) = unbounded();
+        feed.send(caught_up(&dir)).expect("queued");
+        let started = Instant::now();
+        let (stop, worker) = run_loop(ingest, &dir, batches);
+        let caught_up = signals
+            .recv_timeout(Duration::from_secs(10))
+            .expect("caught-up signals");
+        assert!(caught_up.s1_stale, "s1's caught-up rollup failed");
+        heal_s1_rollups(&dir);
+        FailedLoop {
+            dir,
+            feed,
+            signals,
+            stop,
+            worker,
+            started,
+        }
+    }
+
+    struct FailedLoop {
+        dir: PathBuf,
+        feed: Sender<Batch>,
+        signals: Receiver<Seen>,
+        stop: Sender<()>,
+        worker: JoinHandle<()>,
+        started: Instant,
+    }
+
+    impl FailedLoop {
+        /// The signals up to and including the first `until` accepts.
+        fn signals_until(&self, until: impl Fn(&Seen) -> bool) -> Vec<Seen> {
+            let mut observed = Vec::new();
+            while observed.last().is_none_or(|s| !until(s)) {
+                observed.push(
+                    self.signals
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap_or_else(|_| panic!("no such signal; saw {observed:?}")),
+                );
+            }
+            observed
+        }
+
+        fn stop(self) {
+            drop(self.stop);
+            self.worker.join().expect("loop");
+        }
+    }
+
+    /// Drives the real loop: a session whose rollup failed is not retried
+    /// with every live batch of another session while it waits out its
+    /// backoff, and is retried with its own next records (#173).
+    #[test]
+    fn a_failed_rollup_is_not_retried_with_every_live_batch() {
+        let run = failed_s1_loop("retry-batches", Duration::from_secs(3600));
+        for n in 1..=3 {
+            run.feed
+                .send(session_batch(&run.dir, "s2", n as u64 * 10, "00:00"))
+                .expect("queued");
+            let observed = run.signals_until(|s| s.s2_events == n);
+            assert!(
+                observed.iter().all(|s| s.s1_stale),
+                "s2's batch {n} retried s1: {observed:?}"
+            );
+        }
+        run.feed
+            .send(s1_batch(&run.dir, 10, "00:30"))
+            .expect("queued");
+        let observed = run.signals_until(|s| !s.s1_stale);
+        assert_eq!(
+            observed.last().and_then(|s| s.s1_run_ms),
+            Some(30_000),
+            "its own records retried it"
+        );
+        run.stop();
+    }
+
+    /// Drives the real loop: once its backoff runs out, a failed session is
+    /// retried with the next live batch of any session, and not before
+    /// (#173). Only a lower bound on time is asserted, so a slow runner can
+    /// not fail it.
+    #[test]
+    fn a_failed_rollup_is_retried_once_its_backoff_runs_out() {
+        const FIRST: Duration = Duration::from_millis(300);
+        let run = failed_s1_loop("retry-backoff", FIRST);
+        // s2 batches, one at a time, until told to stop (or for 15 s at most).
+        let feeding = Arc::new(AtomicBool::new(true));
+        let feeder = {
+            let (feeding, feed, dir) = (feeding.clone(), run.feed.clone(), run.dir.clone());
+            let end = Instant::now() + Duration::from_secs(15);
+            thread::spawn(move || {
+                let mut offset = 0;
+                while feeding.load(Ordering::Acquire) && Instant::now() < end {
+                    if feed.is_empty() {
+                        offset += 10;
+                        feed.send(session_batch(&dir, "s2", offset, "00:00"))
+                            .expect("queued");
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let observed = run.signals_until(|s| !s.s1_stale);
+        feeding.store(false, Ordering::Release);
+        feeder.join().expect("feeder");
+        let retried = observed.last().expect("the retry's signal");
+        assert_eq!(retried.s1_run_ms, Some(0), "rolled up");
+        assert!(
+            retried.at - run.started >= FIRST,
+            "retried before its backoff ran out: {:?}",
+            retried.at - run.started
+        );
+        run.stop();
     }
 
     /// A failed caught-up rollup, and a failed live batch's failed fallback,
     /// keep the signal held instead of claiming the stale session fresh;
-    /// the next live batch that rolls it up lets it go (#146).
+    /// the next live batch that rolls it up lets it go (#146). With no
+    /// backoff, so each roll-up here retries s1; with one, the fallback
+    /// skips the s1 that just failed (#173).
     #[test]
     fn a_failed_rollup_keeps_the_signal_held_until_one_succeeds() {
         let mut ingest = ingest("rollup-fails", None);
+        ingest.store.set_retry_after(Duration::ZERO);
         let root = ingest.root.clone();
         ingest.batch(&s1_batch(&root, 0, "00:00"), false);
         fail_s1_rollups(&root);
