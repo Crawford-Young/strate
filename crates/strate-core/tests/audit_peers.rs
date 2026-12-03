@@ -23,6 +23,8 @@ const P1: &str = "5e55c2c2-0000-4000-8000-0000000000f1";
 const P2: &str = "5e55c2c2-0000-4000-8000-0000000000f2";
 /// Window repo_ipsum.
 const P3: &str = "5e55c2c2-0000-4000-8000-0000000000f3";
+/// Window repo_ipsum: one peer message on 2026-12-02 and nothing else.
+const P4: &str = "5e55c2c2-0000-4000-8000-0000000000f4";
 const SUB: &str = "a7000000000000001";
 const OPUS: &str = "claude-opus-5-5";
 const SONNET: &str = "claude-sonnet-5-5";
@@ -172,4 +174,22 @@ fn a_store_accounted_before_peer_counts_gets_them_on_open() {
     let db = Store::open_reader(t.db()).expect("reader");
     assert_eq!(total(&db, "2026-11-30", "2026-12-01", &[]), 7);
     assert_eq!(cells(&db, P3), [cell(None, "2026-11-30", Some(OPUS), 1)]);
+}
+
+#[test]
+fn a_cell_holding_only_peer_messages_is_not_idle() {
+    let t = Temp::new("audit-peers-only");
+    let db = build(&t);
+    // No time, request or run: the count is all the cell holds.
+    assert_eq!(cells(&db, P4), [cell(None, "2026-12-02", None, 1)]);
+    let day = "2026-12-02";
+    assert_eq!(total(&db, day, day, &[]), 1, "Audit keeps the cell");
+    let root = rollup(&db, day, day, &["ipsum"]).root;
+    let ipsum = child(&root, NodeKind::Repo, "ipsum");
+    let agents: Vec<(&str, i64)> = ipsum
+        .children
+        .iter()
+        .map(|c| (c.label.as_str(), c.metrics.peer_messages))
+        .collect();
+    assert_eq!(agents, [("repo_ipsum", 1)], "its main agent's row");
 }

@@ -1071,6 +1071,13 @@ aat $P3 /work/ipsum '"isSidechain":false'
   pmeta $PN:00:10 p3-02 "\"$PCROSS\"" "$(porigin ipsum-lead)"
   areply $PN:00:20 p3-03 req_p3a $OPUS "$UO" "$TEXT"
 } > "$PH/projects/-work-ipsum/$P3.jsonl"
+# P4, window repo_ipsum: its one record a peer message on 2026-12-02, so its
+# cell holds no time, request or run, only the count, and Audit must keep it.
+P4=5e55c2c2-0000-4000-8000-0000000000f4
+aat $P4 /work/ipsum '"isSidechain":false'
+{ atitle repo_ipsum
+  pmeta 2026-12-02T09:00:00 p4-01 "\"$PCROSS\"" "$(porigin ipsum-lead)"
+} > "$PH/projects/-work-ipsum/$P4.jsonl"
 # The cloud roster (#178; cloud/): issue comments as `gh api
 # repos/{o}/{r}/issues/{n}/comments?per_page=100&page=N` returns them.
 # page1.json is a full page of 100: 97 plain comments, an older roster, a

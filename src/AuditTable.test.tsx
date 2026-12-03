@@ -119,7 +119,7 @@ describe('level badges', () => {
 })
 
 describe('peer messages', () => {
-  it('counts the peer messages on each agent row, summed on the rows above it', () => {
+  it('shows each row its own peer-message count, agent rows included', () => {
     const issue = node(
       'issue',
       '11',
