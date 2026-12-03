@@ -37,6 +37,11 @@ pub const REDISCOVER_AFTER: Duration = Duration::from_secs(2);
 /// given up on (no `.meta.json`, or a `toolUseId` with no `tool_use`).
 const DISCOVERY_TRIES: u8 = 3;
 
+/// Longest a live burst holds the change signal: a hold this old rolls up
+/// what is stale and lets the signal go, and the burst's next batch holds
+/// again (#146).
+const HOLD_CAP: Duration = Duration::from_secs(2);
+
 /// Longest the thread sleeps with nothing pending.
 const IDLE: Duration = Duration::from_secs(3600);
 
@@ -191,6 +196,7 @@ impl Engine {
             store,
             progress: progress.clone(),
             notify: Throttle::new(config.debounce),
+            hold_cap: HOLD_CAP,
             discovery: Discovery::new(config.rediscover_after),
             fetcher,
             fetching: false,
@@ -347,12 +353,14 @@ impl Sources {
 
 /// At most one notification per `every`, sent as soon as one is due:
 /// the first change notifies at once, a burst after it once per window.
-/// While held, nothing is due; a mark waits for the release.
+/// While held, nothing is due; a mark waits for the release. The hold has
+/// no limit here: [`Ingest`] caps it ([`HOLD_CAP`]).
 struct Throttle {
     every: Duration,
     last: Option<Instant>,
     dirty: bool,
-    held: bool,
+    /// Since when it is held.
+    held: Option<Instant>,
 }
 
 impl Throttle {
@@ -361,7 +369,7 @@ impl Throttle {
             every,
             last: None,
             dirty: false,
-            held: false,
+            held: None,
         }
     }
 
@@ -371,7 +379,9 @@ impl Throttle {
 
     /// Whether to notify at `now`; a notification clears the mark.
     fn take(&mut self, now: Instant) -> bool {
-        let due = self.dirty && !self.held && self.last.is_none_or(|last| now >= last + self.every);
+        let due = self.dirty
+            && self.held.is_none()
+            && self.last.is_none_or(|last| now >= last + self.every);
         if due {
             self.dirty = false;
             self.last = Some(now);
@@ -381,7 +391,7 @@ impl Throttle {
 
     /// How long until a marked change is due; `None` when nothing is.
     fn wait(&self, now: Instant) -> Option<Duration> {
-        (self.dirty && !self.held).then(|| {
+        (self.dirty && self.held.is_none()).then(|| {
             self.last.map_or(Duration::ZERO, |last| {
                 (last + self.every).saturating_duration_since(now)
             })
@@ -442,6 +452,8 @@ struct Ingest<F> {
     store: Store,
     progress: Arc<Progress>,
     notify: Throttle,
+    /// [`HOLD_CAP`]; shorter in tests.
+    hold_cap: Duration,
     discovery: Discovery,
     /// Feeds the GitHub fetch thread; `None` with GitHub off or after the
     /// thread ended.
@@ -470,7 +482,11 @@ impl<F: FnMut()> Ingest<F> {
         );
         loop {
             let now = Instant::now();
-            let wait = [self.notify.wait(now), self.discovery.wait(now)]
+            let cap = self
+                .notify
+                .held
+                .map(|since| (since + self.hold_cap).saturating_duration_since(now));
+            let wait = [self.notify.wait(now), self.discovery.wait(now), cap]
                 .into_iter()
                 .flatten()
                 .min()
@@ -516,6 +532,7 @@ impl<F: FnMut()> Ingest<F> {
             if self.discovery.wait(now) == Some(Duration::ZERO) {
                 self.discover(now);
             }
+            self.lift_hold(Instant::now());
             if self.notify.take(Instant::now()) {
                 (self.on_change)();
             }
@@ -527,10 +544,14 @@ impl<F: FnMut()> Ingest<F> {
     /// batches queued behind it), it leaves its sessions' rollups stale: a
     /// burst recomputes each session once, at caught-up or at its last
     /// batch. A live burst holds the change signal, every source's, until
-    /// that rollup ran, so no signal finds a live session stale (#114).
+    /// that rollup ran, so no signal finds a live session stale (#114); so
+    /// does a failed caught-up or fallback rollup, until one succeeds. The
+    /// hold lasts [`HOLD_CAP`] at most ([`Self::lift_hold`], #146).
     fn batch(&mut self, batch: &Batch, more: bool) {
         if batch.events.contains(&TailEvent::CaughtUp) {
-            self.roll_up();
+            if !self.roll_up() {
+                self.hold();
+            }
             self.progress.live.store(true, Ordering::Release);
             self.discovery.due = true;
             self.notify.mark();
@@ -550,22 +571,43 @@ impl<F: FnMut()> Ingest<F> {
             Err(e) => eprintln!("strate: ingest failed: {e}"),
         }
         if live && more {
-            self.notify.held = true;
-        } else if live && self.notify.held {
+            self.hold();
+        } else if live && self.notify.held.is_some() {
             // A live batch rolls up every stale session with it; a failed
             // one leaves the burst's to this.
-            if stored.is_err() {
-                self.roll_up();
+            if stored.is_ok() || self.roll_up() {
+                self.notify.held = None;
             }
-            self.notify.held = false;
         }
     }
 
-    /// Recomputes every session a deferred batch left stale.
-    fn roll_up(&mut self) {
-        if let Err(e) = self.store.roll_up() {
-            eprintln!("strate: rollup failed: {e}");
+    /// Holds the change signal, from now unless it is held already.
+    fn hold(&mut self) {
+        self.notify.held.get_or_insert_with(Instant::now);
+    }
+
+    /// Ends a hold [`HOLD_CAP`] old at `now`: rolls up what is stale and
+    /// lets the signal go, even when that rollup fails, so a long burst
+    /// signals once per cap; its next batch holds again (#146).
+    fn lift_hold(&mut self, now: Instant) {
+        if self
+            .notify
+            .held
+            .is_some_and(|since| now >= since + self.hold_cap)
+        {
+            self.roll_up();
+            self.notify.held = None;
         }
+    }
+
+    /// Recomputes every session a deferred batch left stale; whether that
+    /// ran. A session whose own rollup fails stays stale without failing
+    /// it ([`Store::roll_up`]).
+    fn roll_up(&mut self) -> bool {
+        self.store
+            .roll_up()
+            .inspect_err(|e| eprintln!("strate: rollup failed: {e}"))
+            .is_ok()
     }
 
     fn registry(&mut self, events: &[RegistryEvent]) {
@@ -718,6 +760,7 @@ mod tests {
         assert_eq!(registry_error_line(&mut last, &back), None);
     }
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn status_serializes_as_the_webview_expects() {
@@ -793,6 +836,7 @@ mod tests {
             root: dir,
             progress: Arc::default(),
             notify: Throttle::new(Duration::ZERO),
+            hold_cap: HOLD_CAP,
             discovery: Discovery::new(Duration::ZERO),
             fetcher,
             fetching: false,
@@ -864,22 +908,7 @@ mod tests {
         ] {
             feed.send(batch).expect("queued");
         }
-        let (tailer, _tailed) =
-            Tailer::start(&dir, Default::default(), TailOptions::default()).expect("tailer");
-        let (stop, stop_rx) = bounded(0);
-        let (_request, refresh) = unbounded();
-        let sources = Sources {
-            tailer,
-            poller: None,
-            receiver: None,
-            batches,
-            registry: never(),
-            hooks: never(),
-            refresh,
-            fetched: never(),
-            stop: stop_rx,
-        };
-        let worker = thread::spawn(move || ingest.run(sources));
+        let (stop, worker) = run_loop(ingest, &dir, batches);
         let mut observed = Vec::new();
         while observed
             .last()
@@ -897,6 +926,157 @@ mod tests {
             observed.iter().all(|&(stale, _)| stale == 0),
             "a signal fired with a rollup stale: {observed:?}"
         );
+    }
+
+    /// Runs `ingest`'s real loop on its own thread over `batches`, with no
+    /// other source. Dropping the sender stops it.
+    fn run_loop<F: FnMut() + Send + 'static>(
+        ingest: Ingest<F>,
+        dir: &Path,
+        batches: Receiver<Batch>,
+    ) -> (Sender<()>, JoinHandle<()>) {
+        let (tailer, _tailed) =
+            Tailer::start(dir, Default::default(), TailOptions::default()).expect("tailer");
+        let (stop, stop_rx) = bounded(0);
+        let (_request, refresh) = unbounded();
+        let sources = Sources {
+            tailer,
+            poller: None,
+            receiver: None,
+            batches,
+            registry: never(),
+            hooks: never(),
+            refresh,
+            fetched: never(),
+            stop: stop_rx,
+        };
+        (stop, thread::spawn(move || ingest.run(sources)))
+    }
+
+    /// Drives the real loop through a live burst kept queued for longer
+    /// than several hold caps: each cap rolls up what is stale and signals,
+    /// and the burst holds again, so the signals come one cap apart and none
+    /// finds a rollup stale (#146).
+    #[test]
+    fn a_burst_longer_than_the_hold_cap_signals_once_per_cap() {
+        const CAP: Duration = Duration::from_millis(200);
+        let dir = temp("cap");
+        let db = dir.join("strate.db");
+        let (seen, signals) = unbounded();
+        let on_change = move || {
+            let db = Store::open_reader(&db).expect("reader");
+            let stale: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM meta WHERE key GLOB 'rollup_stale:*'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("stale");
+            let _ = seen.send((Instant::now(), stale));
+        };
+        let mut ingest = ingest_in(dir.clone(), None, on_change);
+        ingest.hold_cap = CAP;
+        let (feed, batches) = unbounded();
+        feed.send(caught_up(&dir)).expect("queued");
+        // Keeps the burst queued until told to stop (or for 15 s at most).
+        let feeding = Arc::new(AtomicBool::new(true));
+        let feeder = {
+            let (feeding, dir) = (feeding.clone(), dir.clone());
+            let end = Instant::now() + Duration::from_secs(15);
+            let mut offset = 0;
+            let mut top_up = move || {
+                while feed.len() < 64 {
+                    feed.send(s1_batch(&dir, offset, "00:00")).expect("queued");
+                    offset += 10;
+                }
+            };
+            top_up();
+            thread::spawn(move || {
+                while feeding.load(Ordering::Acquire) && Instant::now() < end {
+                    top_up();
+                    thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+        let (stop, worker) = run_loop(ingest, &dir, batches);
+        let mut observed = vec![
+            signals
+                .recv_timeout(Duration::from_secs(10))
+                .expect("caught-up signals"),
+        ];
+        while observed.len() < 4 {
+            observed.push(
+                signals
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("a held burst signals at each cap"),
+            );
+        }
+        feeding.store(false, Ordering::Release);
+        feeder.join().expect("feeder");
+        drop(stop);
+        worker.join().expect("loop");
+        assert!(
+            observed.iter().all(|&(_, stale)| stale == 0),
+            "a signal fired with a rollup stale: {observed:?}"
+        );
+        for pair in observed.windows(2) {
+            let gap = pair[1].0 - pair[0].0;
+            assert!(gap >= CAP, "the burst held again for a cap: {gap:?}");
+        }
+    }
+
+    /// Writes a trigger into the store at `root` that rolls back the whole
+    /// transaction of any rollup of `s1`, so `Store::roll_up` fails.
+    fn fail_s1_rollups(root: &Path) {
+        rusqlite::Connection::open(root.join("strate.db"))
+            .expect("db")
+            .execute_batch(
+                "CREATE TRIGGER fail_s1 BEFORE UPDATE OF run_ms ON sessions
+                 WHEN NEW.session_id = 's1'
+                 BEGIN SELECT RAISE(ROLLBACK, 'lorem'); END;",
+            )
+            .expect("trigger");
+    }
+
+    /// A failed caught-up rollup, and a failed live batch's failed fallback,
+    /// keep the signal held instead of claiming the stale session fresh;
+    /// the next live batch that rolls it up lets it go (#146).
+    #[test]
+    fn a_failed_rollup_keeps_the_signal_held_until_one_succeeds() {
+        let mut ingest = ingest("rollup-fails", None);
+        let root = ingest.root.clone();
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+        fail_s1_rollups(&root);
+        ingest.batch(&caught_up(&root), false);
+        let now = Instant::now();
+        assert_eq!(ingest.notify.wait(now), None, "s1 is still stale");
+        assert!(!ingest.notify.take(now));
+        ingest.batch(&s1_batch(&root, 10, "00:30"), false);
+        assert!(!ingest.notify.take(now), "the fallback failed too");
+
+        rusqlite::Connection::open(root.join("strate.db"))
+            .expect("db")
+            .execute_batch("DROP TRIGGER fail_s1")
+            .expect("heal");
+        ingest.batch(&s1_batch(&root, 20, "01:00"), false);
+        assert!(ingest.notify.take(now), "rolled up: the signal goes");
+    }
+
+    /// A hold the cap ends lets the signal go even when its rollup fails
+    /// again: the cap bounds the hold (#146).
+    #[test]
+    fn the_cap_ends_a_hold_whose_rollup_keeps_failing() {
+        let mut ingest = ingest("cap-fails", None);
+        let root = ingest.root.clone();
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+        fail_s1_rollups(&root);
+        ingest.batch(&caught_up(&root), false);
+        let held = Instant::now();
+        ingest.lift_hold(held);
+        assert!(!ingest.notify.take(held), "not a cap old yet");
+        let capped = held + HOLD_CAP;
+        ingest.lift_hold(capped);
+        assert!(ingest.notify.take(capped), "the cap lets it go");
     }
 
     /// A mark from another source mid-burst waits for the burst's rollup
