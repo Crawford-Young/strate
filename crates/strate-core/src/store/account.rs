@@ -906,7 +906,10 @@ fn session(conn: &Connection, session_id: &str, tz: &TimeZone) -> Result<()> {
         let depth = latest.as_ref().map(|(model, usage)| {
             let depth =
                 Usage::from_json(&serde_json::from_str(usage).unwrap_or(Value::Null)).depth();
-            (depth as i64, cost::context_pct(depth, model))
+            (
+                i64::try_from(depth).unwrap_or(i64::MAX),
+                cost::context_pct(depth, model),
+            )
         });
         conn.prepare_cached(
             "UPDATE agents SET
