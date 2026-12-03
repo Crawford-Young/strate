@@ -608,7 +608,7 @@ impl Bucket {
             usage.cache_creation,
         ];
         for (sum, count) in r.tokens.iter_mut().zip(counts) {
-            *sum += count as i64;
+            *sum = sum.saturating_add(i64::try_from(count).unwrap_or(i64::MAX));
         }
     }
 
@@ -1037,6 +1037,24 @@ mod tests {
     use super::*;
     use crate::store::{Store, query_plan};
     use crate::tail::test_dir;
+
+    /// Two requests near `i64::MAX` saturate the per-model sums instead of
+    /// overflow-panicking, and a count above `i64::MAX` does not wrap (#201).
+    #[test]
+    fn rollup_token_sums_saturate_at_i64_max() {
+        let near = u64::try_from(i64::MAX).unwrap() - 1;
+        let usage = Usage {
+            input: near,
+            output: u64::MAX,
+            cache_read: near,
+            cache_creation: near,
+            ..Usage::default()
+        };
+        let mut bucket = Bucket::default();
+        bucket.request(0, None, &usage, None);
+        bucket.request(1, None, &usage, None);
+        assert_eq!(bucket.models[&None].tokens, [i64::MAX; 4]);
+    }
 
     const MS: Duration = Duration::from_millis(1);
 
