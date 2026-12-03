@@ -249,11 +249,13 @@ fn start_wait(conn: &Connection, agent: i64, tool: Option<&str>, start_ms: i64) 
     Ok(())
 }
 
-/// Ends `agent`'s open permission wait, if any, at `end_ms`: never before
-/// it started, as every caller ends it no earlier than the latest request.
+/// Ends `agent`'s open permission wait, if any, at `end_ms`, or at its start
+/// when that is earlier: a wall-clock step back can put a record's time
+/// before a request's, and an end before the start breaks the table's CHECK
+/// on every retry of the batch (#199).
 pub(super) fn end_wait(conn: &Connection, agent: i64, end_ms: i64) -> Result<()> {
     conn.prepare_cached(
-        "UPDATE permission_waits SET end_ms = ?2 WHERE agent = ?1 AND end_ms IS NULL",
+        "UPDATE permission_waits SET end_ms = max(?2, start_ms) WHERE agent = ?1 AND end_ms IS NULL",
     )?
     .execute(params![agent, end_ms])?;
     Ok(())

@@ -238,14 +238,19 @@ impl Usage {
     /// `depthOf`: the context the request read, input + cache read +
     /// cache write.
     pub fn depth(&self) -> u64 {
-        self.input + self.cache_read + self.cache_creation
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_creation)
     }
 
     /// The prompt audit-lib's `longPrompt` threshold reads: input + cache
     /// read + the two priced write tiers (not the write total, which a
     /// tier split may not sum to).
     fn prompt(&self) -> u64 {
-        self.input + self.cache_read + self.cache_write_5m + self.cache_write_1h
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write_5m)
+            .saturating_add(self.cache_write_1h)
     }
 }
 
@@ -361,6 +366,19 @@ mod tests {
         // A dated snapshot gets its base id's tier too.
         let snapshot = p.price(&haiku_5_5(1001), "claude-haiku-5-5-20261001");
         assert_eq!(snapshot, Some(over));
+    }
+
+    /// Counts come from transcripts: a hostile one must not overflow (a
+    /// panic in a debug build), and a saturated prompt is over the tier.
+    #[test]
+    fn counts_that_overflow_a_u64_saturate_instead_of_panicking() {
+        let usage = Usage::from_json(&json!({
+            "input_tokens": u64::MAX, "cache_read_input_tokens": 1,
+            "cache_creation_input_tokens": 1,
+            "cache_creation": {"ephemeral_5m_input_tokens": 1, "ephemeral_1h_input_tokens": 1}
+        }));
+        assert_eq!(usage.depth(), u64::MAX);
+        assert!(prices().price(&usage, "claude-haiku-5-5").is_some());
     }
 
     #[test]
