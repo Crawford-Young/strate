@@ -7,7 +7,7 @@
 //! function runs inside the caller's transaction.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Once;
+use std::sync::{Mutex, Once, PoisonError};
 
 use jiff::tz::TimeZone;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -212,7 +212,8 @@ pub(super) fn defer<'a>(conn: &Connection, ids: impl IntoIterator<Item = &'a str
     Ok(())
 }
 
-/// Recomputes every session marked stale; returns how many.
+/// Recomputes every session marked stale ([`rollup`]); returns how many it
+/// recomputed.
 pub(super) fn roll_up_stale(conn: &Connection) -> Result<usize> {
     let ids: Vec<String> = conn
         .prepare_cached(
@@ -221,21 +222,54 @@ pub(super) fn roll_up_stale(conn: &Connection) -> Result<usize> {
         )?
         .query_map([STALE], |r| r.get(0))?
         .collect::<Result<_>>()?;
-    rollup(conn, ids.iter().map(String::as_str))?;
-    Ok(ids.len())
+    rollup(conn, ids.iter().map(String::as_str))
 }
 
 /// Recomputes the rollups and audit cells of the given sessions and their
 /// agents, with days in the zone under meta `tz`, and clears their stale
-/// marks.
-pub(super) fn rollup<'a>(conn: &Connection, ids: impl IntoIterator<Item = &'a str>) -> Result<()> {
+/// marks; returns how many it recomputed. Each session is recomputed under
+/// its own savepoint (#146): one that fails is rolled back to its last
+/// rollup, marked stale for the next roll-up and logged, and fails neither
+/// the others nor the caller's transaction. Only a failure that ends the
+/// transaction itself (the savepoint is gone) is returned.
+pub(super) fn rollup<'a>(
+    conn: &Connection,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Result<usize> {
     let tz = zone(conn)?;
+    let mut done = 0;
     for id in ids {
-        session(conn, id, &tz)?;
-        conn.prepare_cached("DELETE FROM meta WHERE key = ?1")?
-            .execute([format!("{STALE}{id}")])?;
+        conn.execute_batch("SAVEPOINT rollup")?;
+        let recomputed = session(conn, id, &tz).and_then(|()| {
+            conn.prepare_cached("DELETE FROM meta WHERE key = ?1")?
+                .execute([format!("{STALE}{id}")])
+                .map(drop)
+        });
+        match recomputed {
+            Ok(()) => done += 1,
+            Err(e) => {
+                // A failure that rolled back the whole transaction took the
+                // savepoint with it; its "no such savepoint" would hide `e`.
+                if conn.execute_batch("ROLLBACK TO rollup").is_err() {
+                    return Err(e);
+                }
+                defer(conn, [id])?;
+                warn_failed(id, &e);
+            }
+        }
+        conn.execute_batch("RELEASE rollup")?;
     }
-    Ok(())
+    Ok(done)
+}
+
+/// Logs a session's failed rollup, once per session per process: a
+/// session that keeps failing is retried at every roll-up.
+fn warn_failed(id: &str, e: &rusqlite::Error) {
+    static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let mut warned = WARNED.lock().unwrap_or_else(PoisonError::into_inner);
+    if warned.insert(id.to_string()) {
+        eprintln!("strate: rollup of session {id} failed; it keeps its last rollup: {e}");
+    }
 }
 
 /// The machine's IANA zone; UTC when it has none to name (a fixed offset

@@ -47,8 +47,9 @@ pub struct Ingest<'a> {
 impl Store {
     /// Opens (or creates) the db at `path` in WAL mode with
     /// `synchronous=NORMAL` and foreign keys on, then applies any pending
-    /// migrations and brings the rollups and the agent model up to date.
-    /// Audit days are in the machine's zone.
+    /// migrations and brings the rollups and the agent model up to date. A
+    /// session whose rollup fails stays stale and fails nothing else (see
+    /// [`Store::roll_up`]). Audit days are in the machine's zone.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_in(path, &account::system_zone())
     }
@@ -144,7 +145,10 @@ impl Store {
     }
 
     /// Recomputes, in one transaction, the rollups of every session a
-    /// deferred batch left stale; returns how many.
+    /// deferred batch left stale; returns how many it recomputed. A session
+    /// whose recompute fails is not counted: it keeps its last rollup and
+    /// stays stale for the next roll-up, and the others still commit
+    /// (#146). Fails only when the transaction itself does.
     pub fn roll_up(&mut self) -> Result<usize> {
         let tx = self.transaction()?;
         let n = account::roll_up_stale(&tx.tx)?;
