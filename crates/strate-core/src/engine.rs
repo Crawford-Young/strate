@@ -44,6 +44,15 @@ const DISCOVERY_TRIES: u8 = 3;
 /// again (#146).
 const HOLD_CAP: Duration = Duration::from_secs(2);
 
+/// The wait before a batch whose insert failed is tried again; it doubles
+/// with each failure in a row, up to [`INSERT_RETRY_MAX`] (#192).
+const INSERT_RETRY: Duration = Duration::from_secs(1);
+const INSERT_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// How long a batch's insert may keep failing before the batch is dropped,
+/// so one the store never takes cannot stall ingest for good (#192).
+const INSERT_GIVE_UP: Duration = Duration::from_secs(300);
+
 /// Longest the thread sleeps with nothing pending.
 const IDLE: Duration = Duration::from_secs(3600);
 
@@ -226,6 +235,7 @@ impl Engine {
             progress: progress.clone(),
             notify: Throttle::new(config.debounce),
             hold_cap: HOLD_CAP,
+            unstored: None,
             discovery: Discovery::new(config.rediscover_after),
             fetcher,
             fetching: false,
@@ -541,6 +551,18 @@ impl Discovery {
     }
 }
 
+/// A batch whose insert failed, kept to try again: the tailer has moved
+/// past it, so it is not delivered again in this run (#192).
+struct Unstored {
+    batch: Batch,
+    /// When its insert first failed.
+    since: Instant,
+    /// The wait after its last failure.
+    after: Duration,
+    /// When it is tried again.
+    at: Instant,
+}
+
 struct Ingest<F> {
     root: PathBuf,
     store: Store,
@@ -548,6 +570,10 @@ struct Ingest<F> {
     notify: Throttle,
     /// [`HOLD_CAP`]; shorter in tests.
     hold_cap: Duration,
+    /// The batch whose insert failed, if any. While it is kept the loop
+    /// takes no batch from the tailer, which waits, so it costs one batch of
+    /// memory and every file's batches are stored in order.
+    unstored: Option<Unstored>,
     discovery: Discovery,
     /// Feeds the GitHub fetch thread; `None` with GitHub off or after the
     /// thread ended.
@@ -579,20 +605,30 @@ impl<F: FnMut()> Ingest<F> {
             sources.fetched.clone(),
             sources.cloud.clone(),
         );
+        let paused = never();
         loop {
             let now = Instant::now();
             let cap = self
                 .notify
                 .held
                 .map(|since| (since + self.hold_cap).saturating_duration_since(now));
-            let wait = [self.notify.wait(now), self.discovery.wait(now), cap]
+            let retry = self
+                .unstored
+                .as_ref()
+                .map(|u| u.at.saturating_duration_since(now));
+            let wait = [self.notify.wait(now), self.discovery.wait(now), cap, retry]
                 .into_iter()
                 .flatten()
                 .min()
                 .unwrap_or(IDLE);
+            let taking = if self.unstored.is_some() {
+                &paused
+            } else {
+                &batches
+            };
             select! {
                 recv(sources.stop) -> _ => break,
-                recv(batches) -> batch => match batch {
+                recv(taking) -> batch => match batch {
                     Ok(batch) => self.batch(&batch, !batches.is_empty()),
                     Err(_) => batches = never(),
                 },
@@ -632,6 +668,9 @@ impl<F: FnMut()> Ingest<F> {
                 .bytes_read
                 .store(sources.tailer.bytes_read(), Ordering::Relaxed);
             let now = Instant::now();
+            if self.unstored.as_ref().is_some_and(|u| now >= u.at) {
+                self.retry_insert(now, !batches.is_empty());
+            }
             if self.discovery.wait(now) == Some(Duration::ZERO) {
                 self.discover(now);
             }
@@ -652,7 +691,9 @@ impl<F: FnMut()> Ingest<F> {
     /// lasts [`HOLD_CAP`] at most ([`Self::lift_hold`], #146). A batch
     /// commits before its rollup runs, in a transaction of its own: the
     /// tailer has moved past it, so a rollup that fails, even one that ends
-    /// its transaction, must not take the batch with it (#185).
+    /// its transaction, must not take the batch with it (#185). A batch
+    /// whose insert fails is kept and tried again ([`Self::retry_insert`],
+    /// #192); a hold it leaves still ends at the cap.
     fn batch(&mut self, batch: &Batch, more: bool) {
         if batch.events.contains(&TailEvent::CaughtUp) {
             if !self.roll_up() {
@@ -663,14 +704,56 @@ impl<F: FnMut()> Ingest<F> {
             self.notify.mark();
             return;
         }
-        let live = self.progress.live.load(Ordering::Acquire);
-        if live {
+        if self.progress.live.load(Ordering::Acquire) {
             self.discovery.saw(&batch.path);
         }
-        match self.store.ingest_deferred(batch) {
-            Ok(()) => self.notify.mark(),
-            Err(e) => eprintln!("strate: ingest failed: {e}"),
+        if let Err(e) = self.store.ingest_deferred(batch) {
+            eprintln!(
+                "strate: ingest of {} failed, retrying: {e}",
+                batch.path.display()
+            );
+            let now = Instant::now();
+            self.unstored = Some(Unstored {
+                batch: batch.clone(),
+                since: now,
+                after: INSERT_RETRY,
+                at: now + INSERT_RETRY,
+            });
+            return;
         }
+        self.stored(more);
+    }
+
+    /// Tries the kept batch's insert again at `now`. A failure backs it off
+    /// again, doubling the wait up to [`INSERT_RETRY_MAX`], unless it has
+    /// failed for [`INSERT_GIVE_UP`]: then it is dropped, as every failed
+    /// batch was before #192, and the tailer's next batch goes on.
+    fn retry_insert(&mut self, now: Instant, more: bool) {
+        let Some(mut unstored) = self.unstored.take() else {
+            return;
+        };
+        let path = unstored.batch.path.display();
+        match self.store.ingest_deferred(&unstored.batch) {
+            Ok(()) => {
+                eprintln!("strate: ingest of {path} recovered");
+                self.stored(more);
+            }
+            Err(e) if now >= unstored.since + INSERT_GIVE_UP => {
+                eprintln!("strate: ingest of {path} gave up, dropping a batch: {e}");
+            }
+            Err(_) => {
+                unstored.after = (unstored.after * 2).min(INSERT_RETRY_MAX);
+                unstored.at = now + unstored.after;
+                self.unstored = Some(unstored);
+            }
+        }
+    }
+
+    /// After a batch is stored, with `more` queued behind it: marks the
+    /// change and, once live, rolls up or holds the signal ([`Self::batch`]).
+    fn stored(&mut self, more: bool) {
+        self.notify.mark();
+        let live = self.progress.live.load(Ordering::Acquire);
         if live && more {
             self.hold();
         } else if live {
@@ -1001,6 +1084,7 @@ mod tests {
             progress: Arc::default(),
             notify: Throttle::new(Duration::ZERO),
             hold_cap: HOLD_CAP,
+            unstored: None,
             discovery: Discovery::new(Duration::ZERO),
             fetcher,
             fetching: false,
@@ -1551,6 +1635,181 @@ mod tests {
             "held until the cap: {:?}",
             signalled - sent
         );
+    }
+
+    /// Makes every insert of the event `uuid` into the store at `root` fail,
+    /// failing the batch's whole transaction, until [`heal_inserts`].
+    fn fail_inserts_of(root: &Path, uuid: &str) {
+        rusqlite::Connection::open(root.join("strate.db"))
+            .expect("db")
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_insert BEFORE INSERT ON events
+                 WHEN NEW.uuid = '{uuid}'
+                 BEGIN SELECT RAISE(ABORT, 'lorem'); END;"
+            ))
+            .expect("trigger");
+    }
+
+    fn heal_inserts(root: &Path) {
+        rusqlite::Connection::open(root.join("strate.db"))
+            .expect("db")
+            .execute_batch("DROP TRIGGER fail_insert")
+            .expect("heal");
+    }
+
+    /// s1's stored event uuids, in insert order.
+    fn s1_uuids(db: &Path) -> Vec<String> {
+        let db = Store::open_reader(db).expect("reader");
+        let mut stmt = db
+            .prepare("SELECT uuid FROM events WHERE session_id = 's1' ORDER BY id")
+            .expect("query");
+        stmt.query_map([], |r| r.get(0))
+            .expect("rows")
+            .collect::<rusqlite::Result<_>>()
+            .expect("uuids")
+    }
+
+    /// Drives the real loop: a live batch whose insert fails is kept and
+    /// tried again, and the tailer's next batch waits behind it, so once
+    /// the store takes it the batch is stored, in its file's order (#192).
+    #[test]
+    fn a_live_batch_whose_insert_fails_is_stored_on_a_retry() {
+        const GUARD: Duration = Duration::from_secs(10);
+        let dir = temp("insert-retry");
+        let db = dir.join("strate.db");
+        let (tell, signals) = unbounded();
+        let ingest = ingest_in(dir.clone(), None, {
+            let db = db.clone();
+            move || {
+                let _ = tell.send(s1_uuids(&db));
+            }
+        });
+        fail_inserts_of(&dir, "s1-u0");
+        // Unbuffered, so a send returns once the loop has taken the batch.
+        let (feed, batches) = bounded(0);
+        let (stop, worker) = run_loop(ingest, &dir, batches);
+        feed.send_timeout(caught_up(&dir), GUARD).expect("taken");
+        signals.recv_timeout(GUARD).expect("caught-up signals");
+        feed.send_timeout(s1_batch(&dir, 0, "00:00"), GUARD)
+            .expect("taken");
+        // Taken at once unless the loop holds the tailer back.
+        let next = feed.send_timeout(s1_batch(&dir, 10, "00:30"), Duration::from_millis(300));
+        let waited = next.is_err();
+        heal_inserts(&dir);
+        if let Err(next) = next {
+            feed.send_timeout(next.into_inner(), GUARD)
+                .expect("taken once the failed batch is stored");
+        }
+        let mut observed = Vec::new();
+        while observed
+            .last()
+            .is_none_or(|uuids: &Vec<String>| !uuids.contains(&"s1-u10".to_string()))
+        {
+            observed.push(
+                signals
+                    .recv_timeout(GUARD)
+                    .unwrap_or_else(|_| panic!("the next batch is stored; saw {observed:?}")),
+            );
+        }
+        drop(stop);
+        worker.join().expect("loop");
+        assert_eq!(
+            s1_uuids(&db),
+            ["s1-u0", "s1-u10"],
+            "the failed batch is stored on a retry, before the next one"
+        );
+        assert!(waited, "the next batch waited behind the failed one");
+    }
+
+    /// Drives the real loop: a live burst holds the signal, and its next
+    /// batch's insert fails and keeps failing; the cap still lets the
+    /// signal go, with the stored batch rolled up (#146, #192).
+    #[test]
+    fn a_hold_ends_at_the_cap_while_a_failed_insert_waits() {
+        const CAP: Duration = Duration::from_millis(200);
+        let dir = temp("insert-cap");
+        let (tell, signals) = unbounded();
+        let mut ingest = ingest_in(dir.clone(), None, {
+            let db = dir.join("strate.db");
+            move || {
+                let db = Store::open_reader(&db).expect("reader");
+                let s2_stale: i64 = db
+                    .query_row(
+                        "SELECT count(*) FROM meta WHERE key = 'rollup_stale:s2'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .expect("stale");
+                let _ = tell.send((Instant::now(), s2_stale));
+            }
+        });
+        ingest.hold_cap = CAP;
+        fail_inserts_of(&dir, "s1-u0");
+        let (feed, batches) = unbounded();
+        // Queued together, so the s2 batch holds for the s1 one behind it.
+        for batch in [
+            caught_up(&dir),
+            session_batch(&dir, "s2", 0, "00:00"),
+            s1_batch(&dir, 0, "00:00"),
+        ] {
+            feed.send(batch).expect("queued");
+        }
+        let sent = Instant::now();
+        let (stop, worker) = run_loop(ingest, &dir, batches);
+        signals
+            .recv_timeout(Duration::from_secs(10))
+            .expect("caught-up signals");
+        let (signalled, s2_stale) = signals
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the cap lets the held signal go");
+        drop(stop);
+        worker.join().expect("loop");
+        assert_eq!(
+            s1_uuids(&dir.join("strate.db")),
+            Vec::<String>::new(),
+            "s1 still fails"
+        );
+        assert_eq!(s2_stale, 0, "the cap rolled up the stored batch");
+        assert!(
+            signalled - sent >= CAP,
+            "held until the cap: {:?}",
+            signalled - sent
+        );
+    }
+
+    /// A batch whose insert keeps failing is retried on a backoff that
+    /// doubles up to its max, and is dropped only once it has failed for
+    /// the give-up; the next batch is then stored (#192).
+    #[test]
+    fn a_batch_whose_insert_keeps_failing_is_dropped_after_the_give_up() {
+        let mut ingest = ingest("give-up", None);
+        let root = ingest.root.clone();
+        let db = root.join("strate.db");
+        fail_inserts_of(&root, "s1-u0");
+        let before = Instant::now();
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+        let after = Instant::now();
+        assert!(!ingest.notify.dirty, "nothing stored");
+        let kept = ingest.unstored.as_ref().expect("kept");
+        assert!(kept.at >= before + INSERT_RETRY && kept.at <= after + INSERT_RETRY);
+        // It first failed at or after `before`, so it is kept until then.
+        let mut now = kept.at;
+        let mut waits = Vec::new();
+        while now < before + INSERT_GIVE_UP {
+            ingest.retry_insert(now, false);
+            let kept = ingest.unstored.as_ref().expect("kept until the give-up");
+            assert_eq!(kept.at, now + kept.after);
+            waits.push(kept.after.as_secs());
+            now = kept.at;
+        }
+        assert_eq!(waits[..5], [2, 4, 8, 16, 30]);
+        assert!(waits[5..].iter().all(|&w| w == 30), "{waits:?}");
+        ingest.retry_insert(after + INSERT_GIVE_UP, false);
+        assert!(ingest.unstored.is_none(), "dropped");
+        assert!(s1_uuids(&db).is_empty());
+        ingest.batch(&s1_batch(&root, 10, "00:30"), false);
+        assert_eq!(s1_uuids(&db), ["s1-u10"], "the next batch goes on");
+        assert!(ingest.notify.dirty);
     }
 
     /// A mark from another source mid-burst waits for the burst's rollup
