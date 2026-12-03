@@ -61,6 +61,20 @@ describe('AuditTable', () => {
     expect(picked).toEqual([])
   })
 
+  it('pins the Name column, and only it, while the table scrolls sideways (#195)', () => {
+    render(table([web]))
+    fireEvent.click(screen.getByRole('button', { name: 'Expand repo acme/web' }))
+    const [name, ...rest] = screen.getAllByRole('columnheader')
+    expect(name).toHaveTextContent('Name')
+    expect(name).toHaveAttribute('data-pinned', 'true')
+    rest.forEach((h) => expect(h).not.toHaveAttribute('data-pinned'))
+    for (const label of ['acme/web', '#1 Fix']) {
+      const [first, ...others] = within(row(label)).getAllByRole('cell')
+      expect(first).toHaveAttribute('data-pinned', 'true')
+      others.forEach((c) => expect(c).not.toHaveAttribute('data-pinned'))
+    }
+  })
+
   it('passes the path and label of the row picked', () => {
     const picked: unknown[] = []
     render(table([web], { onSelect: (...args) => picked.push(args) }))
