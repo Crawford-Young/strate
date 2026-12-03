@@ -437,9 +437,40 @@ fn covered(mut spans: Vec<(i64, i64)>) -> Option<i64> {
 
 impl Tokens {
     pub(super) fn add(&mut self, other: &Self) {
-        self.input += other.input;
-        self.output += other.output;
-        self.cache_read += other.cache_read;
-        self.cache_write += other.cache_write;
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adding_tokens_saturates_at_i64_max() {
+        let mut total = Tokens {
+            input: i64::MAX,
+            output: i64::MAX,
+            cache_read: i64::MAX,
+            cache_write: 1,
+        };
+        total.add(&Tokens {
+            input: 1,
+            output: i64::MAX,
+            cache_read: 5,
+            cache_write: i64::MAX,
+        });
+        let max = i64::MAX;
+        assert_eq!(
+            total,
+            Tokens {
+                input: max,
+                output: max,
+                cache_read: max,
+                cache_write: max
+            }
+        );
     }
 }
