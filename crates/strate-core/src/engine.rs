@@ -1079,6 +1079,39 @@ mod tests {
         assert!(ingest.notify.take(capped), "the cap lets it go");
     }
 
+    /// With nothing else to wake it, the real loop wakes for the cap: a
+    /// failed caught-up rollup holds the signal, and with no batch after it
+    /// the signal still goes one cap later (#146).
+    #[test]
+    fn the_loop_wakes_for_the_cap_with_nothing_else_pending() {
+        const CAP: Duration = Duration::from_millis(200);
+        let dir = temp("cap-wake");
+        let (seen, signals) = unbounded();
+        let mut ingest = ingest_in(dir.clone(), None, move || {
+            let _ = seen.send(Instant::now());
+        });
+        ingest.hold_cap = CAP;
+        ingest
+            .store
+            .ingest_deferred(&s1_batch(&dir, 0, "00:00"))
+            .expect("s1 left stale");
+        fail_s1_rollups(&dir);
+        let (feed, batches) = unbounded();
+        feed.send(caught_up(&dir)).expect("queued");
+        let started = Instant::now();
+        let (stop, worker) = run_loop(ingest, &dir, batches);
+        let signalled = signals
+            .recv_timeout(CAP + Duration::from_secs(2))
+            .expect("the cap wakes the loop and signals");
+        drop(stop);
+        worker.join().expect("loop");
+        assert!(
+            signalled - started >= CAP,
+            "held until the cap: {:?}",
+            signalled - started
+        );
+    }
+
     /// A mark from another source mid-burst waits for the burst's rollup
     /// too; with nothing deferred it is due at once (#114).
     #[test]
