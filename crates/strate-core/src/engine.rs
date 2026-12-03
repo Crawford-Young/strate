@@ -71,7 +71,11 @@ pub struct Config {
     /// How the transcript tailer reads: batch and chunk sizes and the rescan
     /// interval.
     pub tail: TailOptions,
-    /// Shortest gap between two change notifications.
+    /// Shortest gap between two change notifications. A live burst's capped
+    /// release (`HOLD_CAP`, 2 s) ignores it: that signal goes at the cap
+    /// even when the last one was less than `debounce` ago, so a `debounce`
+    /// at or above the cap cannot delay it to a later cap (#180). Nothing is
+    /// clamped or rejected.
     pub debounce: Duration,
     /// Shortest gap between two discovery passes.
     pub rediscover_after: Duration,
@@ -686,7 +690,9 @@ impl<F: FnMut()> Ingest<F> {
 
     /// Ends a hold [`HOLD_CAP`] old at `now`: rolls up what is stale and
     /// lets the signal go, even when that rollup fails, so a long burst
-    /// signals once per cap; its next batch holds again (#146).
+    /// signals once per cap; its next batch holds again (#146). The release
+    /// bypasses the debounce: a `debounce` at or above the cap would else
+    /// refuse it (#180).
     fn lift_hold(&mut self, now: Instant) {
         if self
             .notify
@@ -695,6 +701,7 @@ impl<F: FnMut()> Ingest<F> {
         {
             self.roll_up();
             self.notify.held = None;
+            self.notify.last = None;
         }
     }
 
@@ -1185,6 +1192,53 @@ mod tests {
             let gap = pair[1].0 - pair[0].0;
             assert!(gap >= CAP, "the burst held again for a cap: {gap:?}");
         }
+    }
+
+    /// Drives the real loop with a debounce far above the hold cap: the
+    /// capped release signals anyway, at the cap and not at a later one
+    /// (#180).
+    #[test]
+    fn a_debounce_above_the_cap_does_not_delay_the_capped_signal() {
+        const CAP: Duration = Duration::from_millis(200);
+        let dir = temp("cap-debounce");
+        let (seen, signals) = unbounded();
+        let mut ingest = ingest_in(dir.clone(), None, move || {
+            let _ = seen.send(Instant::now());
+        });
+        ingest.hold_cap = CAP;
+        ingest.notify = Throttle::new(Duration::from_secs(3600));
+        let (feed, batches) = unbounded();
+        feed.send(caught_up(&dir)).expect("queued");
+        let feeding = Arc::new(AtomicBool::new(true));
+        let feeder = {
+            let (feeding, dir) = (feeding.clone(), dir.clone());
+            let end = Instant::now() + Duration::from_secs(15);
+            let mut offset = 0;
+            let mut top_up = move || {
+                while feed.len() < 64 {
+                    feed.send(s1_batch(&dir, offset, "00:00")).expect("queued");
+                    offset += 10;
+                }
+            };
+            top_up();
+            thread::spawn(move || {
+                while feeding.load(Ordering::Acquire) && Instant::now() < end {
+                    top_up();
+                    thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+        let (stop, worker) = run_loop(ingest, &dir, batches);
+        let first = signals
+            .recv_timeout(Duration::from_secs(10))
+            .expect("caught-up signals");
+        let capped = signals.recv_timeout(Duration::from_secs(5));
+        feeding.store(false, Ordering::Release);
+        feeder.join().expect("feeder");
+        drop(stop);
+        worker.join().expect("loop");
+        let capped = capped.expect("the capped release signals despite the debounce");
+        assert!(capped - first >= CAP, "held until the cap");
     }
 
     /// Writes a trigger into the store at `root` that rolls back the whole
