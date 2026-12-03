@@ -728,6 +728,9 @@ impl<F: FnMut()> Ingest<F> {
     /// again, doubling the wait up to [`INSERT_RETRY_MAX`], unless it has
     /// failed for [`INSERT_GIVE_UP`]: then it is dropped, as every failed
     /// batch was before #192, and the tailer's next batch goes on.
+    /// No content makes an insert fail (#199, pinned by
+    /// `hostile_content_never_fails_an_insert`), so every failure is the
+    /// store's and worth the retry.
     fn retry_insert(&mut self, now: Instant, more: bool) {
         let Some(mut unstored) = self.unstored.take() else {
             return;
