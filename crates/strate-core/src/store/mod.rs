@@ -298,18 +298,28 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    /// A roll-up records each session's outcome in its backoff (#173): a
-    /// failure backs it off, and a success forgets it, so a session that
-    /// recovers and fails again waits the first backoff, not a doubled one.
-    #[test]
-    fn a_roll_up_records_each_sessions_outcome_in_its_backoff() {
-        const FIRST: Duration = Duration::from_secs(10);
-        let dir = test_dir("retry-wiring");
-        let db = dir.join("strate.db");
-        let mut store = Store::open(&db).expect("open");
-        store.set_retry_after(FIRST);
-        let path: Arc<Path> = dir.join("projects/-work-x/s1.jsonl").into();
-        let stale_s1 = |store: &mut Store, offset: u64| {
+    /// The first wait in the retry tests: long enough that only a roll-up
+    /// at a chosen `now` can outwait it.
+    const FIRST: Duration = Duration::from_secs(10);
+
+    /// A store whose session `s1` a test can leave stale, make fail and
+    /// heal, rolled up at a chosen time.
+    struct S1 {
+        dir: std::path::PathBuf,
+        store: Store,
+    }
+
+    impl S1 {
+        fn new(name: &str) -> Self {
+            let dir = test_dir(name);
+            let mut store = Store::open(dir.join("strate.db")).expect("open");
+            store.set_retry_after(FIRST);
+            Self { dir, store }
+        }
+
+        /// Stores a record of s1 at `offset` and leaves its rollup stale.
+        fn stale(&mut self, offset: u64) {
+            let path: Arc<Path> = self.dir.join("projects/-work-x/s1.jsonl").into();
             let value = serde_json::json!({"type": "user", "uuid": format!("u{offset}"),
                 "timestamp": "2026-10-03T10:00:00.000Z", "message": {"content": "Lorem."}});
             let events = vec![TailEvent::Record {
@@ -318,45 +328,117 @@ mod tests {
                 value,
             }];
             let batch = Batch {
-                path: path.clone(),
+                path,
                 events,
                 checkpoint: None,
             };
-            store.ingest_deferred(&batch).expect("s1 left stale");
-        };
-        let sql = |sql: &str| Connection::open(&db).expect("db").execute_batch(sql);
-        let fail = || {
-            sql("CREATE TRIGGER fail_s1 BEFORE UPDATE OF run_ms ON sessions
-                 WHEN NEW.session_id = 's1' BEGIN SELECT RAISE(ABORT, 'lorem'); END;")
-            .expect("fail")
-        };
-        let heal = || sql("DROP TRIGGER fail_s1").expect("heal");
-        let roll_up_at = |store: &mut Store, now: Instant| {
-            let tx = store.transaction().expect("tx");
-            let n = account::roll_up_stale(&tx.tx, &mut tx.retries.borrow_mut(), now);
-            tx.commit().expect("commit");
-            n.expect("roll up")
-        };
+            self.store.ingest_deferred(&batch).expect("s1 left stale");
+        }
 
+        fn sql(&self, sql: &str) {
+            Connection::open(self.dir.join("strate.db"))
+                .expect("db")
+                .execute_batch(sql)
+                .expect(sql);
+        }
+
+        /// Makes every rollup of s1 fail: `raise` is `ABORT` (s1 alone) or
+        /// `ROLLBACK` (the whole transaction).
+        fn fail(&self, raise: &str) {
+            self.sql(&format!(
+                "CREATE TRIGGER fail_s1 BEFORE UPDATE OF run_ms ON sessions
+                 WHEN NEW.session_id = 's1' BEGIN SELECT RAISE({raise}, 'lorem'); END;"
+            ));
+        }
+
+        fn heal(&self) {
+            self.sql("DROP TRIGGER fail_s1");
+        }
+
+        /// [`Store::roll_up`] as if at `now`.
+        fn roll_up_at(&mut self, now: Instant) -> Result<usize> {
+            let tx = self.store.transaction()?;
+            let n = account::roll_up_stale(&tx.tx, &mut tx.retries.borrow_mut(), now)?;
+            tx.commit()?;
+            Ok(n)
+        }
+    }
+
+    impl Drop for S1 {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// A roll-up records each session's outcome in its backoff (#173): a
+    /// failure backs it off, and a success forgets it, so a session that
+    /// recovers and fails again waits the first backoff, not a doubled one.
+    #[test]
+    fn a_roll_up_records_each_sessions_outcome_in_its_backoff() {
+        let mut s1 = S1::new("retry-wiring");
         let t0 = Instant::now();
-        stale_s1(&mut store, 0);
-        fail();
-        assert_eq!(roll_up_at(&mut store, t0), 0, "failed");
-        heal();
-        assert_eq!(roll_up_at(&mut store, t0 + FIRST), 1, "recovered");
+        s1.stale(0);
+        s1.fail("ABORT");
+        assert_eq!(s1.roll_up_at(t0), Ok(0), "failed");
+        s1.heal();
+        assert_eq!(s1.roll_up_at(t0 + FIRST), Ok(1), "recovered");
 
-        stale_s1(&mut store, 10);
-        fail();
+        s1.stale(10);
+        s1.fail("ABORT");
         let t1 = t0 + FIRST;
-        assert_eq!(roll_up_at(&mut store, t1), 0, "failed again");
-        heal();
-        assert_eq!(
-            roll_up_at(&mut store, t1 + FIRST),
-            1,
-            "the backoff started over"
+        assert_eq!(s1.roll_up_at(t1), Ok(0), "failed again");
+        s1.heal();
+        assert_eq!(s1.roll_up_at(t1 + FIRST), Ok(1), "the backoff started over");
+    }
+
+    /// A failure that rolls back the whole transaction backs its session
+    /// off too, though nothing it wrote is kept (#173).
+    #[test]
+    fn a_failure_that_ends_the_transaction_backs_its_session_off() {
+        let mut s1 = S1::new("retry-rollback");
+        let t0 = Instant::now();
+        s1.stale(0);
+        s1.fail("ROLLBACK");
+        assert!(s1.roll_up_at(t0).is_err(), "the transaction is gone");
+        s1.heal();
+        assert_eq!(s1.roll_up_at(t0), Ok(0), "backing off");
+        assert_eq!(s1.roll_up_at(t0 + FIRST), Ok(1), "retried after it");
+    }
+
+    thread_local! {
+        static LOGGED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// A failed rollup is logged when a run of failures starts: through
+    /// fail, fail again, recover, fail, a session is logged twice (#181).
+    #[test]
+    fn a_session_that_recovers_and_fails_again_is_logged_twice() {
+        let mut s1 = S1::new("retry-log");
+        s1.store.retries = RefCell::new(
+            account::Retries::new(FIRST)
+                .logging_to(|line| LOGGED.with(|l| l.borrow_mut().push(line.to_string()))),
         );
-        drop(store);
-        std::fs::remove_dir_all(dir).expect("cleanup");
+        let t0 = Instant::now();
+        s1.stale(0);
+        s1.fail("ABORT");
+        assert_eq!(s1.roll_up_at(t0), Ok(0), "failed: logged");
+        s1.stale(10);
+        assert_eq!(s1.roll_up_at(t0), Ok(0), "its records retried it: quiet");
+        s1.heal();
+        s1.stale(20);
+        assert_eq!(s1.roll_up_at(t0), Ok(1), "recovered");
+        s1.stale(30);
+        s1.fail("ABORT");
+        assert_eq!(s1.roll_up_at(t0), Ok(0), "failed again: logged again");
+
+        let logged = LOGGED.with(|l| l.take());
+        assert_eq!(logged.len(), 2, "{logged:?}");
+        assert!(
+            logged
+                .iter()
+                .all(|l| l.starts_with("strate: rollup of session s1 failed")),
+            "{logged:?}"
+        );
     }
 
     #[test]
