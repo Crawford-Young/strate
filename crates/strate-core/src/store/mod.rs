@@ -140,7 +140,10 @@ impl Store {
     }
 
     /// Stores one batch and its checkpoint in one transaction, with what
-    /// it changes (see [`Ingest::batch`]).
+    /// it changes (see [`Ingest::batch`]). A rollup failure that ends the
+    /// transaction stores none of the batch; a caller that cannot deliver
+    /// it again, as the engine cannot, stores it with
+    /// [`Store::ingest_deferred`] and then calls [`Store::roll_up`] (#185).
     pub fn ingest(&mut self, batch: &Batch) -> Result<()> {
         let tx = self.transaction()?;
         tx.batch(batch)?;

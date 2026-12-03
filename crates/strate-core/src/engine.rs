@@ -644,8 +644,11 @@ impl<F: FnMut()> Ingest<F> {
     /// burst recomputes each session once, at caught-up or at its last
     /// batch. A live burst holds the change signal, every source's, until
     /// that rollup ran, so no signal finds a live session stale (#114); so
-    /// does a failed caught-up or fallback rollup, until one succeeds. The
-    /// hold lasts [`HOLD_CAP`] at most ([`Self::lift_hold`], #146).
+    /// does a failed caught-up or live rollup, until one succeeds. The hold
+    /// lasts [`HOLD_CAP`] at most ([`Self::lift_hold`], #146). A batch
+    /// commits before its rollup runs, in a transaction of its own: the
+    /// tailer has moved past it, so a rollup that fails, even one that ends
+    /// its transaction, must not take the batch with it (#185).
     fn batch(&mut self, batch: &Batch, more: bool) {
         if batch.events.contains(&TailEvent::CaughtUp) {
             if !self.roll_up() {
@@ -660,22 +663,18 @@ impl<F: FnMut()> Ingest<F> {
         if live {
             self.discovery.saw(&batch.path);
         }
-        let stored = if live && !more {
-            self.store.ingest(batch)
-        } else {
-            self.store.ingest_deferred(batch)
-        };
-        match &stored {
+        match self.store.ingest_deferred(batch) {
             Ok(()) => self.notify.mark(),
             Err(e) => eprintln!("strate: ingest failed: {e}"),
         }
         if live && more {
             self.hold();
-        } else if live && self.notify.held.is_some() {
-            // A live batch rolls up every stale session with it; a failed
-            // one leaves the burst's to this.
-            if stored.is_ok() || self.roll_up() {
+        } else if live {
+            // Rolls up every stale session: the batch's and the burst's.
+            if self.roll_up() {
                 self.notify.held = None;
+            } else {
+                self.hold();
             }
         }
     }
@@ -1372,11 +1371,11 @@ mod tests {
         run.stop();
     }
 
-    /// A failed caught-up rollup, and a failed live batch's failed fallback,
-    /// keep the signal held instead of claiming the stale session fresh;
-    /// the next live batch that rolls it up lets it go (#146). With no
-    /// backoff, so each roll-up here retries s1; with one, the fallback
-    /// skips the s1 that just failed (#173).
+    /// A failed caught-up rollup, and a live batch's failed rollup, keep
+    /// the signal held instead of claiming the stale session fresh; the
+    /// next live batch that rolls it up lets it go (#146). With no backoff,
+    /// so each roll-up here retries s1; with one, the live rollup would
+    /// skip the s1 that just failed (#173).
     #[test]
     fn a_failed_rollup_keeps_the_signal_held_until_one_succeeds() {
         let mut ingest = ingest("rollup-fails", None);
@@ -1389,7 +1388,7 @@ mod tests {
         assert_eq!(ingest.notify.wait(now), None, "s1 is still stale");
         assert!(!ingest.notify.take(now));
         ingest.batch(&s1_batch(&root, 10, "00:30"), false);
-        assert!(!ingest.notify.take(now), "the fallback failed too");
+        assert!(!ingest.notify.take(now), "its rollup failed too");
 
         rusqlite::Connection::open(root.join("strate.db"))
             .expect("db")
@@ -1447,6 +1446,47 @@ mod tests {
             "held until the cap: {:?}",
             signalled - started
         );
+    }
+
+    /// Drives the real loop: a live batch whose rollup rolls back the whole
+    /// transaction is still stored, its session left stale for a retry, so
+    /// nothing the tailer has moved past is lost (#185). The failed rollup
+    /// holds the signal until the cap, as a failed caught-up one does.
+    #[test]
+    fn a_live_batch_is_stored_when_its_rollup_rolls_back_the_transaction() {
+        const CAP: Duration = Duration::from_millis(200);
+        let dir = temp("rollback-batch");
+        let (tell, signals) = unbounded();
+        let mut ingest = ingest_in(dir.clone(), None, move || {
+            let _ = tell.send(());
+        });
+        ingest.hold_cap = CAP;
+        fail_s1_rollups(&dir);
+        let (feed, batches) = unbounded();
+        feed.send(caught_up(&dir)).expect("queued");
+        let (stop, worker) = run_loop(ingest, &dir, batches);
+        signals
+            .recv_timeout(Duration::from_secs(10))
+            .expect("caught-up signals");
+        feed.send(s1_batch(&dir, 0, "00:00")).expect("queued");
+        // Only the s1 batch can mark a change from here, so a signal means
+        // the loop has handled it; with none, the store says why.
+        let signalled = signals.recv_timeout(Duration::from_secs(10)).is_ok();
+        drop(stop);
+        worker.join().expect("loop");
+        let db = Store::open_reader(dir.join("strate.db")).expect("reader");
+        let one = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).expect(sql) };
+        assert_eq!(
+            one("SELECT count(*) FROM events WHERE session_id = 's1'"),
+            1,
+            "the live batch is stored"
+        );
+        assert_eq!(
+            one("SELECT count(*) FROM meta WHERE key = 'rollup_stale:s1'"),
+            1,
+            "its rollup is owed"
+        );
+        assert!(signalled, "the cap lets the held signal go");
     }
 
     /// A mark from another source mid-burst waits for the burst's rollup
