@@ -2,9 +2,10 @@
 //! row's own records (its session and agent id; the orchestrator's agent id
 //! is NULL) from `events.raw`, in the order they were stored.
 //!
-//! - A `user` record is a prompt unless it is `isMeta`, a compact summary,
-//!   not typed by a human (an `origin.kind` other than `human`, else a
-//!   `<task-notification`), command noise (text opening `<command-` or
+//! - A `user` record not of origin `peer` (see below) is a prompt unless it
+//!   is `isMeta`, a compact summary, not typed by a human (an
+//!   `origin.kind` other than `human`, else a `<task-notification`),
+//!   command noise (text opening `<command-` or
 //!   `<local-command-`) or only carries tool results. A slash command's
 //!   record reads as `/name args`. A `<teammate-message>` is the teammate's
 //!   prompt, its tags stripped, as is a `<cross-session-message>`: blocks
@@ -17,8 +18,8 @@
 //! - A `user` record of origin `peer` (#138; every real one is `isMeta`) is
 //!   a message from another session or a teammate: it gives only its
 //!   teammate-message and cross-session-message blocks, each with its
-//!   sender as above, never the fixed sender-less text around them, and
-//!   nothing when it has no block (a subagent's hand-back, or a record that
+//!   sender as above (none when the tag names no one), never the fixed
+//!   sender-less text around them, and nothing when it has no block (a subagent's hand-back, or a record that
 //!   only quotes a tag). Reminder blocks are stripped first here too.
 //! - An `assistant` record gives one entry per text, thinking or tool_use
 //!   block. A thinking block with no text (redacted: a signature only) is
