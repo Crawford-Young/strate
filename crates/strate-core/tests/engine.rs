@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use strate_core::cloud;
 use strate_core::engine::{Config, DEBOUNCE, Engine, REDISCOVER_AFTER, Status};
 use strate_core::registry::Runner;
 use strate_core::store::Store;
@@ -163,5 +164,60 @@ fn on_change_fires_after_a_change() {
             >= 1),
         "on_change never fired for the new transcript"
     );
+    engine.stop();
+}
+
+/// One page of comments holding a one-session roster.
+const ROSTER_PAGE: &[u8] = br#"[{"id":1,"updated_at":"2026-12-03T10:00:30Z","author_association":"OWNER","body":"<!-- strate-roster -->\n```json\n{\"schema\":1,\"written_at\":\"2026-12-03T10:00:00Z\",\"sessions\":[{\"id\":\"session_lorem1\",\"parent_id\":null,\"title\":\"Lorem director\",\"status_bucket\":\"working\",\"model\":null,\"tags\":[],\"updated_at\":\"2026-12-03T10:00:00Z\",\"url\":\"https://claude.ai/code/session_lorem1\"}]}\n```"}]"#;
+
+fn cloud_tabs(db: &std::path::Path) -> usize {
+    let conn = Store::open_reader(db).expect("reader");
+    strate_core::store::views::workstreams(&conn)
+        .expect("workstreams")
+        .iter()
+        .filter(|w| w.cloud)
+        .count()
+}
+
+#[test]
+fn cloud_is_read_at_start_and_every_period_and_off_drops_its_rows() {
+    let root_dir = Scratch::new("root");
+    let db_dir = Scratch::new("db");
+    let root = root_dir.path();
+    let db = db_dir.path().join("cloud.sqlite");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let runner: cloud::Runner = Box::new(move |args| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            args,
+            [
+                "api",
+                "repos/lorem/ledger/issues/7/comments?per_page=100&page=1"
+            ]
+        );
+        Ok(ROSTER_PAGE.to_vec())
+    });
+    let mut options = cloud::Options::new("lorem/ledger#7".parse().expect("source"), runner);
+    assert_eq!(options.every, cloud::EVERY);
+    options.every = Duration::from_millis(25);
+    let mut config = Config::new(root.clone(), db.clone());
+    assert!(config.cloud.is_none(), "off unless the host sets a source");
+    config.cloud = Some(options);
+    let engine = Engine::start(config, || {}).unwrap();
+    assert!(
+        wait_for(Duration::from_secs(5), || cloud_tabs(&db) == 1),
+        "the roster never landed"
+    );
+    assert!(
+        wait_for(Duration::from_secs(2), || calls.load(Ordering::SeqCst) >= 3),
+        "read {} times, wanted at least 3 within 2 s",
+        calls.load(Ordering::SeqCst)
+    );
+    engine.stop();
+
+    // A restart with cloud off reads nothing and draws nothing.
+    let engine = Engine::start(Config::new(root, db.clone()), || {}).unwrap();
+    assert_eq!(cloud_tabs(&db), 0);
     engine.stop();
 }

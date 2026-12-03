@@ -27,6 +27,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     include_str!("0022_drop_workstreams.sql"),
     include_str!("0023_every_lane.sql"),
     include_str!("0024_drop_intents.sql"),
+    include_str!("0025_cloud.sql"),
 ];
 
 /// Applies every migration past the db's `user_version`, each in its own
@@ -152,7 +153,7 @@ mod tests {
              INSERT INTO intents (parent_agent, correlated_agent) VALUES (1, 2);",
         )
         .expect("v23 rows");
-        migrate(&mut conn, MIGRATIONS).expect("v24");
+        migrate(&mut conn, &MIGRATIONS[..24]).expect("v24");
         let intents: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_schema WHERE name = 'intents'",

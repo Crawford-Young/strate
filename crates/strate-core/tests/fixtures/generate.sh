@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerates the synthetic fixtures (claude-home/ for discovery, workstreams-home/ for #13, cost-home/ for #14, audit-home/ and github/audit-home.json for #26, nest-home/ and github/nest-home.json for #47, perf-home/ and github/perf-home.json for #51, directs-home/ for #53, chain-home/ for #63, teams-home/ for #83, model-home/ and github/model-home.json for #107, lanes-home/ for #108, peers-home/ for #133, sender-home/ for #119, peer-home/ for #138). Field names come from
+# Regenerates the synthetic fixtures (claude-home/ for discovery, workstreams-home/ for #13, cost-home/ for #14, audit-home/ and github/audit-home.json for #26, nest-home/ and github/nest-home.json for #47, perf-home/ and github/perf-home.json for #51, directs-home/ for #53, chain-home/ for #63, teams-home/ for #83, model-home/ and github/model-home.json for #107, lanes-home/ for #108, peers-home/ for #133, sender-home/ for #119, peer-home/ for #138, cloud/ for #178). Field names come from
 # the "~/.claude format, as observed" comment on strate #10; every value is a placeholder.
 set -eu
 cd "$(dirname "$0")/.."
@@ -1027,3 +1027,59 @@ aat $P1 /work/peer '"isSidechain":false'
   aenv $PN:01:00 p1-07; echo "{$AE,\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Lorem ipsum.\"},\"origin\":$(porigin ipsum-lead)}"
   aprompt $PN:01:10 p1-08
 } > "$PH/projects/-work-peer/$P1.jsonl"
+# The cloud roster (#178; cloud/): issue comments as `gh api
+# repos/{o}/{r}/issues/{n}/comments?per_page=100&page=N` returns them.
+# page1.json is a full page of 100: 97 plain comments, an older roster, a
+# roster by an outside user (author_association NONE, the newest of all, so
+# it must be skipped), and one with the marker inside a line of text (no
+# roster). page2.json: the newest trusted roster (CRLF lines, written_at
+# with an offset) and a plain comment. Its tree: lorem1 (director, root)
+# over lorem2 (over lorem3 and lorem4) and lorem5 (a url off claude.ai);
+# lorem6's parent is in no roster, so it is a root of its own.
+# schema2.json, no-marker.json and bad-json.json are one-page cases.
+C=fixtures/cloud
+rm -rf "$C"
+mkdir -p "$C"
+esc() { sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; } # JSON-escape one line of stdin
+comment() { # id updated_at author_association body (JSON-escaped)
+  printf '{"id":%s,"user":{"login":"lorem"},"created_at":"2026-12-01T00:00:00Z","updated_at":"%s","author_association":"%s","body":"%s"}' "$1" "$2" "$3" "$4"
+}
+roster() { # roster JSON, line break (JSON-escaped): a roster comment's body
+  printf 'Lorem roster.%s<!-- strate-roster -->%s```json%s%s%s```%s' "$2" "$2" "$2" "$(printf '%s' "$1" | esc)" "$2" "$2"
+}
+plain() { # id
+  comment "$1" 2026-12-01T00:00:00Z OWNER 'Lorem ipsum dolor sit amet.'
+}
+cs() { # id parent title status model tags updated url
+  printf '{"id":"%s","parent_id":%s,"title":"%s","status_bucket":"%s","model":%s,"tags":%s,"updated_at":"%s","url":"%s"}' "$@"
+}
+CU=https://claude.ai/code
+TREE="{\"schema\":1,\"written_at\":\"2026-12-03T11:00:00+01:00\",\"sessions\":[$(
+  cs session_lorem1 null 'Lorem director' working '"claude-opus-5-5"' '["lorem","company"]' 2026-12-03T09:59:00Z $CU/session_lorem1),$(
+  cs session_lorem2 '"session_lorem1"' director_repo_lorem blocked null '[]' 2026-12-03T09:50:00Z $CU/session_lorem2),$(
+  cs session_lorem3 '"session_lorem2"' implementer_issue_lorem-7 review_ready '"claude-sonnet-5"' '["ipsum"]' 2026-12-03T09:40:00Z $CU/session_lorem3),$(
+  cs session_lorem4 '"session_lorem2"' 'Dolor sit' completed '"claude-sonnet-5"' '[]' 2026-12-03T09:30:00Z $CU/session_lorem4),$(
+  cs session_lorem5 '"session_lorem1"' 'Amet elit' failed '"claude-opus-5-5"' '[]' 2026-12-03T09:20:00Z https://claude.ai/code/../settings),$(
+  cs session_lorem6 '"session_gone"' 'Orphan lorem' working null '[]' 2026-12-03T09:10:00Z $CU/session_lorem6)]}"
+OLD="{\"schema\":1,\"written_at\":\"2026-12-02T10:00:00Z\",\"sessions\":[$(
+  cs session_lorem9 null 'Old lorem' working null '[]' 2026-12-02T09:00:00Z $CU/session_lorem9)]}"
+OUTSIDE="{\"schema\":1,\"written_at\":\"2026-12-03T12:00:00Z\",\"sessions\":[$(
+  cs session_lorem0 null 'Outside lorem' working null '[]' 2026-12-03T12:00:00Z $CU/session_lorem0)]}"
+{
+  printf '['
+  for i in $(seq 1 97); do plain $((1000 + i)); printf ','; done
+  comment 2001 2026-12-02T10:00:30Z OWNER "$(roster "$OLD" '\n')"; printf ','
+  comment 2002 2026-12-03T12:00:30Z NONE "$(roster "$OUTSIDE" '\n')"; printf ','
+  comment 2003 2026-12-03T11:00:00Z OWNER 'Lorem <!-- strate-roster --> ipsum.'
+  printf ']'
+} > "$C/page1.json"
+{
+  printf '['
+  comment 3001 2026-12-03T10:00:30Z OWNER "$(roster "$TREE" '\r\n')"; printf ','
+  plain 3002
+  printf ']'
+} > "$C/page2.json"
+SCHEMA2="{\"schema\":2,\"written_at\":\"2026-12-03T10:00:00Z\",\"roster\":[]}"
+printf '[%s]' "$(comment 4001 2026-12-03T10:00:30Z OWNER "$(roster "$SCHEMA2" '\n')")" > "$C/schema2.json"
+printf '[%s]' "$(plain 5001)" > "$C/no-marker.json"
+printf '[%s]' "$(comment 6001 2026-12-03T10:00:30Z MEMBER "$(roster '{not json' '\n')")" > "$C/bad-json.json"

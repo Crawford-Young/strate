@@ -1,7 +1,8 @@
 // The header's "N need you" chip and its popover: every wait on the user, tab or not (#69).
 // Longest wait first; a tabbed wait's action goes to its tab, a tab-less one's copies the command
 // that resumes it, or for a parked background job, attaches to it (#120): a click anywhere on a
-// parked row copies, the button stays the keyboard path.
+// parked row copies, the button stays the keyboard path. A blocked cloud session (#178) acts only
+// through its cloud tab: nothing local resumes it.
 import {
   Badge,
   Button,
@@ -47,7 +48,7 @@ function toRow(wait: NeedsYou, sessions: Workstream[], tabIds: Set<number>): Row
   const action: Action =
     tab != null
       ? { kind: 'tab', tab }
-      : wait.sessionId !== null
+      : wait.sessionId !== null && wait.source !== 'cloud'
         ? wait.bgId !== null
           ? {
               kind: 'copy',

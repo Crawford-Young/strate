@@ -72,6 +72,7 @@ function ws(over: Partial<Workstream> & Pick<Workstream, 'id' | 'name'>): Workst
     startedAtMs: null,
     kind: null,
     bgId: null,
+    cloud: false,
     ...over,
   }
 }
@@ -110,6 +111,7 @@ function agent(over: Partial<GraphAgent> & Pick<GraphAgent, 'id'>): GraphAgent {
     links: [],
     cwd: null,
     gitBranch: null,
+    cloud: null,
     ...over,
   }
 }
@@ -120,6 +122,7 @@ const shellGraph: LiveGraph = {
   sessionCostUsd: 0.42,
   pid: 4242,
   startedAtMs: 1_700_000_000_000,
+  roster: null,
   // As read at 11:02:30, the clock the session line test starts on.
   runMs: 62 * 60_000 + 30_000,
   agents: [
@@ -155,6 +158,7 @@ const unnamedGraph: LiveGraph = {
   sessionCostUsd: null,
   pid: null,
   startedAtMs: null,
+  roster: null,
   runMs: null,
   agents: [
     agent({

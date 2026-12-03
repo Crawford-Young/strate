@@ -1,6 +1,7 @@
 //! The ingest engine: one background thread that owns the [`Store`] writer
 //! and feeds it from the tailer, the registry poller, on-request GitHub
-//! fetches and, when opted in, the hook receiver.
+//! fetches and, when opted in, the hook receiver and the cloud roster
+//! ([`crate::cloud`]), reread on a timer.
 //!
 //! rusqlite connections are not `Sync`, so the writer never leaves this
 //! thread; a host reads through its own read-only connection
@@ -19,6 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::cloud::{self, Roster, Source};
 use crate::discovery::{Link, discover};
 use crate::github::{self, Fetched, Target};
 use crate::hooks::{Hook, HookOptions, HookReceiver};
@@ -62,6 +64,10 @@ pub struct Config {
     pub poll: PollOptions,
     /// `Some` starts the hook receiver (opt-in).
     pub hooks: Option<HookOptions>,
+    /// `Some` reads the cloud roster from its source at start and every
+    /// `every` (opt-in). `None` fetches nothing, and drops at start the
+    /// rows an earlier run stored, as does a different source.
+    pub cloud: Option<cloud::Options>,
     /// How the transcript tailer reads: batch and chunk sizes and the rescan
     /// interval.
     pub tail: TailOptions,
@@ -73,7 +79,7 @@ pub struct Config {
 
 impl Config {
     /// The config dir at `root` and the store at `db`, with the registry,
-    /// GitHub and hooks off, the default poll and tail options, and the
+    /// GitHub, hooks and cloud off, the default poll and tail options, and the
     /// [`DEBOUNCE`] and [`REDISCOVER_AFTER`] gaps.
     pub fn new(root: PathBuf, db: PathBuf) -> Self {
         Self {
@@ -83,6 +89,7 @@ impl Config {
             github: None,
             poll: PollOptions::default(),
             hooks: None,
+            cloud: None,
             tail: TailOptions::default(),
             debounce: DEBOUNCE,
             rediscover_after: REDISCOVER_AFTER,
@@ -170,7 +177,11 @@ impl Engine {
     /// once per `config.debounce`.
     pub fn start(config: Config, on_change: impl FnMut() + Send + 'static) -> io::Result<Self> {
         let root = std::path::absolute(&config.root)?;
-        let store = Store::open(&config.db).map_err(io::Error::other)?;
+        let mut store = Store::open(&config.db).map_err(io::Error::other)?;
+        let cloud_source = config.cloud.as_ref().map(|c| c.source.clone());
+        store
+            .cloud_retain(cloud_source.as_ref().map(Source::to_string).as_deref())
+            .map_err(io::Error::other)?;
         let offsets = store.offsets().map_err(io::Error::other)?;
         let (tailer, batches) = Tailer::start(&root, offsets, config.tail)?;
         let (poller, registry) = match config.registry {
@@ -194,6 +205,13 @@ impl Engine {
             }
             None => (None, never()),
         };
+        let (cloud_alive, cloud) = match config.cloud {
+            Some(options) => {
+                let (alive, rosters) = spawn_cloud(options)?;
+                (Some(alive), rosters)
+            }
+            None => (None, never()),
+        };
         let (request, refresh) = unbounded();
         let hook_addr = receiver.as_ref().map(HookReceiver::local_addr);
         let progress = Arc::new(Progress::default());
@@ -210,6 +228,8 @@ impl Engine {
             pending: false,
             waiters: Vec::new(),
             registry_error: None,
+            cloud_source,
+            cloud_error: None,
             on_change,
         };
         let sources = Sources {
@@ -221,6 +241,8 @@ impl Engine {
             hooks,
             refresh,
             fetched,
+            cloud,
+            _cloud_alive: cloud_alive,
             stop: stop_rx,
         };
         let worker = thread::Builder::new()
@@ -303,6 +325,10 @@ struct Sources {
     hooks: Receiver<Hook>,
     refresh: Receiver<Waiter>,
     fetched: Receiver<Vec<Fetched>>,
+    /// Each cloud roster read, good or failed.
+    cloud: Receiver<Result<Roster, String>>,
+    /// Held while the engine runs; dropping it wakes the cloud thread to end.
+    _cloud_alive: Option<Sender<()>>,
     stop: Receiver<()>,
 }
 
@@ -341,6 +367,60 @@ fn fetch_guarded(runner: &mut github::Runner, targets: &[Target]) -> Vec<Fetched
             })
             .collect()
     })
+}
+
+/// One cloud roster read: the roster, or why it failed.
+type CloudRead = Result<Roster, String>;
+
+/// Reads the roster on its own thread at once and then every
+/// `options.every`, so a slow `gh` never holds up the engine thread. The
+/// thread ends when the engine drops the returned sender (it wakes from its
+/// wait) or the receiver (its next send fails); it is not joined.
+fn spawn_cloud(mut options: cloud::Options) -> io::Result<(Sender<()>, Receiver<CloudRead>)> {
+    let (alive, stopped) = bounded::<()>(0);
+    let (done, rosters) = bounded(1);
+    thread::Builder::new()
+        .name("strate-cloud".into())
+        .spawn(move || {
+            loop {
+                if done.send(cloud_guarded(&mut options)).is_err() {
+                    break;
+                }
+                if stopped
+                    .recv_timeout(options.every)
+                    .is_err_and(|e| e.is_disconnected())
+                {
+                    break;
+                }
+            }
+        })?;
+    Ok((alive, rosters))
+}
+
+/// [`cloud::fetch`], with a panic failing the read instead of ending the
+/// thread.
+fn cloud_guarded(options: &mut cloud::Options) -> Result<Roster, String> {
+    catch_unwind(AssertUnwindSafe(|| {
+        cloud::fetch(&mut options.runner, &options.source)
+    }))
+    .unwrap_or_else(|_| Err("the roster fetch panicked".into()))
+}
+
+/// The log line, if any, for one roster read: a failure once until it
+/// changes, then the recovery once (as [`registry_error_line`]).
+fn cloud_error_line(last: &mut Option<String>, read: &Result<Roster, String>) -> Option<String> {
+    match (read, last.as_ref()) {
+        (Err(error), Some(seen)) if error == seen => None,
+        (Err(error), _) => {
+            *last = Some(error.clone());
+            Some(format!("strate: cloud roster read failed: {error}"))
+        }
+        (Ok(_), Some(_)) => {
+            *last = None;
+            Some("strate: cloud roster read recovered".to_string())
+        }
+        (Ok(_), None) => None,
+    }
 }
 
 fn now_ms() -> i64 {
@@ -478,17 +558,22 @@ struct Ingest<F> {
     /// The last registry poll error logged, so a failure that persists logs
     /// once, and the poll that recovers logs once (edge-deck#16).
     registry_error: Option<String>,
+    /// The cloud roster's source; `None` with cloud off.
+    cloud_source: Option<Source>,
+    /// The last cloud read error logged, as `registry_error`.
+    cloud_error: Option<String>,
     on_change: F,
 }
 
 impl<F: FnMut()> Ingest<F> {
     fn run(mut self, sources: Sources) {
-        let (mut batches, mut registry, mut hooks, mut refresh, mut fetched) = (
+        let (mut batches, mut registry, mut hooks, mut refresh, mut fetched, mut cloud) = (
             sources.batches.clone(),
             sources.registry.clone(),
             sources.hooks.clone(),
             sources.refresh.clone(),
             sources.fetched.clone(),
+            sources.cloud.clone(),
         );
         loop {
             let now = Instant::now();
@@ -532,6 +617,10 @@ impl<F: FnMut()> Ingest<F> {
                         self.fetcher_gone();
                         fetched = never();
                     }
+                },
+                recv(cloud) -> read => match read {
+                    Ok(read) => self.cloud(&read),
+                    Err(_) => cloud = never(),
                 },
                 default(wait) => {}
             }
@@ -691,6 +780,21 @@ impl<F: FnMut()> Ingest<F> {
         }
     }
 
+    /// Stores a cloud roster read: a roster replaces the stored one, a
+    /// failure is recorded on it and keeps its sessions.
+    fn cloud(&mut self, read: &Result<Roster, String>) {
+        if let Some(line) = cloud_error_line(&mut self.cloud_error, read) {
+            eprintln!("{line}");
+        }
+        let Some(source) = &self.cloud_source else {
+            return;
+        };
+        match cloud::store_fetched(&mut self.store, source, read, now_ms()) {
+            Ok(()) => self.notify.mark(),
+            Err(e) => eprintln!("strate: storing the cloud roster failed: {e}"),
+        }
+    }
+
     /// The fetch thread ended: GitHub refresh is off from here on, and no
     /// request waits on it.
     fn fetcher_gone(&mut self) {
@@ -774,6 +878,45 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     #[test]
+    fn a_failed_cloud_read_logs_once_until_it_recovers_and_a_panic_is_a_failure() {
+        let roster = || {
+            Ok(Roster {
+                comment_id: 1,
+                written_at: "2026-12-03T10:00:00Z".into(),
+                written_at_ms: 0,
+                sessions: vec![],
+            })
+        };
+        let mut last = None;
+        assert_eq!(cloud_error_line(&mut last, &roster()), None);
+        let down: Result<Roster, String> = Err("gh: lorem".into());
+        assert_eq!(
+            cloud_error_line(&mut last, &down).as_deref(),
+            Some("strate: cloud roster read failed: gh: lorem")
+        );
+        assert_eq!(cloud_error_line(&mut last, &down), None);
+        assert_eq!(
+            cloud_error_line(&mut last, &roster()).as_deref(),
+            Some("strate: cloud roster read recovered")
+        );
+        let mut options = cloud::Options::new(
+            "lorem/ledger#7".parse().expect("source"),
+            Box::new(|_| panic!("lorem")),
+        );
+        assert_eq!(
+            cloud_guarded(&mut options),
+            Err("the roster fetch panicked".into())
+        );
+        // With cloud off a stray read stores nothing.
+        let mut off = ingest("cloud-off", None);
+        off.cloud(&down);
+        assert!(!off.notify.dirty);
+        off.cloud_source = Some(options.source.clone());
+        off.cloud(&down);
+        assert!(off.notify.dirty, "a failure is recorded on the store");
+    }
+
+    #[test]
     fn status_serializes_as_the_webview_expects() {
         let json = |s: Status| serde_json::to_string(&s).expect("json");
         assert_eq!(json(Status::Indexing), "\"indexing\"");
@@ -854,6 +997,8 @@ mod tests {
             pending: false,
             waiters: Vec::new(),
             registry_error: None,
+            cloud_source: None,
+            cloud_error: None,
             on_change,
         }
     }
@@ -964,6 +1109,8 @@ mod tests {
             hooks: never(),
             refresh,
             fetched: never(),
+            cloud: never(),
+            _cloud_alive: None,
             stop: stop_rx,
         };
         (stop, thread::spawn(move || ingest.run(sources)))

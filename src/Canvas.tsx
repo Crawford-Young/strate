@@ -35,7 +35,7 @@ import {
 } from 'react'
 import type { GraphAgent, GraphEdge, LiveGraph, Status, Workstream } from './api'
 import { AgentCard } from './AgentCard'
-import { sessionLine } from './format'
+import { cloudLine, sessionLine } from './format'
 import {
   EASE_OUT,
   MAX_ZOOM,
@@ -535,16 +535,27 @@ function SessionHeader({ ws, graph, firstSeen }: SessionHeaderProps) {
   return (
     <div className="pointer-events-none absolute left-4 top-3.5 z-10 flex flex-col gap-0.5">
       <h2 className="font-mono text-sm font-semibold">{ws.name}</h2>
-      {/* A reread with no new run time (a store change elsewhere) or a return from another tab
-          keeps the count going; a new run time starts it again. */}
-      <SessionText
-        key={`${graph?.sessionId}:${graph?.runMs}`}
-        ws={ws}
-        graph={graph}
-        firstSeen={firstSeen}
-      />
+      {ws.cloud ? (
+        <CloudText ws={ws} graph={graph} />
+      ) : (
+        // A reread with no new run time (a store change elsewhere) or a return from another tab
+        // keeps the count going; a new run time starts it again.
+        <SessionText
+          key={`${graph?.sessionId}:${graph?.runMs}`}
+          ws={ws}
+          graph={graph}
+          firstSeen={firstSeen}
+        />
+      )}
     </div>
   )
+}
+
+/** A cloud tab's line (#178): its roster's age, ticking on the roster's own minute. */
+function CloudText({ ws, graph }: { ws: Workstream; graph: LiveGraph | null }) {
+  const roster = graph?.roster ?? null
+  const now = useClock(roster?.writtenAtMs ?? 0)
+  return <p className="text-xs tabular-nums text-muted-foreground">{cloudLine(ws, roster, now)}</p>
 }
 
 /** The session line, its run time ticking on from when it was first seen, as its minutes change. */

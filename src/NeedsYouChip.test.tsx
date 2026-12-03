@@ -18,6 +18,7 @@ function ws(over: Partial<Workstream> & Pick<Workstream, 'id' | 'name'>): Workst
     startedAtMs: null,
     kind: null,
     bgId: null,
+    cloud: false,
     ...over,
   }
 }
@@ -133,6 +134,21 @@ describe('the list', () => {
   it('offers no action on a wait with no session to resume', () => {
     show([wait({ source: 'hook' })])
     open()
+    expect(within(row(0)).queryByRole('button')).not.toBeInTheDocument()
+  })
+
+  it('names a blocked cloud session by its title and never copies a resume for it', () => {
+    show([
+      wait({
+        source: 'cloud',
+        sessionId: 'session_lorem2',
+        waitingFor: 'Lorem repo director',
+        workstream: -1,
+      }),
+    ])
+    open()
+    expect(row(0)).toHaveTextContent('Lorem repo director')
+    // No cloud tab in the strip: nothing local resumes a cloud session.
     expect(within(row(0)).queryByRole('button')).not.toBeInTheDocument()
   })
 

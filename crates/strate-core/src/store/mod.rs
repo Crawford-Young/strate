@@ -11,6 +11,7 @@
 
 mod account;
 mod audit;
+mod cloud;
 mod github;
 mod ingest;
 mod live;

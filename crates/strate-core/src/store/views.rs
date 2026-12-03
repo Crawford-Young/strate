@@ -74,6 +74,7 @@ pub use super::audit::{
     Progress, SpanKind, TimelineDay, TimelineMark, TimelineSpan, Tokens, Waste, audit,
     audit_timeline, performance,
 };
+pub use super::cloud::{CloudAgent, CloudRoster, cloud_roster};
 pub use super::model::{ChargeSource, Lane, ModelAgent, agent_model};
 use super::model::{FINISHED_SQL, effective_charge, lane};
 pub use super::transcript::{
@@ -133,6 +134,9 @@ pub struct Workstream {
     /// That row's background short id, what `claude attach` takes; `None`
     /// with no row or none given.
     pub bg_id: Option<String>,
+    /// A cloud tab (#178): a root of the roster's tree, its id a negated
+    /// cloud row id, `started_at` its root's roster `updated_at`.
+    pub cloud: bool,
 }
 
 /// One tab's $.
@@ -182,6 +186,9 @@ pub struct LiveGraph {
     pub pid: Option<i64>,
     /// That row's process start; see [`Workstream::started_at_ms`].
     pub started_at_ms: Option<i64>,
+    /// On a cloud tab's graph, the roster's freshness (#178); `None` on a
+    /// local one.
+    pub roster: Option<CloudRoster>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -228,6 +235,8 @@ pub struct GraphAgent {
     /// The git branch it works on (`agents.git_branch`); `None` when
     /// unrecorded or empty.
     pub git_branch: Option<String>,
+    /// A cloud session's roster entry (#178); `None` on a local agent.
+    pub cloud: Option<CloudAgent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -756,10 +765,20 @@ pub fn workstreams(conn: &Connection) -> Result<Vec<Workstream>> {
             live,
             started_at: chain.started_at(),
             director: tree.nest.roots.get(&id).copied(),
+            cloud: false,
         });
     }
     fold_nested(&mut out, &tree.nest);
-    out.sort_by(|a, b| (b.live, &b.started_at, a.id).cmp(&(a.live, &a.started_at, b.id)));
+    out.extend(super::cloud::tabs(conn)?);
+    // Ties go by id's size: a local tab's id, and a cloud tab's negated one
+    // (its roster order among roots first seen together).
+    out.sort_by(|a, b| {
+        (b.live, &b.started_at, a.id.unsigned_abs()).cmp(&(
+            a.live,
+            &a.started_at,
+            b.id.unsigned_abs(),
+        ))
+    });
     Ok(out)
 }
 
@@ -826,8 +845,14 @@ const SAME_STOP_MS: i64 = 5_000;
 /// worker's: the registry describes the whole process) is that wait, and
 /// the hook's row stays, since it names the tool. The view keeps both
 /// signals, as recorded; every count of waits reads this list.
+///
+/// A blocked cloud session (#178) is a `cloud` row on its root's cloud tab,
+/// in start order with the rest.
 pub fn needs_you(conn: &Connection) -> Result<Vec<NeedsYou>> {
-    waits(conn, &tabs(conn)?)
+    let mut rows = waits(conn, &tabs(conn)?)?;
+    rows.extend(super::cloud::waits(conn)?);
+    rows.sort_by_key(|r| r.since_ms);
+    Ok(rows)
 }
 
 /// [`needs_you`]'s rows, each on its chain's own tab.
@@ -954,6 +979,7 @@ fn session_agents(
                 links: Vec::new(),
                 cwd: r.get(20)?,
                 git_branch: r.get(21)?,
+                cloud: None,
             },
             edge,
         ))
@@ -1098,8 +1124,12 @@ fn session_totals(conn: &Connection, links: &[&Link]) -> Result<(Option<f64>, Op
 /// reads as its tab): the link it draws, plus every live chain beneath it
 /// in the spawn tree at any depth, each chain's orchestrator under its
 /// spawner and its subagents and teammates. No worker that reads done is
-/// drawn. `None` when `workstream` is no tab's.
+/// drawn. `None` when `workstream` is no tab's. A negative `workstream`
+/// is a cloud tab: its roster tree (#178).
 pub fn live_graph(conn: &Connection, workstream: i64) -> Result<Option<LiveGraph>> {
+    if workstream < 0 {
+        return super::cloud::graph(conn, workstream);
+    }
     let tabs = tabs(conn)?;
     let Some(&at) = tabs.by_orchestrator.get(&workstream) else {
         return Ok(None);
@@ -1211,6 +1241,7 @@ pub fn live_graph(conn: &Connection, workstream: i64) -> Result<Option<LiveGraph
         run_ms,
         agents,
         edges,
+        roster: None,
     }))
 }
 
@@ -2316,6 +2347,7 @@ mod tests {
             links: vec![1],
             cwd: Some("/work/demo".into()),
             git_branch: None,
+            cloud: None,
         };
         assert_eq!(
             serde_json::to_value(agent.state).expect("json"),
@@ -2331,6 +2363,7 @@ mod tests {
                 "charge",
                 "chargeKey",
                 "chargeSource",
+                "cloud",
                 "contextPct",
                 "contextTokens",
                 "costUsd",
@@ -2397,6 +2430,7 @@ mod tests {
             edges: vec![],
             pid: None,
             started_at_ms: None,
+            roster: None,
         };
         let mut got = keys(&graph);
         got.sort();
@@ -2407,6 +2441,7 @@ mod tests {
                 "edges",
                 "live",
                 "pid",
+                "roster",
                 "runMs",
                 "sessionCostUsd",
                 "sessionId",
@@ -2429,12 +2464,14 @@ mod tests {
             started_at_ms: None,
             kind: None,
             bg_id: None,
+            cloud: false,
         });
         got.sort();
         assert_eq!(
             got,
             [
                 "bgId",
+                "cloud",
                 "costUsd",
                 "director",
                 "fallback",

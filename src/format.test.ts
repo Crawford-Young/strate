@@ -1,6 +1,17 @@
 import { describe, expect, it } from 'vitest'
-import type { GraphAgent, LiveGraph, Workstream } from './api'
-import { clockTime, duration, laneLabel, money, nodeState, sessionLine } from './format'
+import type { CloudRoster, GraphAgent, LiveGraph, Workstream } from './api'
+import {
+  CLOUD_STATUS_LABEL,
+  clockTime,
+  cloudLine,
+  duration,
+  isStale,
+  laneLabel,
+  money,
+  nodeState,
+  rosterAge,
+  sessionLine,
+} from './format'
 
 const MIN = 60_000
 
@@ -27,6 +38,7 @@ function agent(costUsd: number | null): GraphAgent {
     links: [],
     cwd: null,
     gitBranch: null,
+    cloud: null,
   }
 }
 
@@ -41,6 +53,7 @@ function graph(over: Partial<LiveGraph> = {}): LiveGraph {
     runMs: 62 * MIN,
     agents: [agent(0.3)],
     edges: [],
+    roster: null,
     ...over,
   }
 }
@@ -61,6 +74,7 @@ const ws: Workstream = {
   startedAtMs: 1_700_000_000_000,
   kind: null,
   bgId: null,
+  cloud: false,
 }
 
 describe('money', () => {
@@ -110,10 +124,10 @@ describe('laneLabel', () => {
     expect(laneLabel('subagent')).toBe('subagent')
     expect(laneLabel('background-session')).toBe('background')
     expect(laneLabel('interactive')).toBe('interactive')
+    expect(laneLabel('cloud')).toBe('cloud')
   })
 
   it('shows a lane it does not know as it came', () => {
-    expect(laneLabel('cloud')).toBe('cloud')
     expect(laneLabel('constructor')).toBe('constructor')
     expect(laneLabel('')).toBe('')
   })
@@ -162,5 +176,55 @@ describe('sessionLine', () => {
     expect(sessionLine(ws, graph({ runMs: null }), 5 * MIN)).toBe(
       'running · $0.42 this session · $3.10 total',
     )
+  })
+})
+
+describe('cloud status and roster freshness', () => {
+  const WRITTEN = Date.parse('2026-12-03T10:00:00Z')
+  const roster = (over: Partial<CloudRoster> = {}): CloudRoster => ({
+    source: 'lorem/ledger#7',
+    writtenAt: '2026-12-03T10:00:00Z',
+    writtenAtMs: WRITTEN,
+    staleAtMs: WRITTEN + 30 * MIN,
+    checkedAtMs: WRITTEN + MIN,
+    error: null,
+    ...over,
+  })
+  const cloudWs: Workstream = { ...ws, cloud: true, costUsd: null, pid: null, startedAtMs: null }
+
+  it('names each status in words', () => {
+    expect(CLOUD_STATUS_LABEL).toEqual({
+      working: 'working',
+      blocked: 'blocked',
+      review_ready: 'review ready',
+      completed: 'completed',
+      failed: 'failed',
+    })
+  })
+
+  it('says how long ago the roster was written, in whole minutes', () => {
+    expect(rosterAge(WRITTEN, WRITTEN + 59_999)).toBe('written just now')
+    expect(rosterAge(WRITTEN, WRITTEN + 5 * MIN)).toBe('written 5m ago')
+    expect(rosterAge(WRITTEN, WRITTEN + 65 * MIN)).toBe('written 1h 5m ago')
+    // A clock behind the writer's reads as just now, never a negative age.
+    expect(rosterAge(WRITTEN, WRITTEN - 5 * MIN)).toBe('written just now')
+  })
+
+  it('is stale from its stale time on, and never before a good read', () => {
+    expect(isStale(roster(), WRITTEN + 30 * MIN - 1)).toBe(false)
+    expect(isStale(roster(), WRITTEN + 30 * MIN)).toBe(true)
+    expect(isStale(roster({ writtenAtMs: null, staleAtMs: null }), WRITTEN * 2)).toBe(false)
+    expect(isStale(null, WRITTEN)).toBe(false)
+  })
+
+  it('puts the roster age over a cloud tab, never a $ or run time', () => {
+    expect(cloudLine(cloudWs, roster(), WRITTEN + 3 * MIN)).toBe('cloud · roster written 3m ago')
+    expect(cloudLine({ ...cloudWs, needsYou: 1 }, roster(), WRITTEN + 31 * MIN)).toBe(
+      'cloud · roster written 31m ago · stale · 1 needs you',
+    )
+    expect(cloudLine({ ...cloudWs, live: false }, roster({ error: 'gh: down' }), WRITTEN)).toBe(
+      'cloud, finished · roster written just now · last read failed',
+    )
+    expect(cloudLine(cloudWs, null, WRITTEN)).toBe('cloud · roster not read yet')
   })
 })

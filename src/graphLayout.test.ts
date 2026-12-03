@@ -39,6 +39,7 @@ function agent(id: number, parent: number | null = null): GraphAgent {
     links: [],
     cwd: null,
     gitBranch: null,
+    cloud: null,
   }
 }
 
@@ -54,6 +55,7 @@ function graph(agents: GraphAgent[], edges: GraphEdge[]): LiveGraph {
     runMs: null,
     agents,
     edges,
+    roster: null,
   }
 }
 

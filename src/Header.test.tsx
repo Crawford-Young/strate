@@ -21,6 +21,7 @@ const tabs: Workstream[] = [1, 2, 3, 4, 5].map((id) => ({
   startedAtMs: null,
   kind: null,
   bgId: null,
+  cloud: false,
 }))
 
 const waits: NeedsYou[] = [1, 2, 3].map((id) => ({

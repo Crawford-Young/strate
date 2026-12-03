@@ -82,6 +82,9 @@ pub enum Lane {
     BackgroundSession,
     /// Any other orchestrator: a session someone typed into.
     Interactive,
+    /// A claude.ai/code session, from the company's roster (#178,
+    /// [`crate::cloud`]); never an agent row.
+    Cloud,
 }
 
 /// Where an agent's effective charge came from.

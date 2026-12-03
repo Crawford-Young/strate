@@ -57,6 +57,7 @@ const ws = (id: number): Workstream => ({
   startedAtMs: null,
   kind: null,
   bgId: null,
+  cloud: false,
 })
 
 function agent(over: Partial<GraphAgent> & Pick<GraphAgent, 'id'>): GraphAgent {
@@ -81,6 +82,7 @@ function agent(over: Partial<GraphAgent> & Pick<GraphAgent, 'id'>): GraphAgent {
     links: [],
     cwd: null,
     gitBranch: null,
+    cloud: null,
     ...over,
   }
 }
@@ -94,6 +96,7 @@ const tiered: LiveGraph = {
   sessionCostUsd: null,
   pid: null,
   startedAtMs: null,
+  roster: null,
   runMs: null,
   agents: [
     agent({ id: 1, kind: 'orchestrator', agentId: null, name: 'lead' }),
