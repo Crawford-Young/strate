@@ -1,7 +1,7 @@
 // The console body for a cloud session (#178): what the company's roster says of it, read-only.
 // A cloud session's transcript, cost and context stay on claude.ai, so they read as unknown, never
 // 0; its page opens in the browser, strate's only way to it (strate never controls an agent).
-import { Badge, Button } from '@crawfordyoung/ui'
+import { Alert, AlertDescription, Badge, Button } from '@crawfordyoung/ui'
 import { ExternalLink } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 import { openCloudSession, type CloudAgent, type CloudRoster, type GraphAgent } from './api'
@@ -20,6 +20,7 @@ interface CloudConsoleProps {
 const UNKNOWN = <span className="italic text-muted-foreground">unknown</span>
 
 export function CloudConsole({ agent, cloud, roster, labelledBy }: CloudConsoleProps) {
+  const { url } = cloud
   const written = roster?.writtenAtMs ?? null
   // Ticks on the roster's own minute, so its age changes exactly when its number does.
   const now = useClock(written ?? 0)
@@ -61,7 +62,7 @@ export function CloudConsole({ agent, cloud, roster, labelledBy }: CloudConsoleP
       <span className="italic text-muted-foreground">unknown: it stays on claude.ai</span>,
     ],
   ]
-  if (cloud.url === null) rows.push(['Link', 'none in the roster'])
+  if (url === null) rows.push(['Link', 'none in the roster'])
   return (
     <section aria-labelledby={labelledBy} className="flex-1 overflow-y-auto p-3 text-sm">
       <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-xs">
@@ -73,23 +74,20 @@ export function CloudConsole({ agent, cloud, roster, labelledBy }: CloudConsoleP
         ))}
       </dl>
       {roster?.error != null && (
-        <p className="mt-3 text-xs text-warning">Last roster read failed: {roster.error}</p>
+        <Alert variant="warning" className="mt-3">
+          <AlertDescription>Last roster read failed: {roster.error}</AlertDescription>
+        </Alert>
       )}
-      {cloud.url !== null && (
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => open(cloud.url as string)}
-          className="mt-4 gap-1.5"
-        >
+      {url !== null && (
+        <Button variant="outline" size="sm" onClick={() => open(url)} className="mt-4 gap-1.5">
           <ExternalLink aria-hidden className="size-3.5" />
           Open in claude.ai
         </Button>
       )}
       {failure !== null && (
-        <p role="alert" className="mt-2 text-xs text-destructive">
-          Couldn&apos;t open the link: {failure}
-        </p>
+        <Alert variant="destructive" className="mt-2">
+          <AlertDescription>Couldn&apos;t open the link: {failure}</AlertDescription>
+        </Alert>
       )}
     </section>
   )

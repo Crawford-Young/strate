@@ -19,10 +19,14 @@ CREATE TABLE cloud_roster (
 
 -- The last good roster's sessions. A session keeps its row id across
 -- rosters (an upsert on `session_id`), so the UI's ids stay put; one that
--- left the roster is deleted.
+-- left the roster is deleted. AUTOINCREMENT: a deleted id is never handed
+-- out again, so a selected tab or node never becomes another session.
 CREATE TABLE cloud_sessions (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL UNIQUE,
+    -- When strate first stored it (unix ms): a cloud tab's start, so tabs
+    -- keep their place as the roster is rewritten.
+    first_seen_ms INTEGER NOT NULL,
     -- Its place in the roster: siblings and tabs keep the roster's order.
     seq INTEGER NOT NULL,
     parent_id TEXT,

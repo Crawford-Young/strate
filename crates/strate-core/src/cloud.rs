@@ -57,8 +57,8 @@ const MAX_PAGES: usize = 50;
 /// Comments per page, GitHub's most.
 const PER_PAGE: usize = 100;
 
-/// The only links kept: a session's page on claude.ai.
-const URL_PREFIX: &str = "https://claude.ai/code/";
+/// The only links kept: a session's page on claude.ai, under this.
+const URL_BASE: &str = "https://claude.ai/code/";
 
 /// Who may write the roster: the repo's owner, a member of its
 /// organization or a collaborator (`author_association`).
@@ -330,7 +330,7 @@ fn parse(id: i64, body: &str) -> Result<Roster, String> {
         if !seen.insert(session.id.clone()) {
             return Err(format!("{} twice in the roster", session.id));
         }
-        session.url = session.url.take().filter(|u| u.starts_with(URL_PREFIX));
+        session.url = session.url.take().filter(|u| session_url(u));
     }
     Ok(Roster {
         comment_id: id,
@@ -338,6 +338,25 @@ fn parse(id: i64, body: &str) -> Result<Roster, String> {
         written_at_ms,
         sessions,
     })
+}
+
+/// Whether `url` is a plain claude.ai/code page: scheme `https` and host
+/// `claude.ai` exactly (no user, port or other host), then a non-empty
+/// path under `/code/` of segments of letters, digits and `-._~`, none of
+/// them `.` or `..`. So no dot segment, no percent-encoding (an encoded
+/// dot), no whitespace, backslash, query or fragment gets past it to the
+/// opener, whose capability glob matches the raw string.
+fn session_url(url: &str) -> bool {
+    let Some(path) = url.strip_prefix(URL_BASE) else {
+        return false;
+    };
+    !path.is_empty()
+        && path.split('/').all(|segment| {
+            !matches!(segment, "." | "..")
+                && segment
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~'))
+        })
 }
 
 /// Writes what [`fetch`] returned at `now_ms`: a roster replaces the stored
@@ -387,6 +406,44 @@ mod tests {
         assert_eq!(Status::parse("sleeping"), None);
         assert!(Status::Failed.finished() && Status::Completed.finished());
         assert!(!Status::Blocked.finished());
+    }
+
+    #[test]
+    fn only_a_plain_claude_ai_code_page_is_a_session_url() {
+        for good in [
+            "https://claude.ai/code/session_lorem1",
+            "https://claude.ai/code/session_01AbC-x.y~z",
+            "https://claude.ai/code/a/b",
+        ] {
+            assert!(session_url(good), "{good}");
+        }
+        for bad in [
+            "https://claude.ai/code/../settings",
+            "https://claude.ai/code/x/../../settings",
+            "https://claude.ai/code/./x",
+            "https://claude.ai/code/%2e%2e/settings",
+            "https://claude.ai/code/%2E%2E/settings",
+            "https://claude.ai/code/x%20y",
+            "https://claude.ai/code/a b",
+            "https://claude.ai/code/a\tb",
+            "https://claude.ai/code/a\\..\\b",
+            "https://claude.ai/code/x?next=/settings",
+            "https://claude.ai/code/x#y",
+            "https://claude.ai/code/",
+            "https://claude.ai/codex/x",
+            "https://claude.ai/x/code/y",
+            "http://claude.ai/code/x",
+            "HTTPS://claude.ai/code/x",
+            "https://claude.ai.example.com/code/x",
+            "https://claude.ai@example.com/code/x",
+            "https://user@claude.ai/code/x",
+            "https://claude.ai:8443/code/x",
+            "https://example.com/https://claude.ai/code/x",
+            " https://claude.ai/code/x",
+            "",
+        ] {
+            assert!(!session_url(bad), "{bad:?}");
+        }
     }
 
     #[test]

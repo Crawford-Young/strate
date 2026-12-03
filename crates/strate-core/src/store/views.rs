@@ -770,7 +770,15 @@ pub fn workstreams(conn: &Connection) -> Result<Vec<Workstream>> {
     }
     fold_nested(&mut out, &tree.nest);
     out.extend(super::cloud::tabs(conn)?);
-    out.sort_by(|a, b| (b.live, &b.started_at, a.id).cmp(&(a.live, &a.started_at, b.id)));
+    // Ties go by id's size: a local tab's id, and a cloud tab's negated one
+    // (its roster order among roots first seen together).
+    out.sort_by(|a, b| {
+        (b.live, &b.started_at, a.id.unsigned_abs()).cmp(&(
+            a.live,
+            &a.started_at,
+            b.id.unsigned_abs(),
+        ))
+    });
     Ok(out)
 }
 

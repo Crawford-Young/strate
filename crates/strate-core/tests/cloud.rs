@@ -382,6 +382,101 @@ fn the_roster_draws_as_cloud_tabs_each_root_over_its_tree() {
     assert_eq!(local, None, "no local tab");
 }
 
+/// A schema-1 roster of `(id, parent)` sessions, all working.
+fn roster_of(sessions: &[(&str, Option<&str>)]) -> io::Result<Vec<u8>> {
+    let sessions: Vec<serde_json::Value> = sessions
+        .iter()
+        .map(|(id, parent)| {
+            serde_json::json!({"id": id, "parent_id": parent, "title": id,
+                "status_bucket": "working", "model": null, "tags": [],
+                "updated_at": "2026-12-03T10:00:00Z"})
+        })
+        .collect();
+    one_roster(
+        &serde_json::json!({"schema": 1, "written_at": "2026-12-03T10:00:00Z",
+            "sessions": sessions})
+        .to_string(),
+    )
+}
+
+/// Each cloud tab's root session and id.
+fn tab_ids(db: &Connection) -> Vec<(String, i64)> {
+    cloud_tabs(db)
+        .into_iter()
+        .map(|w| (w.session_id.expect("a root"), w.id))
+        .collect()
+}
+
+#[test]
+fn a_departed_sessions_id_is_never_reused() {
+    let temp = Temp::new("cloud-reuse");
+    let (mut store, db) = temp.open();
+    let write = |store: &mut strate_core::store::Store, roster, at| {
+        let (mut runner, _) = scripted(vec![roster]);
+        refresh(store, &mut runner, &source(), at).expect("refresh");
+    };
+    write(&mut store, roster_of(&[("a", None), ("b", None)]), NOW_MS);
+    let first: Vec<i64> = tab_ids(&db).iter().map(|(_, id)| *id).collect();
+    // b leaves and c arrives: c must not take b's id, or a selected tab or
+    // node would silently become another session.
+    write(
+        &mut store,
+        roster_of(&[("a", None), ("c", None)]),
+        NOW_MS + 1,
+    );
+    let second = tab_ids(&db);
+    let c = second.iter().find(|(s, _)| s == "c").expect("c").1;
+    assert!(
+        !first.contains(&c),
+        "c took a departed id: {first:?} -> {second:?}"
+    );
+    // Nor after cloud is turned off and every row goes.
+    store.cloud_retain(None).expect("off");
+    write(&mut store, roster_of(&[("d", None)]), NOW_MS + 2);
+    let d = tab_ids(&db)[0].1;
+    assert!(!first.contains(&d) && d != c, "d took a departed id: {d}");
+}
+
+#[test]
+fn cloud_tabs_keep_their_order_and_start_across_roster_writes() {
+    let temp = Temp::new("cloud-order");
+    let (mut store, db) = temp.open();
+    let started = |db: &Connection| -> Vec<(String, Option<String>)> {
+        cloud_tabs(db)
+            .into_iter()
+            .map(|w| (w.name, w.started_at))
+            .collect()
+    };
+    refresh(&mut store, &mut good(), &source(), NOW_MS).expect("refresh");
+    let first = started(&db);
+    let seen = "2026-12-03T10:01:00.000Z";
+    assert_eq!(
+        first,
+        [
+            ("Lorem director".to_string(), Some(seen.to_string())),
+            ("Orphan lorem".to_string(), Some(seen.to_string()))
+        ],
+        "started when strate first saw the root, in the transcripts' UTC format; roster order"
+    );
+    // A later write moves every updated_at; the tabs stay put.
+    let later = String::from_utf8(page("page2.json").expect("page2"))
+        .expect("utf8")
+        .replace("2026-12-03T09:", "2026-12-03T11:");
+    let (mut runner, _) = scripted(vec![page("page1.json"), Ok(later.into_bytes())]);
+    refresh(&mut store, &mut runner, &source(), NOW_MS + 5 * 60_000).expect("refresh");
+    assert_eq!(started(&db), first);
+    // A root first seen later starts later, so it sorts first, as a newer
+    // local tab does.
+    let (mut runner, _) = scripted(vec![roster_of(&[
+        ("session_lorem1", None),
+        ("session_lorem6", None),
+        ("session_new", None),
+    ])]);
+    refresh(&mut store, &mut runner, &source(), NOW_MS + 10 * 60_000).expect("refresh");
+    let order: Vec<String> = cloud_tabs(&db).into_iter().map(|w| w.name).collect();
+    assert_eq!(order, ["session_new", "session_lorem1", "session_lorem6"]);
+}
+
 #[test]
 fn a_refresh_keeps_ids_and_a_session_that_left_the_roster_goes() {
     let temp = Temp::new("cloud-ids");

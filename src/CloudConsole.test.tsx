@@ -124,7 +124,8 @@ describe('CloudConsole', () => {
         labelledBy="h"
       />,
     )
-    expect(screen.getByText('Last roster read failed: gh: lorem down')).toBeInTheDocument()
+    // The library's Alert, as the Audit's errors are.
+    expect(screen.getByRole('alert')).toHaveTextContent('Last roster read failed: gh: lorem down')
     rerender(
       <CloudConsole
         agent={agent()}

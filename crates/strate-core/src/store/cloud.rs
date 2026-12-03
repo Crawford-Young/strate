@@ -9,7 +9,8 @@
 //! finished ones too: no Audit keeps cloud sessions, so the roster is all
 //! there is. A tab is live while any session of its tree runs (not
 //! completed or failed). Cloud ids are the rows' ids negated, so they never
-//! name an agent row; a session keeps its row across rosters.
+//! name an agent row; a session keeps its row across rosters, and a
+//! departed session's id is never handed out again (AUTOINCREMENT).
 //!
 //! A blocked session waits on the user: it is a `cloud` needs-you row on
 //! its root's tab. Cost, context and transcripts stay on the server: a
@@ -94,8 +95,8 @@ impl Store {
         )?;
         let mut upsert = conn.prepare(
             "INSERT INTO cloud_sessions (session_id, seq, parent_id, title, status, model, tags,
-                 updated_at, updated_at_ms, url)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 updated_at, updated_at_ms, url, first_seen_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT (session_id) DO UPDATE SET seq = excluded.seq,
                  parent_id = excluded.parent_id, title = excluded.title,
                  status = excluded.status, model = excluded.model, tags = excluded.tags,
@@ -114,6 +115,7 @@ impl Store {
                 s.updated_at,
                 crate::cloud::parse_time(&s.updated_at),
                 s.url,
+                now_ms,
             ])?;
         }
         drop(upsert);
@@ -174,6 +176,7 @@ pub fn cloud_roster(conn: &Connection) -> Result<Option<CloudRoster>> {
 struct Row {
     id: i64,
     session_id: String,
+    first_seen_ms: i64,
     title: String,
     status: Status,
     model: Option<String>,
@@ -203,7 +206,7 @@ impl Forest {
         let rows: Vec<Row> = conn
             .prepare_cached(
                 "SELECT id, session_id, parent_id, title, status, model, tags, updated_at,
-                     updated_at_ms, url
+                     updated_at_ms, url, first_seen_ms
                  FROM cloud_sessions ORDER BY seq, id",
             )?
             .query_map([], |r| {
@@ -222,6 +225,7 @@ impl Forest {
                         updated_at: r.get(7)?,
                         updated_at_ms: r.get(8)?,
                         url: r.get(9)?,
+                        first_seen_ms: r.get(10)?,
                     },
                 ))
             })?
@@ -312,7 +316,17 @@ fn urgency(state: AgentState) -> u8 {
     }
 }
 
-/// Every cloud tab, in roster order of its root.
+/// `ms` as the transcripts stamp time, `YYYY-MM-DDTHH:MM:SS.mmmZ`, so a
+/// cloud tab's start sorts with the local tabs' starts.
+fn utc(ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(ms)
+        .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
+}
+
+/// Every cloud tab, in roster order of its root. A tab's start is when
+/// strate first stored its root: a rewrite of the roster never moves it.
 pub(super) fn tabs(conn: &Connection) -> Result<Vec<Workstream>> {
     let forest = Forest::read(conn)?;
     Ok(forest
@@ -336,7 +350,7 @@ pub(super) fn tabs(conn: &Connection) -> Result<Vec<Workstream>> {
                 needs_you,
                 session_id: Some(root.session_id.clone()),
                 live: rows.clone().any(|r| !r.status.finished()),
-                started_at: Some(root.updated_at.clone()),
+                started_at: Some(utc(root.first_seen_ms)),
                 director: None,
                 pid: None,
                 started_at_ms: None,
