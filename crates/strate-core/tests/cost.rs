@@ -664,6 +664,32 @@ fn a_store_written_under_another_window_table_recomputes_context_pct_on_open() {
     );
 }
 
+/// #206: a depth above `i64::MAX` is stored saturated, not wrapped to -1.
+#[test]
+fn a_context_depth_above_i64_max_is_stored_saturated() {
+    let t = Temp::new("depth-saturation");
+    let mut store = Store::open(t.db()).expect("open");
+    let path: Arc<Path> = t.path().join("projects/-work-x/s-big.jsonl").into();
+    let value = json!({
+        "type": "assistant", "uuid": "x-1", "sessionId": "s-big",
+        "timestamp": "2026-10-03T10:00:00.000Z", "requestId": "req_x",
+        "message": {"id": "msg_x", "model": "claude-haiku-4-5", "content": [],
+            "usage": {"input_tokens": u64::MAX, "output_tokens": 1}}
+    });
+    store
+        .ingest(&batch(vec![TailEvent::Record {
+            path,
+            offset: 0,
+            value,
+        }]))
+        .expect("ingest");
+    let db = Store::open_reader(t.db()).expect("reader");
+    assert_eq!(
+        agent_row::<i64>(&db, "context_tokens", "s-big", None),
+        i64::MAX
+    );
+}
+
 fn agent_count(db: &Connection) -> usize {
     db.query_row("SELECT count(*) FROM agents", [], |r| r.get::<_, i64>(0))
         .expect("count") as usize
