@@ -1458,7 +1458,7 @@ mod tests {
         let dir = temp("rollback-batch");
         let (tell, signals) = unbounded();
         let mut ingest = ingest_in(dir.clone(), None, move || {
-            let _ = tell.send(());
+            let _ = tell.send(Instant::now());
         });
         ingest.hold_cap = CAP;
         fail_s1_rollups(&dir);
@@ -1468,10 +1468,11 @@ mod tests {
         signals
             .recv_timeout(Duration::from_secs(10))
             .expect("caught-up signals");
+        let sent = Instant::now();
         feed.send(s1_batch(&dir, 0, "00:00")).expect("queued");
         // Only the s1 batch can mark a change from here, so a signal means
         // the loop has handled it; with none, the store says why.
-        let signalled = signals.recv_timeout(Duration::from_secs(10)).is_ok();
+        let signalled = signals.recv_timeout(Duration::from_secs(10)).ok();
         drop(stop);
         worker.join().expect("loop");
         let db = Store::open_reader(dir.join("strate.db")).expect("reader");
@@ -1486,7 +1487,12 @@ mod tests {
             1,
             "its rollup is owed"
         );
-        assert!(signalled, "the cap lets the held signal go");
+        let signalled = signalled.expect("the cap lets the held signal go");
+        assert!(
+            signalled - sent >= CAP,
+            "held until the cap: {:?}",
+            signalled - sent
+        );
     }
 
     /// A mark from another source mid-burst waits for the burst's rollup
