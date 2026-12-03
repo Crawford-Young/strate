@@ -100,7 +100,7 @@ fn assistant_fields(value: &Value) -> Fields {
         request_key,
         model: model.map(str::to_string),
         usage: model.map(|_| usage.to_string()),
-        output_tokens: model.map(|_| tokens.output as i64),
+        output_tokens: model.map(|_| i64::try_from(tokens.output).unwrap_or(i64::MAX)),
         cost_usd: model.and_then(|m| cost::prices().price(&tokens, m)),
         tool_uses: (!uses.is_empty()).then(|| Value::from(uses).to_string()),
         message_to: (!to.is_empty()).then(|| json!(to).to_string()),
@@ -1135,6 +1135,16 @@ mod tests {
         );
         drop(conn);
         std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn output_tokens_past_i64_max_saturate_instead_of_wrapping_negative() {
+        let f = fields(&json!({
+            "type": "assistant", "uuid": "u1", "requestId": "req_1",
+            "message": {"id": "msg_1", "model": "claude-haiku-4-5-20251001",
+                "usage": {"input_tokens": 1, "output_tokens": u64::MAX}}
+        }));
+        assert_eq!(f.output_tokens, Some(i64::MAX));
     }
 
     #[test]

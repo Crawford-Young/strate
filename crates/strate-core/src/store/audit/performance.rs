@@ -912,10 +912,31 @@ impl AgentRow {
 
     fn finish(mut self) -> Self {
         let t = &self.tokens;
-        let input = t.input + t.cache_read + t.cache_write;
+        let input = t
+            .input
+            .saturating_add(t.cache_read)
+            .saturating_add(t.cache_write);
         self.cache_hit_pct = (input > 0).then(|| t.cache_read as f64 * 100.0 / input as f64);
         self.usd_per_dispatch =
             (self.dispatches > 0).then(|| self.cost_usd / self.dispatches as f64);
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cache_hit_rate_survives_token_sums_past_i64_max() {
+        let mut row = AgentRow::new((true, "lorem".into(), "m".into()));
+        row.tokens = Tokens {
+            input: i64::MAX,
+            output: 0,
+            cache_read: i64::MAX,
+            cache_write: 7,
+        };
+        let pct = row.finish().cache_hit_pct.expect("input is positive");
+        assert!(pct.is_finite() && (0.0..=100.0).contains(&pct), "{pct}");
     }
 }
