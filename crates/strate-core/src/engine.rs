@@ -21,7 +21,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cloud::{self, Roster, Source};
-use crate::discovery::{Link, discover};
+use crate::discovery::{Link, Scanner};
 use crate::github::{self, Fetched, Target};
 use crate::hooks::{Hook, HookOptions, HookReceiver};
 use crate::registry::{PollOptions, RegistryEvent, RegistryPoller, Runner};
@@ -513,6 +513,9 @@ struct Discovery {
     due: bool,
     linked: HashSet<PathBuf>,
     tries: HashMap<PathBuf, u8>,
+    /// Keeps what each transcript gave the last pass, so a pass reads only
+    /// what changed since (#121). Each engine owns its own (#137).
+    scanner: Scanner,
 }
 
 impl Discovery {
@@ -523,6 +526,7 @@ impl Discovery {
             due: false,
             linked: HashSet::new(),
             tries: HashMap::new(),
+            scanner: Scanner::new(),
         }
     }
 
@@ -913,7 +917,7 @@ impl<F: FnMut()> Ingest<F> {
     fn discover(&mut self, now: Instant) {
         self.discovery.due = false;
         self.discovery.last = Some(now);
-        let graph = match discover(&self.root) {
+        let graph = match self.discovery.scanner.discover(&self.root) {
             Ok(graph) => graph,
             Err(e) => {
                 eprintln!("strate: discovery failed: {e}");
@@ -1947,6 +1951,31 @@ mod tests {
             done.recv().is_err(),
             "a queued request dies with the engine"
         );
+    }
+
+    /// Each engine keeps its own scanner, so one discovering another root
+    /// costs the other's next pass nothing (#137).
+    #[test]
+    fn each_engine_discovers_with_its_own_scanner() {
+        let [mut a, mut b] = ["scanner-a", "scanner-b"].map(|name| {
+            let dir = temp(name);
+            let transcript = dir.join("projects/-work-x/s1.jsonl");
+            std::fs::create_dir_all(transcript.parent().expect("parent")).expect("dirs");
+            std::fs::write(&transcript, "{\"type\":\"user\"}\n").expect("write");
+            ingest_in(dir, None, || {})
+        });
+        let now = Instant::now();
+        a.discover(now);
+        let read = a.discovery.scanner.bytes_read();
+        assert!(read > 0, "a first pass reads the transcript");
+        b.discover(now);
+        a.discover(now);
+        assert_eq!(a.discovery.scanner.bytes_read(), read, "nothing changed");
+        let dirs = [a.root.clone(), b.root.clone()];
+        drop((a, b));
+        for dir in dirs {
+            std::fs::remove_dir_all(dir).expect("cleanup");
+        }
     }
 
     #[test]

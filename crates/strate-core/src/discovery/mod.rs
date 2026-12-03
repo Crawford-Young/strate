@@ -169,9 +169,9 @@ pub enum WarningKind {
 
 /// Discovers the graph under `root` (a Claude Code config dir). Fails only
 /// when `root` itself cannot be read; everything below it degrades into
-/// [`Graph::warnings`]. Every call shares one process-wide [`Scanner`], so
-/// a pass reads only the transcript bytes written since the last. The cache
-/// belongs to one root: a pass on another root starts over.
+/// [`Graph::warnings`]. Each call is a full scan with a fresh [`Scanner`];
+/// a host that discovers pass after pass keeps its own, so a pass reads only
+/// the transcript bytes written since the last (the engine owns one).
 pub fn discover(root: &Path) -> io::Result<Graph> {
-    scan::discover(root)
+    Scanner::new().discover(root)
 }

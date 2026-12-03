@@ -3,7 +3,6 @@ use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
 
 use serde_json::{Map, Value};
@@ -16,19 +15,6 @@ use super::{
     Warning, WarningKind,
 };
 
-/// Discovers `root` with one process-wide [`Scanner`].
-pub(super) fn discover(root: &Path) -> io::Result<Graph> {
-    static SCANNER: LazyLock<Mutex<Scanner>> = LazyLock::new(Mutex::default);
-    let mut scanner = SCANNER.lock().unwrap_or_else(|poisoned| {
-        // A pass that panicked may have left its cache half-updated.
-        let mut scanner = poisoned.into_inner();
-        *scanner = Scanner::default();
-        scanner
-    });
-    SCANNER.clear_poison();
-    scanner.discover(root)
-}
-
 /// Discovers a config dir pass after pass, keeping what each transcript's
 /// records give a pass, so a pass costs what changed since the last (#121):
 /// a transcript whose size and mtime are unchanged is not opened, one that
@@ -37,10 +23,11 @@ pub(super) fn discover(root: &Path) -> io::Result<Graph> {
 /// file identity), kept its size under a newer mtime or was truncated and
 /// regrown (the check differs, #137) is read whole. Metas
 /// and team configs are small and read every pass, so a meta's `finished`
-/// is as fresh as a full scan's.
+/// is as fresh as a full scan's. The engine owns one; a pass on another
+/// root leaves the first root's transcripts known.
 #[derive(Debug, Default)]
 pub struct Scanner {
-    /// The transcripts the last pass read, by path.
+    /// The transcripts the last pass on their root read, by path.
     last: HashMap<PathBuf, Cached>,
     /// The transcripts this pass has read.
     next: HashMap<PathBuf, Cached>,
@@ -78,8 +65,10 @@ impl Scanner {
                 g.projects.push(Project { dir_name, path });
             }
         }
-        // A transcript gone since is forgotten.
-        self.last = std::mem::take(&mut self.next);
+        // A transcript gone from under `root` is forgotten; another root's
+        // stay for that root's next pass.
+        self.last.retain(|path, _| !path.starts_with(root));
+        self.last.extend(self.next.drain());
         Ok(g)
     }
 
@@ -669,7 +658,7 @@ mod tests {
     fn transcript_paths_lists_every_session_and_subagent_jsonl() {
         let root = fixture_root();
         let got = transcript_paths(&root);
-        let g = discover(&root).expect("fixture root");
+        let g = Scanner::new().discover(&root).expect("fixture root");
         let mut expected: Vec<PathBuf> = g
             .sessions
             .iter()
@@ -843,7 +832,7 @@ mod tests {
             fs::write(subagents.join(format!("agent-{id}.meta.json")), meta).expect("write");
         }
 
-        let g = discover(&root).expect("readable root");
+        let g = Scanner::new().discover(&root).expect("readable root");
         fs::remove_dir_all(&root).expect("cleanup");
 
         let finished = |id: &str| {
@@ -1249,6 +1238,32 @@ mod tests {
         fs::remove_dir_all(&root).expect("cleanup");
     }
 
+    #[test]
+    fn a_pass_on_another_root_keeps_the_first_roots_transcripts() {
+        let (a, b) = (
+            crate::tail::test_dir("scan-root-a"),
+            crate::tail::test_dir("scan-root-b"),
+        );
+        let (in_a, in_b) = (
+            a.join("projects/-work-x/s1.jsonl"),
+            b.join("projects/-work-y/s2.jsonl"),
+        );
+        write(&in_a, "{\"type\":\"user\"}\n");
+        write(&in_b, "{\"type\":\"user\"}\n");
+        let mut scanner = Scanner::new();
+        pass(&mut scanner, &a);
+        pass(&mut scanner, &b);
+        let (_, read) = pass(&mut scanner, &a);
+        assert_eq!(read, 0, "a's transcripts are still known");
+
+        fs::remove_file(&in_a).expect("delete");
+        pass(&mut scanner, &a);
+        assert!(!scanner.last.contains_key(&in_a), "gone from a: forgotten");
+        assert!(scanner.last.contains_key(&in_b), "b's kept");
+        fs::remove_dir_all(&a).expect("cleanup");
+        fs::remove_dir_all(&b).expect("cleanup");
+    }
+
     /// `finished` is as fresh as a full scan's: every pass reads the metas.
     #[test]
     fn a_meta_rewritten_between_passes_is_read_again() {
@@ -1283,7 +1298,7 @@ mod tests {
         )
         .expect("write");
 
-        let g = discover(&root).expect("readable root");
+        let g = Scanner::new().discover(&root).expect("readable root");
         fs::remove_dir_all(&root).expect("cleanup");
 
         assert!(g.teams.is_empty());
