@@ -1059,7 +1059,7 @@ TREE="{\"schema\":1,\"written_at\":\"2026-12-03T11:00:00+01:00\",\"sessions\":[$
   cs session_lorem2 '"session_lorem1"' director_repo_lorem blocked null '[]' 2026-12-03T09:50:00Z $CU/session_lorem2),$(
   cs session_lorem3 '"session_lorem2"' implementer_issue_lorem-7 review_ready '"claude-sonnet-5"' '["ipsum"]' 2026-12-03T09:40:00Z $CU/session_lorem3),$(
   cs session_lorem4 '"session_lorem2"' 'Dolor sit' completed '"claude-sonnet-5"' '[]' 2026-12-03T09:30:00Z $CU/session_lorem4),$(
-  cs session_lorem5 '"session_lorem1"' 'Amet elit' failed '"claude-opus-5-5"' '[]' 2026-12-03T09:20:00Z https://example.com/session_lorem5),$(
+  cs session_lorem5 '"session_lorem1"' 'Amet elit' failed '"claude-opus-5-5"' '[]' 2026-12-03T09:20:00Z https://claude.ai/code/../settings),$(
   cs session_lorem6 '"session_gone"' 'Orphan lorem' working null '[]' 2026-12-03T09:10:00Z $CU/session_lorem6)]}"
 OLD="{\"schema\":1,\"written_at\":\"2026-12-02T10:00:00Z\",\"sessions\":[$(
   cs session_lorem9 null 'Old lorem' working null '[]' 2026-12-02T09:00:00Z $CU/session_lorem9)]}"
