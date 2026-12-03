@@ -165,12 +165,19 @@ impl Scanner {
     fn read(&mut self, path: &Path, warnings: &mut Vec<Warning>) -> Option<&Transcript> {
         let cached = self.last.remove(path);
         let read = fs::metadata(path).and_then(|m| {
-            let (len, modified) = (m.len(), m.modified().ok());
+            let (len, modified, known) = (m.len(), m.modified().ok(), identity_in(&m));
             let cached = match cached {
-                Some(c) if c.len == len && c.modified == modified => return Ok(c),
+                // A copy that keeps the size and mtime is another file.
+                Some(c)
+                    if c.len == len
+                        && c.modified == modified
+                        && (known.is_none() || c.identity == known) =>
+                {
+                    return Ok(c);
+                }
                 cached => cached,
             };
-            let identity = FileIdentity::of(path).ok();
+            let identity = known.or_else(|| FileIdentity::of(path).ok());
             let mut transcript = match cached {
                 // Same size but another mtime is a rewrite, not growth.
                 Some(c) if identity.is_some() && c.identity == identity && len > c.len => {
@@ -198,6 +205,26 @@ impl Scanner {
         t.warn(path, warnings);
         Some(t)
     }
+}
+
+/// The identity `m` gives without opening the file: device and inode on
+/// Unix, as [`FileIdentity::of`] reads them.
+#[cfg(unix)]
+fn identity_in(m: &fs::Metadata) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    Some(FileIdentity {
+        volume: m.dev(),
+        index: m.ino().into(),
+    })
+}
+
+/// None elsewhere: std's Windows volume serial and file index are unstable
+/// (`windows_by_handle`), and [`FileIdentity::of`] opens the file, which the
+/// unchanged-file shortcut exists to avoid. A copy there that keeps the size
+/// and mtime stays unseen until either changes.
+#[cfg(not(unix))]
+fn identity_in(_: &fs::Metadata) -> Option<FileIdentity> {
+    None
 }
 
 /// What one transcript's records give a pass.
@@ -1111,6 +1138,49 @@ mod tests {
             CHECK as u64 + grown,
             "the check moved with the offset"
         );
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// A copy or restore that keeps the size and the mtime: only the file's
+    /// identity tells it apart, which only Unix metadata gives for free.
+    #[cfg(unix)]
+    #[test]
+    fn a_transcript_replaced_with_the_same_size_and_mtime_is_read_whole() {
+        let root = crate::tail::test_dir("scan-same-mtime");
+        let session = root.join("projects/-work-x/s1.jsonl");
+        let subagents = root.join("projects/-work-x/s1/subagents");
+        write(&subagents.join("agent-a1.jsonl"), "{\"type\":\"user\"}\n");
+        let meta = r#"{"agentType":"x","toolUseId":"toolu_1"}"#;
+        write(&subagents.join("agent-a1.meta.json"), meta);
+        write(&session, &dispatching("toolu_1"));
+        let mut scanner = Scanner::new();
+        let (g, _) = pass(&mut scanner, &root);
+        assert!(matches!(link_of(&g, "a1"), Link::Dispatch { .. }));
+
+        let mtime = fs::metadata(&session)
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+        let replacement = root.join("projects/-work-x/s1.jsonl.tmp");
+        let size = write(&replacement, &dispatching("toolu_2"));
+        let file = fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .expect("open");
+        file.set_modified(mtime).expect("set mtime");
+        drop(file);
+        fs::rename(&replacement, &session).expect("replace");
+        assert_eq!(len(&session), size);
+        assert_eq!(
+            fs::metadata(&session).expect("metadata").modified().ok(),
+            Some(mtime)
+        );
+        let (g, read) = pass(&mut scanner, &root);
+        assert_eq!(read, size, "replaced: read from the start");
+        assert!(matches!(
+            link_of(&g, "a1"),
+            Link::Unresolved(Unresolved::ToolUseNotFound { .. })
+        ));
         fs::remove_dir_all(&root).expect("cleanup");
     }
 
