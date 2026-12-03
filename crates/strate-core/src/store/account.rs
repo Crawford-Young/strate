@@ -6,8 +6,9 @@
 //! idempotent and an incremental build converges to a cold one. Every
 //! function runs inside the caller's transaction.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, Once, PoisonError};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Once;
+use std::time::{Duration, Instant};
 
 use jiff::tz::TimeZone;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -212,9 +213,13 @@ pub(super) fn defer<'a>(conn: &Connection, ids: impl IntoIterator<Item = &'a str
     Ok(())
 }
 
-/// Recomputes every session marked stale ([`rollup`]); returns how many it
-/// recomputed.
-pub(super) fn roll_up_stale(conn: &Connection) -> Result<usize> {
+/// Recomputes every session marked stale ([`rollup`]) whose retry is due
+/// at `now` ([`Retries::due`]); returns how many it recomputed.
+pub(super) fn roll_up_stale(
+    conn: &Connection,
+    retries: &mut Retries,
+    now: Instant,
+) -> Result<usize> {
     let ids: Vec<String> = conn
         .prepare_cached(
             "SELECT substr(key, length(?1) + 1) FROM meta
@@ -222,19 +227,27 @@ pub(super) fn roll_up_stale(conn: &Connection) -> Result<usize> {
         )?
         .query_map([STALE], |r| r.get(0))?
         .collect::<Result<_>>()?;
-    rollup(conn, ids.iter().map(String::as_str))
+    let due: Vec<&str> = ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| retries.due(id, now))
+        .collect();
+    rollup(conn, due, retries, now)
 }
 
 /// Recomputes the rollups and audit cells of the given sessions and their
 /// agents, with days in the zone under meta `tz`, and clears their stale
 /// marks; returns how many it recomputed. Each session is recomputed under
-/// its own savepoint (#146): one that fails is rolled back to its last
-/// rollup, marked stale for the next roll-up and logged, and fails neither
-/// the others nor the caller's transaction. Only a failure that ends the
-/// transaction itself (the savepoint is gone) is returned.
+/// its own savepoint (#146): one that fails at `now` is rolled back to its
+/// last rollup, marked stale and backed off ([`Retries`]), and fails
+/// neither the others nor the caller's transaction. Only a failure that
+/// ends the transaction itself (the savepoint is gone) is returned; it
+/// backs its session off too.
 pub(super) fn rollup<'a>(
     conn: &Connection,
     ids: impl IntoIterator<Item = &'a str>,
+    retries: &mut Retries,
+    now: Instant,
 ) -> Result<usize> {
     let tz = zone(conn)?;
     let mut done = 0;
@@ -246,15 +259,23 @@ pub(super) fn rollup<'a>(
                 .map(drop)
         });
         match recomputed {
-            Ok(()) => done += 1,
+            Ok(()) => {
+                retries.succeeded(id);
+                done += 1;
+            }
             Err(e) => {
+                let starts = retries.failed(id, now);
                 // A failure that rolled back the whole transaction took the
                 // savepoint with it; its "no such savepoint" would hide `e`.
                 if conn.execute_batch("ROLLBACK TO rollup").is_err() {
                     return Err(e);
                 }
                 defer(conn, [id])?;
-                warn_failed(id, &e);
+                if starts {
+                    eprintln!(
+                        "strate: rollup of session {id} failed; it keeps its last rollup: {e}"
+                    );
+                }
             }
         }
         conn.execute_batch("RELEASE rollup")?;
@@ -262,13 +283,91 @@ pub(super) fn rollup<'a>(
     Ok(done)
 }
 
-/// Logs a session's failed rollup, once per session per process: a
-/// session that keeps failing is retried at every roll-up.
-fn warn_failed(id: &str, e: &rusqlite::Error) {
-    static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-    let mut warned = WARNED.lock().unwrap_or_else(PoisonError::into_inner);
-    if warned.insert(id.to_string()) {
-        eprintln!("strate: rollup of session {id} failed; it keeps its last rollup: {e}");
+/// The wait after a session's first failed rollup ([`Retries`]).
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+/// The longest wait between retries of a failing rollup.
+const RETRY_CAP: Duration = Duration::from_secs(300);
+
+/// When a session whose rollup failed is recomputed again (#173). It stays
+/// marked stale, but a roll-up skips it until its stored events move (a
+/// batch of its own, or one sharing a request with it: [`Self::touch`]),
+/// or its backoff runs out: [`RETRY_FIRST`] after the first failure,
+/// doubling with each failure in a row, at most [`RETRY_CAP`]. Nothing
+/// wakes for the backoff; the first roll-up after it, such as any live
+/// batch's, retries the session. A success forgets it. This lives in
+/// memory, so a new [`super::Store`] tries every stale session once on
+/// open. A session is logged as it starts failing, so one that recovers
+/// and fails again is logged again (#181).
+#[derive(Debug)]
+pub(super) struct Retries {
+    first: Duration,
+    failing: HashMap<String, Retry>,
+}
+
+#[derive(Debug)]
+struct Retry {
+    /// The wait after its last failure.
+    after: Duration,
+    /// When the backoff runs out; `None` once its events moved, which
+    /// makes it due at the next roll-up.
+    at: Option<Instant>,
+}
+
+impl Default for Retries {
+    fn default() -> Self {
+        Self::new(RETRY_FIRST)
+    }
+}
+
+impl Retries {
+    /// Backs a first failure off for `first` ([`RETRY_FIRST`] outside
+    /// tests).
+    pub(super) fn new(first: Duration) -> Self {
+        Self {
+            first,
+            failing: HashMap::new(),
+        }
+    }
+
+    /// Whether a roll-up at `now` recomputes `id`: it is not failing, its
+    /// events moved since it failed, or its backoff ran out.
+    pub(super) fn due(&self, id: &str, now: Instant) -> bool {
+        self.failing
+            .get(id)
+            .is_none_or(|r| r.at.is_none_or(|at| now >= at))
+    }
+
+    /// These sessions' stored events moved: a failing one is due at the
+    /// next roll-up, and keeps its backoff for its next failure.
+    pub(super) fn touch<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) {
+        for id in ids {
+            if let Some(retry) = self.failing.get_mut(id) {
+                retry.at = None;
+            }
+        }
+    }
+
+    /// Records a failed rollup of `id` at `now` and backs it off; whether
+    /// this failure starts a run of them (the one to log).
+    pub(super) fn failed(&mut self, id: &str, now: Instant) -> bool {
+        let first = self.first;
+        let mut starts = false;
+        let retry = self.failing.entry(id.to_string()).or_insert_with(|| {
+            starts = true;
+            Retry {
+                after: first,
+                at: None,
+            }
+        });
+        if !starts {
+            retry.after = (retry.after * 2).min(RETRY_CAP);
+        }
+        retry.at = Some(now + retry.after);
+        starts
+    }
+
+    pub(super) fn succeeded(&mut self, id: &str) {
+        self.failing.remove(id);
     }
 }
 
@@ -327,8 +426,9 @@ const ROLLUP_VERSION: &str = "5";
 /// context-window table ([`cost::WINDOWS_JSON`]). A new price list,
 /// pricing-logic version or rollup version also re-reads every event's
 /// accounting fields from `raw` and rebuilds the message edges from them. A store
-/// from before v3 (no prices) or v6 (no zone) is filled here too.
-pub(super) fn refresh(conn: &Connection, zone: &str) -> Result<()> {
+/// from before v3 (no prices) or v6 (no zone) is filled here too. A session
+/// whose recompute fails is backed off in `retries` ([`rollup`]).
+pub(super) fn refresh(conn: &Connection, zone: &str, retries: &mut Retries) -> Result<()> {
     let repriced = meta(conn, "prices")?.as_deref() != Some(cost::PRICES_JSON)
         || meta(conn, "pricing_logic")?.as_deref() != Some(cost::PRICING_LOGIC_VERSION);
     let rezoned = meta(conn, "tz")?.as_deref() != Some(zone);
@@ -348,7 +448,12 @@ pub(super) fn refresh(conn: &Connection, zone: &str) -> Result<()> {
         .prepare("SELECT session_id FROM sessions ORDER BY session_id")?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_>>()?;
-    rollup(conn, ids.iter().map(String::as_str))?;
+    rollup(
+        conn,
+        ids.iter().map(String::as_str),
+        retries,
+        Instant::now(),
+    )?;
     set_meta(conn, "rollup", ROLLUP_VERSION)?;
     set_meta(conn, "pricing_logic", cost::PRICING_LOGIC_VERSION)?;
     set_meta(conn, "windows", cost::WINDOWS_JSON)?;
@@ -896,6 +1001,68 @@ mod tests {
     use super::*;
     use crate::store::{Store, query_plan};
     use crate::tail::test_dir;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    /// A failing session waits 1 s, then twice as long after each failure
+    /// in a row, at most 5 min; the others are unaffected (#173).
+    #[test]
+    fn a_failed_rollup_backs_off_doubling_up_to_a_cap() {
+        let t0 = Instant::now();
+        let mut retries = Retries::default();
+        assert!(retries.due("s1", t0), "never failed");
+
+        retries.failed("s1", t0);
+        assert!(!retries.due("s1", t0));
+        assert!(!retries.due("s1", t0 + RETRY_FIRST - MS));
+        assert!(retries.due("s1", t0 + RETRY_FIRST));
+        assert!(retries.due("s2", t0), "another session");
+
+        let t1 = t0 + RETRY_FIRST;
+        retries.failed("s1", t1);
+        assert!(!retries.due("s1", t1 + RETRY_FIRST * 2 - MS));
+        assert!(retries.due("s1", t1 + RETRY_FIRST * 2), "doubled");
+
+        let mut t = t1;
+        for _ in 0..12 {
+            retries.failed("s1", t);
+            t += RETRY_CAP;
+        }
+        let last = t - RETRY_CAP;
+        assert!(!retries.due("s1", last + RETRY_CAP - MS));
+        assert!(retries.due("s1", last + RETRY_CAP), "capped");
+    }
+
+    /// A failing session whose stored events moved is due at the next
+    /// roll-up, and keeps its backoff for its next failure (#173).
+    #[test]
+    fn a_failing_session_whose_events_moved_is_due_at_once() {
+        let t0 = Instant::now();
+        let mut retries = Retries::default();
+        retries.failed("s1", t0);
+        retries.touch(["s1", "s2"]);
+        assert!(retries.due("s1", t0), "its events moved");
+        assert!(retries.due("s2", t0), "not failing");
+
+        retries.failed("s1", t0);
+        assert!(!retries.due("s1", t0 + RETRY_FIRST * 2 - MS));
+        assert!(retries.due("s1", t0 + RETRY_FIRST * 2), "still doubling");
+        assert!(retries.failed("s2", t0), "a touch made s2 no failure");
+    }
+
+    /// A failure is logged as a run of them starts: a session that recovers
+    /// and fails again is logged again, and starts its backoff over (#181).
+    #[test]
+    fn a_session_that_recovers_and_fails_again_is_logged_again() {
+        let t0 = Instant::now();
+        let mut retries = Retries::default();
+        assert!(retries.failed("s1", t0), "logged");
+        assert!(!retries.failed("s1", t0), "still failing: not logged");
+        retries.succeeded("s1");
+        assert!(retries.due("s1", t0), "forgotten");
+        assert!(retries.failed("s1", t0), "failed again: logged again");
+        assert!(retries.due("s1", t0 + RETRY_FIRST), "backoff starts over");
+    }
 
     /// `events` rows carry their whole record inline and the timing columns
     /// sit past it, so reading them from the rows reads every record: the

@@ -21,7 +21,9 @@ pub mod views;
 
 pub use github::{GhRepo, gh_issues, gh_repos, gh_reverts};
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::time::Instant;
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
@@ -36,12 +38,15 @@ pub type Result<T> = rusqlite::Result<T>;
 /// The writer connection.
 pub struct Store {
     conn: Connection,
+    /// The sessions whose rollup failed, and when each is retried (#173).
+    retries: RefCell<account::Retries>,
 }
 
 /// An open write transaction. Dropping it without [`Ingest::commit`] rolls
 /// everything in it back.
 pub struct Ingest<'a> {
     tx: Transaction<'a>,
+    retries: &'a RefCell<account::Retries>,
 }
 
 impl Store {
@@ -49,7 +54,8 @@ impl Store {
     /// `synchronous=NORMAL` and foreign keys on, then applies any pending
     /// migrations and brings the rollups and the agent model up to date. A
     /// session whose rollup fails stays stale and fails nothing else (see
-    /// [`Store::roll_up`]). Audit days are in the machine's zone.
+    /// [`Store::roll_up`]); every stale one is tried once here, since the
+    /// retry backoff is per `Store`. Audit days are in the machine's zone.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_in(path, &account::system_zone())
     }
@@ -70,7 +76,10 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", true)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         migrate::migrate(&mut conn, migrate::MIGRATIONS)?;
-        let mut store = Self { conn };
+        let mut store = Self {
+            conn,
+            retries: RefCell::default(),
+        };
         let tx = store.transaction()?;
         // A v1 store holds events but no session starts or /clear links yet.
         if version == 1 {
@@ -78,9 +87,9 @@ impl Store {
         }
         // A store from before v3 or v6, or accounted with another price list,
         // in another zone or at another rollup version.
-        account::refresh(&tx.tx, zone)?;
+        account::refresh(&tx.tx, zone, &mut tx.retries.borrow_mut())?;
         // Rollups a deferred batch left stale when the last run exited.
-        account::roll_up_stale(&tx.tx)?;
+        tx.roll_up()?;
         // A store from before v21, or built by another model version.
         model::refresh(&tx.tx)?;
         tx.commit()?;
@@ -123,7 +132,10 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Ok(Ingest { tx })
+        Ok(Ingest {
+            tx,
+            retries: &self.retries,
+        })
     }
 
     /// Stores one batch and its checkpoint in one transaction, with what
@@ -147,13 +159,21 @@ impl Store {
     /// Recomputes, in one transaction, the rollups of every session a
     /// deferred batch left stale; returns how many it recomputed. A session
     /// whose recompute fails is not counted: it keeps its last rollup and
-    /// stays stale for the next roll-up, and the others still commit
-    /// (#146). Fails only when the transaction itself does.
+    /// stays stale, and the others still commit (#146). It is skipped from
+    /// then on until its own stored events move or its backoff runs out: 1 s
+    /// after the first failure, doubling with each failure in a row, at
+    /// most 5 min (#173). Fails only when the transaction itself does.
     pub fn roll_up(&mut self) -> Result<usize> {
         let tx = self.transaction()?;
-        let n = account::roll_up_stale(&tx.tx)?;
+        let n = tx.roll_up()?;
         tx.commit()?;
         Ok(n)
+    }
+
+    /// Backs a session's first failed rollup off for `first` instead of 1 s.
+    #[cfg(test)]
+    pub(crate) fn set_retry_after(&mut self, first: std::time::Duration) {
+        self.retries = RefCell::new(account::Retries::new(first));
     }
 
     /// Stores a discovery graph's sessions, agents and edges in one
@@ -212,7 +232,9 @@ impl Ingest<'_> {
     /// continuation edges. Then it re-resolves the agents the batch touched
     /// in the agent model, recomputes the cost, time and context rollups of
     /// that session, of any session sharing one of the batch's requests and
-    /// of every session a deferred batch left stale, and rebuilds the
+    /// of every session a deferred batch left stale (one whose rollup failed
+    /// waits out its backoff unless the batch touched it:
+    /// [`Store::roll_up`]), and rebuilds the
     /// `launch` edges (when the batch stored a `claude --bg` launch or its
     /// result, or moved its session orchestrator's name, start or process
     /// root) and the `message` edges (with the launch edges, or when the
@@ -224,14 +246,24 @@ impl Ingest<'_> {
     /// pass usually reads it.
     pub fn batch(&self, batch: &Batch) -> Result<()> {
         self.batch_deferred(batch)?;
-        account::roll_up_stale(&self.tx).map(drop)
+        self.roll_up().map(drop)
     }
 
     /// [`Ingest::batch`], marking the sessions it touches stale instead of
-    /// recomputing their rollups ([`Store::ingest_deferred`]).
+    /// recomputing their rollups ([`Store::ingest_deferred`]). A touched
+    /// session whose rollup failed is due again at the next roll-up.
     pub fn batch_deferred(&self, batch: &Batch) -> Result<()> {
         let touched = ingest::batch(&self.tx, batch)?;
-        account::defer(&self.tx, touched.iter().map(String::as_str))
+        account::defer(&self.tx, touched.iter().map(String::as_str))?;
+        self.retries
+            .borrow_mut()
+            .touch(touched.iter().map(String::as_str));
+        Ok(())
+    }
+
+    /// Recomputes the stale sessions that are due ([`Store::roll_up`]).
+    fn roll_up(&self) -> Result<usize> {
+        account::roll_up_stale(&self.tx, &mut self.retries.borrow_mut(), Instant::now())
     }
 
     /// Writes a discovery graph into this transaction.
@@ -262,7 +294,70 @@ pub(crate) fn query_plan(conn: &Connection, sql: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tail::test_dir;
+    use crate::tail::{TailEvent, test_dir};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// A roll-up records each session's outcome in its backoff (#173): a
+    /// failure backs it off, and a success forgets it, so a session that
+    /// recovers and fails again waits the first backoff, not a doubled one.
+    #[test]
+    fn a_roll_up_records_each_sessions_outcome_in_its_backoff() {
+        const FIRST: Duration = Duration::from_secs(10);
+        let dir = test_dir("retry-wiring");
+        let db = dir.join("strate.db");
+        let mut store = Store::open(&db).expect("open");
+        store.set_retry_after(FIRST);
+        let path: Arc<Path> = dir.join("projects/-work-x/s1.jsonl").into();
+        let stale_s1 = |store: &mut Store, offset: u64| {
+            let value = serde_json::json!({"type": "user", "uuid": format!("u{offset}"),
+                "timestamp": "2026-10-03T10:00:00.000Z", "message": {"content": "Lorem."}});
+            let events = vec![TailEvent::Record {
+                path: path.clone(),
+                offset,
+                value,
+            }];
+            let batch = Batch {
+                path: path.clone(),
+                events,
+                checkpoint: None,
+            };
+            store.ingest_deferred(&batch).expect("s1 left stale");
+        };
+        let sql = |sql: &str| Connection::open(&db).expect("db").execute_batch(sql);
+        let fail = || {
+            sql("CREATE TRIGGER fail_s1 BEFORE UPDATE OF run_ms ON sessions
+                 WHEN NEW.session_id = 's1' BEGIN SELECT RAISE(ABORT, 'lorem'); END;")
+            .expect("fail")
+        };
+        let heal = || sql("DROP TRIGGER fail_s1").expect("heal");
+        let roll_up_at = |store: &mut Store, now: Instant| {
+            let tx = store.transaction().expect("tx");
+            let n = account::roll_up_stale(&tx.tx, &mut tx.retries.borrow_mut(), now);
+            tx.commit().expect("commit");
+            n.expect("roll up")
+        };
+
+        let t0 = Instant::now();
+        stale_s1(&mut store, 0);
+        fail();
+        assert_eq!(roll_up_at(&mut store, t0), 0, "failed");
+        heal();
+        assert_eq!(roll_up_at(&mut store, t0 + FIRST), 1, "recovered");
+
+        stale_s1(&mut store, 10);
+        fail();
+        let t1 = t0 + FIRST;
+        assert_eq!(roll_up_at(&mut store, t1), 0, "failed again");
+        heal();
+        assert_eq!(
+            roll_up_at(&mut store, t1 + FIRST),
+            1,
+            "the backoff started over"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
 
     #[test]
     fn a_new_rollup_version_recomputes_every_cell_once() {

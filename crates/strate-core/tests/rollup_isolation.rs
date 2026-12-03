@@ -1,8 +1,9 @@
 //! A session whose rollup fails is isolated to itself (#146): the other
 //! sessions' rollups, the batch that asked for them and `Store::open` still
 //! succeed, and the failed session keeps its last rollup and stays stale
-//! for the next roll-up. The failure is a trigger that aborts the rollup's
-//! write of the session's run time.
+//! for a retry (#173: with its own next records, or once its backoff runs
+//! out). The failure is a trigger that aborts the rollup's write of the
+//! session's run time.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -110,7 +111,7 @@ fn a_failing_session_leaves_the_others_rolled_up_and_itself_stale() {
     // A first-ever rollup that failed leaves nothing to show.
     assert_eq!(run_ms(&db, "s2"), None);
     assert_eq!(cells(&db, "s2"), []);
-    assert!(stale(&db, "s2"), "retried at the next roll-up");
+    assert!(stale(&db, "s2"), "marked for a retry");
 }
 
 #[test]
@@ -194,19 +195,23 @@ fn a_full_recompute_on_open_marks_a_failing_session_stale() {
     );
     assert_eq!(cells(&db, "s2"), s2_before, "the last rollup");
     assert_eq!(run_ms(&db, "s2"), Some(30_000));
-    assert!(stale(&db, "s2"), "retried at the next roll-up");
+    assert!(stale(&db, "s2"), "marked for a retry");
 }
 
+/// Its own next records retry it at once, whatever its backoff (#173); the
+/// backoff itself is driven through the engine loop in `engine.rs`.
 #[test]
-fn a_session_that_stops_failing_is_rolled_up_at_the_next_roll_up() {
+fn a_session_that_stops_failing_is_rolled_up_with_its_own_next_records() {
     let t = Temp::new("isolation-heal");
     let (mut store, db) = deferred(&t);
     fail_rollups_of(&t.db(), "s2", "ABORT");
     assert_eq!(store.roll_up().expect("roll up"), 1);
 
     heal(&t.db(), "s2");
-    assert_eq!(store.roll_up().expect("roll up"), 1, "s2");
-    assert_eq!(run_ms(&db, "s2"), Some(30_000));
+    store
+        .ingest(&record(t.path(), "s2", 20, "01:00"))
+        .expect("live");
+    assert_eq!(run_ms(&db, "s2"), Some(60_000));
     assert!(!stale(&db, "s2"));
 }
 
