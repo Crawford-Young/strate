@@ -14,6 +14,12 @@
 //!   between and after blocks is an entry of its own, no sender. Every
 //!   `<system-reminder>` and `<side-sessions-event>` block is stripped first;
 //!   a record with nothing left is none.
+//! - A `user` record of origin `peer` (#138; every real one is `isMeta`) is
+//!   a message from another session or a teammate: it gives only its
+//!   teammate-message and cross-session-message blocks, each with its
+//!   sender as above, never the fixed sender-less text around them, and
+//!   nothing when it has no block (a subagent's hand-back, or a record that
+//!   only quotes a tag). Reminder blocks are stripped first here too.
 //! - An `assistant` record gives one entry per text, thinking or tool_use
 //!   block. A thinking block with no text (redacted: a signature only) is
 //!   skipped, and so is an empty text block.
@@ -176,6 +182,17 @@ pub fn agent_transcript(
     })
 }
 
+/// Which prompt a `user` record can give.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prompt {
+    /// None: nobody typed it.
+    None,
+    /// Whatever its text holds: a human typed it.
+    Typed,
+    /// Its tagged blocks alone: another session or a teammate sent it.
+    Peer,
+}
+
 /// The entries so far, and where each pending call is.
 #[derive(Default)]
 struct Transcript {
@@ -200,10 +217,17 @@ impl Transcript {
         let content = &record["message"]["content"];
         match record["type"].as_str() {
             Some("assistant") => self.assistant(content, timestamp),
-            Some("user")
-                if !flagged(&record, "isMeta") && !flagged(&record, "isCompactSummary") =>
-            {
-                self.user(content, timestamp, is_human(&record));
+            Some("user") if !flagged(&record, "isCompactSummary") => {
+                let prompt = if record["origin"]["kind"] == "peer" {
+                    Prompt::Peer
+                } else if flagged(&record, "isMeta") {
+                    return;
+                } else if is_human(&record) {
+                    Prompt::Typed
+                } else {
+                    Prompt::None
+                };
+                self.user(content, timestamp, prompt);
             }
             _ => {}
         }
@@ -267,9 +291,9 @@ impl Transcript {
         }
     }
 
-    /// The record's tool results, and its prompt if `human` typed one, with
+    /// The record's tool results, and the prompt `prompt` lets it give, with
     /// its reminder and side-session blocks stripped.
-    fn user(&mut self, content: &Value, timestamp: Option<String>, human: bool) {
+    fn user(&mut self, content: &Value, timestamp: Option<String>, prompt: Prompt) {
         let mut texts = Vec::new();
         match content {
             Value::String(text) => texts.push(text.as_str()),
@@ -283,7 +307,7 @@ impl Transcript {
                 }
             }
         }
-        if !human {
+        if prompt == Prompt::None {
             return;
         }
         let text = without_blocks(
@@ -291,7 +315,12 @@ impl Transcript {
             "side-sessions-event",
         );
         let trimmed = text.trim();
-        if let Some(command) = slash_command(trimmed) {
+        if prompt == Prompt::Peer {
+            // Its blocks alone: the text around them is the fixed wrapper.
+            for (sender, text) in tag_blocks(trimmed, false).into_iter().flatten() {
+                self.add(&timestamp, TranscriptBody::User { text, sender });
+            }
+        } else if let Some(command) = slash_command(trimmed) {
             self.add(
                 &timestamp,
                 TranscriptBody::User {
@@ -299,7 +328,7 @@ impl Transcript {
                     sender: None,
                 },
             );
-        } else if let Some(blocks) = tag_blocks(trimmed) {
+        } else if let Some(blocks) = tag_blocks(trimmed, true) {
             // One entry per block, each with its own sender, and one per
             // run of text around them.
             for (sender, text) in blocks {
@@ -493,9 +522,10 @@ fn next_block<'a>(text: &'a str, tag: &str) -> Option<(usize, usize, &'a str, &'
 /// Each prompt entry `text` holds when it has a teammate-message or
 /// cross-session-message block anywhere: a block as its sender (the first of
 /// its tag's sender attributes its open tag carries, if any) and its inner
-/// text, trimmed, and each run of text around the blocks as a sender-less
-/// one, in text order; empty ones are skipped. `None` if there is no block.
-fn tag_blocks(text: &str) -> Option<Vec<(Option<String>, String)>> {
+/// text, trimmed, and, when `around`, each run of text around the blocks as a
+/// sender-less one, in text order; empty ones are skipped. `None` if there is
+/// no block.
+fn tag_blocks(text: &str, around: bool) -> Option<Vec<(Option<String>, String)>> {
     const TAGS: [(&str, &[&str]); 2] = [
         ("teammate-message", &["teammate_id"]),
         ("cross-session-message", &["from-name", "from"]),
@@ -515,11 +545,15 @@ fn tag_blocks(text: &str) -> Option<Vec<(Option<String>, String)>> {
         .min_by_key(|(_, b)| b.0)
     {
         any = true;
-        keep(None, &rest[..start]);
+        if around {
+            keep(None, &rest[..start]);
+        }
         keep(attribute(attrs, senders), body);
         rest = &rest[end..];
     }
-    keep(None, rest);
+    if around {
+        keep(None, rest);
+    }
     any.then_some(out)
 }
 
@@ -768,6 +802,65 @@ mod tests {
             from(6, "human", json!(notice)),
         ]);
         assert_eq!(got, [said(5, "Dolor."), said(6, notice)]);
+    }
+
+    /// An `isMeta` user record, of origin `kind` if any.
+    fn meta(n: u32, kind: Option<&str>, content: Value) -> Value {
+        let mut record = user(n, content);
+        record["isMeta"] = json!(true);
+        if let Some(kind) = kind {
+            record["origin"] = json!({"kind": kind});
+        }
+        record
+    }
+
+    #[test]
+    fn a_peer_record_gives_only_its_blocks_each_with_its_sender() {
+        let cross = "<cross-session-message from=\"uds:a\" from-name=\"b\">\nDolor.\n</cross-session-message>";
+        let peer = Some("peer");
+        let mut summary = meta(11, peer, json!(cross));
+        summary["isCompactSummary"] = json!(true);
+        let got = entries(&[
+            meta(
+                1,
+                peer,
+                json!(format!("Lorem preamble.\n\n{cross}\n\nLorem trailer.")),
+            ),
+            meta(2, peer, json!("Lorem hand-back.")),
+            meta(3, peer, json!("Quoting `<cross-session-message>` here.")),
+            meta(4, None, json!(cross)),
+            meta(5, Some("task-notification"), json!(cross)),
+            from(6, "peer", json!(format!("Lorem.\n{cross}"))),
+            meta(
+                7,
+                peer,
+                json!(format!("<command-name>/x</command-name>\n{cross}")),
+            ),
+            meta(
+                8,
+                peer,
+                json!(format!("<system-reminder>\n{cross}\n</system-reminder>")),
+            ),
+            meta(9, peer, json!(tm(" teammate_id=\"a\"", "  "))),
+            meta(
+                10,
+                peer,
+                json!([{"type": "text", "text": "Lorem."}, {"type": "text", "text": tm("", "Nameless.")}]),
+            ),
+            summary,
+            from(12, "peer", json!("Ipsum.")),
+        ]);
+        assert_eq!(
+            got,
+            [
+                sent(1, "Dolor.", "b"),
+                sent(6, "Dolor.", "b"),
+                sent(7, "Dolor.", "b"),
+                said(10, "Nameless."),
+            ],
+            "the text around a block is a peer's fixed wrapper; a peer record with no \
+             block, a block in a reminder and another origin's meta record give none"
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerates the synthetic fixtures (claude-home/ for discovery, workstreams-home/ for #13, cost-home/ for #14, audit-home/ and github/audit-home.json for #26, nest-home/ and github/nest-home.json for #47, perf-home/ and github/perf-home.json for #51, directs-home/ for #53, chain-home/ for #63, teams-home/ for #83, model-home/ and github/model-home.json for #107, lanes-home/ for #108, peers-home/ for #133). Field names come from
+# Regenerates the synthetic fixtures (claude-home/ for discovery, workstreams-home/ for #13, cost-home/ for #14, audit-home/ and github/audit-home.json for #26, nest-home/ and github/nest-home.json for #47, perf-home/ and github/perf-home.json for #51, directs-home/ for #53, chain-home/ for #63, teams-home/ for #83, model-home/ and github/model-home.json for #107, lanes-home/ for #108, peers-home/ for #133, sender-home/ for #119, peer-home/ for #138). Field names come from
 # the "~/.claude format, as observed" comment on strate #10; every value is a placeholder.
 set -eu
 cd "$(dirname "$0")/.."
@@ -995,3 +995,35 @@ aat $S1 /work/sender '"isSidechain":false'
   xrec $SN:01:20 s1-09 "$(xmsg teammate-message " teammate_id=${Q}lorem-mate${Q}" 'Body.')\\n\\nTrailing text."
   xrec $SN:01:30 s1-10 "$(xmsg teammate-message " teammate_id=${Q}lorem-mate${Q}" 'Mate.')\\n\\n$(xmsg cross-session-message " from=${Q}uds:c${Q} from-name=${Q}sit-lead${Q}" 'Cross.')"
 } > "$SH/projects/-work-sender/$S1.jsonl"
+
+# ---- peer-home: peer messages in the console (#138); hand values in tests/transcript_peer.rs ----
+# 2026-11-30Z. One session P1. A message from another session reaches it as an
+# isMeta user record of origin kind peer: its tagged block between fixed
+# sender-less text. A subagent's hand-back is a peer meta record with no tag.
+# In order: a typed prompt; a peer cross-session message (string content, a
+# preamble and a trailer); a peer teammate message (text parts); an untagged
+# peer hand-back; a peer record that only quotes the tag in backticks; a
+# non-peer meta record carrying a block; an untagged peer record that is not
+# meta; a typed prompt.
+PH=fixtures/peer-home
+P1=5e55c2c2-0000-4000-8000-0000000000f1
+rm -rf "$PH"
+mkdir -p "$PH/projects/-work-peer"
+PN=2026-11-30T10
+porigin() { # senderName: a peer origin
+  printf '{"kind":"peer","from":"uds:cc-msg-0000","msg_id":"5e55ee00-0000-4000-8000-0000000000f1","name":"%s","fromMode":"prompting"}' "$1"
+}
+pmeta() { # time uuid content-json origin-json|-: an isMeta user record
+  aenv "$1" "$2"; PO=; [ "$4" = - ] || PO=",\"origin\":$4"
+  echo "{$AE,\"type\":\"user\",\"isMeta\":true,\"message\":{\"role\":\"user\",\"content\":$3}$PO}"
+}
+aat $P1 /work/peer '"isSidechain":false'
+{ aprompt $PN:00:00 p1-01
+  pmeta $PN:00:10 p1-02 "\"Lorem preamble.\\n\\n$(xmsg cross-session-message " from=${Q}uds:lorem${Q} from-name=${Q}ipsum-lead${Q}" 'Dolor sit.')\\n\\nLorem trailer.\"" "$(porigin ipsum-lead)"
+  pmeta $PN:00:20 p1-03 "[{\"type\":\"text\",\"text\":\"Lorem preamble.\"},{\"type\":\"text\",\"text\":\"$(xmsg teammate-message " teammate_id=${Q}lorem-mate${Q}" 'Amet elit.')\"}]" "$(porigin lorem-mate)"
+  pmeta $PN:00:30 p1-04 '"Lorem hand-back."' "$(porigin ipsum-lead)"
+  pmeta $PN:00:40 p1-05 '"Lorem `<cross-session-message>` ipsum."' "$(porigin ipsum-lead)"
+  pmeta $PN:00:50 p1-06 "\"$(xmsg cross-session-message " from=${Q}uds:sit${Q}" 'Not a peer.')\"" -
+  aenv $PN:01:00 p1-07; echo "{$AE,\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Lorem ipsum.\"},\"origin\":$(porigin ipsum-lead)}"
+  aprompt $PN:01:10 p1-08
+} > "$PH/projects/-work-peer/$P1.jsonl"
