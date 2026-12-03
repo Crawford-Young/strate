@@ -1078,6 +1078,16 @@ aat $P4 /work/ipsum '"isSidechain":false'
 { atitle repo_ipsum
   pmeta 2026-12-02T09:00:00 p4-01 "\"$PCROSS\"" "$(porigin ipsum-lead)"
 } > "$PH/projects/-work-ipsum/$P4.jsonl"
+# P5, window repo_ipsum, on 2026-12-03: one peer record holding two tagged
+# blocks (a cross-session and a teammate message, after a preamble), which
+# the console shows as two messages, so it counts two (#197).
+P5=5e55c2c2-0000-4000-8000-0000000000f5
+aat $P5 /work/ipsum '"isSidechain":false'
+{ atitle repo_ipsum
+  aprompt 2026-12-03T09:00:00 p5-01
+  pmeta 2026-12-03T09:00:10 p5-02 "\"Lorem preamble.\\n\\n$PCROSS\\n\\n$PMATE\"" "$(porigin ipsum-lead)"
+  areply 2026-12-03T09:00:20 p5-03 req_p5a $OPUS "$UO" "$TEXT"
+} > "$PH/projects/-work-ipsum/$P5.jsonl"
 # The cloud roster (#178; cloud/): issue comments as `gh api
 # repos/{o}/{r}/issues/{n}/comments?per_page=100&page=N` returns them.
 # page1.json is a full page of 100: 97 plain comments, an older roster, a

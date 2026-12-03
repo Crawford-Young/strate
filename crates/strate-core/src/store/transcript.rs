@@ -411,14 +411,18 @@ fn peer_blocks(text: &str) -> Vec<(Option<String>, String)> {
     tag_blocks(text, false).unwrap_or_default()
 }
 
-/// Whether `record` is a peer message (#179): a user record the console
-/// shows as one, of origin kind `peer` with a block that gives an entry. A
-/// hand-back with no block, or a record that only quotes a tag, is not.
-pub(super) fn peer_message(record: &Value) -> bool {
-    record["type"] == "user"
-        && !flagged(record, "isCompactSummary")
-        && record["origin"]["kind"] == "peer"
-        && !peer_blocks(prompt_text(&record["message"]["content"]).trim()).is_empty()
+/// How many peer messages `record` holds (#179, #197): the entries the
+/// console shows for it, one per tagged block of a user record of origin
+/// kind `peer`. A hand-back with no block, or a record that only quotes a
+/// tag, holds none.
+pub(super) fn peer_messages(record: &Value) -> usize {
+    if record["type"] != "user"
+        || flagged(record, "isCompactSummary")
+        || record["origin"]["kind"] != "peer"
+    {
+        return 0;
+    }
+    peer_blocks(prompt_text(&record["message"]["content"]).trim()).len()
 }
 
 /// A typed prompt, not a background agent's task notification: by
@@ -892,18 +896,25 @@ mod tests {
     }
 
     #[test]
-    fn a_peer_message_is_a_peer_record_the_console_shows() {
-        let counted: Vec<usize> = peer_records()
+    fn a_peer_record_holds_one_message_per_entry_the_console_shows() {
+        let counted: Vec<(usize, usize)> = peer_records()
             .iter()
             .enumerate()
-            .filter(|(_, r)| peer_message(r))
-            .map(|(i, _)| i + 1)
+            .map(|(i, r)| (i + 1, peer_messages(r)))
+            .filter(|&(_, n)| n > 0)
             .collect();
         // The records giving entries above; 9's block is empty and gives none.
-        assert_eq!(counted, [1, 6, 7, 10]);
-        assert!(!peer_message(
-            &json!({"type": "assistant", "origin": {"kind": "peer"}})
-        ));
+        assert_eq!(counted, [(1, 1), (6, 1), (7, 1), (10, 1)]);
+        let two = format!(
+            "Lorem.\n{}\n{}",
+            tm(" teammate_id=\"a\"", "One."),
+            tm("", "Two.")
+        );
+        assert_eq!(peer_messages(&meta(1, Some("peer"), json!(two))), 2);
+        assert_eq!(
+            peer_messages(&json!({"type": "assistant", "origin": {"kind": "peer"}})),
+            0
+        );
     }
 
     #[test]

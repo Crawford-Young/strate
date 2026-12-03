@@ -37,9 +37,9 @@ pub(super) struct Fields {
     pub sent_msg_id: Option<String>,
     pub peer_msg_id: Option<String>,
     pub peer_name: Option<String>,
-    /// `Some(true)` on a peer message ([`transcript::peer_message`], #179),
-    /// else `None`, so the partial index holds only peer messages.
-    pub peer_message: Option<bool>,
+    /// How many peer messages the record holds ([`transcript::peer_messages`],
+    /// #179, #197); `None` for none, so the partial index holds only them.
+    pub peer_message: Option<i64>,
 }
 
 impl Fields {
@@ -138,7 +138,7 @@ fn user_fields(value: &Value) -> Fields {
         sent_msg_id: id(&value["toolUseResult"]["msg_id"]),
         peer_msg_id: peer.then(|| id(&origin["msg_id"])).flatten(),
         peer_name: peer.then(|| id(&origin["name"])).flatten(),
-        peer_message: transcript::peer_message(value).then_some(true),
+        peer_message: Some(transcript::peer_messages(value) as i64).filter(|&n| n > 0),
         ..Fields::notified(text.as_deref())
     }
 }
@@ -815,9 +815,10 @@ fn session(conn: &Connection, session_id: &str, tz: &TimeZone) -> Result<()> {
             .request(n, model, &usage, r.get(4)?);
         n += 1;
     }
-    // A peer message counts on the day of its own record.
+    // A record's peer messages count on the day of the record.
     let mut stmt = conn.prepare_cached(
-        "SELECT agent_id, timestamp FROM events WHERE session_id = ?1 AND peer_message = 1",
+        "SELECT agent_id, timestamp, peer_message FROM events
+         WHERE session_id = ?1 AND peer_message IS NOT NULL",
     )?;
     let mut rows = stmt.query([session_id])?;
     while let Some(r) = rows.next()? {
@@ -826,7 +827,8 @@ fn session(conn: &Connection, session_id: &str, tz: &TimeZone) -> Result<()> {
             .as_deref()
             .and_then(time::parse_timestamp)
             .and_then(|ms| time::local_day(tz, ms));
-        buckets.entry((r.get(0)?, day)).or_default().peer_messages += 1;
+        let count: i64 = r.get(2)?;
+        buckets.entry((r.get(0)?, day)).or_default().peer_messages += count;
     }
     conn.prepare_cached("DELETE FROM audit_cells WHERE session_id = ?1")?
         .execute([session_id])?;

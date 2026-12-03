@@ -25,6 +25,8 @@ const P2: &str = "5e55c2c2-0000-4000-8000-0000000000f2";
 const P3: &str = "5e55c2c2-0000-4000-8000-0000000000f3";
 /// Window repo_ipsum: one peer message on 2026-12-02 and nothing else.
 const P4: &str = "5e55c2c2-0000-4000-8000-0000000000f4";
+/// Window repo_ipsum: one peer record with two tagged blocks, 2026-12-03.
+const P5: &str = "5e55c2c2-0000-4000-8000-0000000000f5";
 const SUB: &str = "a7000000000000001";
 const OPUS: &str = "claude-opus-5-5";
 const SONNET: &str = "claude-sonnet-5-5";
@@ -174,6 +176,9 @@ fn a_store_accounted_before_peer_counts_gets_them_on_open() {
     let db = Store::open_reader(t.db()).expect("reader");
     assert_eq!(total(&db, "2026-11-30", "2026-12-01", &[]), 7);
     assert_eq!(cells(&db, P3), [cell(None, "2026-11-30", Some(OPUS), 1)]);
+    // The re-read writes each record's count, two for two blocks.
+    assert_eq!(marked(&db, &["p5-02"]), [Some(2)]);
+    assert_eq!(cells(&db, P5), [cell(None, "2026-12-03", Some(OPUS), 2)]);
 }
 
 #[test]
@@ -192,4 +197,34 @@ fn a_cell_holding_only_peer_messages_is_not_idle() {
         .map(|c| (c.label.as_str(), c.metrics.peer_messages))
         .collect();
     assert_eq!(agents, [("repo_ipsum", 1)], "its main agent's row");
+}
+
+/// `events.peer_message` of each record `uuids` names, in that order.
+fn marked(db: &Connection, uuids: &[&str]) -> Vec<Option<i64>> {
+    let mut stmt = db
+        .prepare("SELECT peer_message FROM events WHERE uuid = ?1")
+        .expect("events");
+    uuids
+        .iter()
+        .map(|u| stmt.query_row([u], |r| r.get(0)).expect(u))
+        .collect()
+}
+
+#[test]
+fn a_peer_record_counts_each_message_the_console_shows() {
+    let t = Temp::new("audit-peers-blocks");
+    let db = build(&t);
+    // Two tagged blocks in one record: two messages, as the console shows.
+    assert_eq!(
+        marked(&db, &["p5-01", "p5-02", "p5-03"]),
+        [None, Some(2), None]
+    );
+    assert_eq!(cells(&db, P5), [cell(None, "2026-12-03", Some(OPUS), 2)]);
+    let day = "2026-12-03";
+    assert_eq!(total(&db, day, day, &["ipsum"]), 2);
+    // One block counts one; a quote, a hand-back and a non-peer block none.
+    assert_eq!(
+        marked(&db, &["p2-03", "p2-05", "p2-06", "p2-07", "p2-08"]),
+        [Some(1), Some(1), None, None, None]
+    );
 }
