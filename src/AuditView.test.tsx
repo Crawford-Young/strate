@@ -328,6 +328,16 @@ describe('controls', () => {
     expect(chip('All repos')).toHaveAttribute('aria-pressed', 'true')
   })
 
+  it('offer the range and the measure each as a named single-choice group', async () => {
+    await show()
+    const names = (group: string) =>
+      within(screen.getByRole('radiogroup', { name: group }))
+        .getAllByRole('radio')
+        .map((r) => r.textContent)
+    expect(names('Range')).toEqual(['7d', '14d', '30d', 'Custom'])
+    expect(names('Measure')).toEqual(['$', 'Hours'])
+  })
+
   it('keep the range and measure when their pressed item is clicked again', async () => {
     await show()
     pick('7d')
