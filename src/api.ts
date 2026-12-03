@@ -279,6 +279,8 @@ export interface Metrics {
   sessions: number
   /** Subagents. */
   agents: number
+  /** Cross-session and teammate messages received, as the console shows them (#179). */
+  peerMessages: number
   /** Null when the node has no start. */
   elapsedMs: number | null
   /** Elapsed runs to the last activity: the issue, epic or PR is open. */

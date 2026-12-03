@@ -154,6 +154,7 @@ describe('commands', () => {
           waitMs: 295000,
           sessions: 1,
           agents: 1,
+          peerMessages: 2,
           elapsedMs: null,
           open: false,
           progress: { completed: 1, total: 2 },

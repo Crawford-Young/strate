@@ -295,30 +295,18 @@ impl Transcript {
     /// The record's tool results, and the prompt `prompt` lets it give, with
     /// its reminder and side-session blocks stripped.
     fn user(&mut self, content: &Value, timestamp: Option<String>, prompt: Prompt) {
-        let mut texts = Vec::new();
-        match content {
-            Value::String(text) => texts.push(text.as_str()),
-            _ => {
-                for block in content.as_array().into_iter().flatten() {
-                    match block["type"].as_str() {
-                        Some("tool_result") => self.result(block, &timestamp),
-                        Some("text") => texts.extend(block["text"].as_str()),
-                        _ => {}
-                    }
-                }
+        for block in content.as_array().into_iter().flatten() {
+            if block["type"] == "tool_result" {
+                self.result(block, &timestamp);
             }
         }
         if prompt == Prompt::None {
             return;
         }
-        let text = without_blocks(
-            &without_blocks(&texts.join("\n"), "system-reminder"),
-            "side-sessions-event",
-        );
+        let text = prompt_text(content);
         let trimmed = text.trim();
         if prompt == Prompt::Peer {
-            // Its blocks alone: the text around them is the fixed wrapper.
-            for (sender, text) in tag_blocks(trimmed, false).into_iter().flatten() {
+            for (sender, text) in peer_blocks(trimmed) {
                 self.add(&timestamp, TranscriptBody::User { text, sender });
             }
         } else if let Some(command) = slash_command(trimmed) {
@@ -396,6 +384,41 @@ impl TranscriptResult {
 
 fn flagged(value: &Value, key: &str) -> bool {
     value[key].as_bool() == Some(true)
+}
+
+/// A user record's prompt text: its string content, or its text blocks one
+/// per line, with every reminder and side-session block stripped.
+fn prompt_text(content: &Value) -> String {
+    let texts: Vec<&str> = match content {
+        Value::String(text) => vec![text],
+        _ => content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| b["type"] == "text")
+            .filter_map(|b| b["text"].as_str())
+            .collect(),
+    };
+    without_blocks(
+        &without_blocks(&texts.join("\n"), "system-reminder"),
+        "side-sessions-event",
+    )
+}
+
+/// The entries a peer record's trimmed prompt text gives (#138): its blocks
+/// alone, since the text around them is the fixed wrapper; none without one.
+fn peer_blocks(text: &str) -> Vec<(Option<String>, String)> {
+    tag_blocks(text, false).unwrap_or_default()
+}
+
+/// Whether `record` is a peer message (#179): a user record the console
+/// shows as one, of origin kind `peer` with a block that gives an entry. A
+/// hand-back with no block, or a record that only quotes a tag, is not.
+pub(super) fn peer_message(record: &Value) -> bool {
+    record["type"] == "user"
+        && !flagged(record, "isCompactSummary")
+        && record["origin"]["kind"] == "peer"
+        && !peer_blocks(prompt_text(&record["message"]["content"]).trim()).is_empty()
 }
 
 /// A typed prompt, not a background agent's task notification: by
@@ -815,13 +838,13 @@ mod tests {
         record
     }
 
-    #[test]
-    fn a_peer_record_gives_only_its_blocks_each_with_its_sender() {
+    /// Peer-origin records and their look-alikes, record `n` at time `n`.
+    fn peer_records() -> Vec<Value> {
         let cross = "<cross-session-message from=\"uds:a\" from-name=\"b\">\nDolor.\n</cross-session-message>";
         let peer = Some("peer");
         let mut summary = meta(11, peer, json!(cross));
         summary["isCompactSummary"] = json!(true);
-        let got = entries(&[
+        vec![
             meta(
                 1,
                 peer,
@@ -850,9 +873,13 @@ mod tests {
             ),
             summary,
             from(12, "peer", json!("Ipsum.")),
-        ]);
+        ]
+    }
+
+    #[test]
+    fn a_peer_record_gives_only_its_blocks_each_with_its_sender() {
         assert_eq!(
-            got,
+            entries(&peer_records()),
             [
                 sent(1, "Dolor.", "b"),
                 sent(6, "Dolor.", "b"),
@@ -862,6 +889,21 @@ mod tests {
             "the text around a block is a peer's fixed wrapper; a peer record with no \
              block, a block in a reminder and another origin's meta record give none"
         );
+    }
+
+    #[test]
+    fn a_peer_message_is_a_peer_record_the_console_shows() {
+        let counted: Vec<usize> = peer_records()
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| peer_message(r))
+            .map(|(i, _)| i + 1)
+            .collect();
+        // The records giving entries above; 9's block is empty and gives none.
+        assert_eq!(counted, [1, 6, 7, 10]);
+        assert!(!peer_message(
+            &json!({"type": "assistant", "origin": {"kind": "peer"}})
+        ));
     }
 
     #[test]

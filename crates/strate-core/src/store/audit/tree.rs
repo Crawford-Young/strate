@@ -370,6 +370,7 @@ impl Node {
         m.wait_ms += wait_ms;
         m.sessions += s.sessions;
         m.agents += s.agents;
+        m.peer_messages += s.peer_messages;
     }
 
     /// The finished node, its span and whether it is open.

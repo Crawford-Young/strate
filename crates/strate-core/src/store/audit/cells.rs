@@ -54,6 +54,7 @@ pub(crate) struct Share {
     pub(crate) own: Time,
     pub(crate) sessions: i64,
     pub(crate) agents: i64,
+    pub(crate) peer_messages: i64,
 }
 
 /// Active time and time waiting on you.
@@ -77,6 +78,7 @@ struct CellRow {
     cost_usd: Option<f64>,
     unpriced: i64,
     tokens: Tokens,
+    peer_messages: i64,
 }
 
 impl CellRow {
@@ -100,6 +102,7 @@ impl CellRow {
                 cache_read: r.get("cache_read_tokens")?,
                 cache_write: r.get("cache_write_tokens")?,
             },
+            peer_messages: r.get("peer_messages")?,
         })
     }
 }
@@ -128,11 +131,12 @@ impl Cells {
         let mut stmt = conn.prepare_cached(
             "SELECT session_id, agent_id, day, model, wall_ms, active_ms, wait_ms, ask_ms,
                  cost_usd, unpriced, input_tokens, output_tokens, cache_read_tokens,
-                 cache_write_tokens
+                 cache_write_tokens, peer_messages
              FROM audit_cells WHERE day BETWEEN ?1 AND ?2
                  AND NOT (active_ms = 0 AND wait_ms = 0 AND cost_usd IS NULL AND unpriced = 0
                      AND input_tokens + output_tokens + cache_read_tokens
                          + cache_write_tokens = 0
+                     AND peer_messages = 0
                      AND (agent_id IS NULL OR wall_ms = 0))
              ORDER BY day, agent_id IS NOT NULL, agent_id, session_id, model, id",
         )?;
@@ -160,6 +164,7 @@ impl Cells {
                 tokens: row.tokens,
                 own: row.own,
                 sessions: first_in_row.into(),
+                peer_messages: row.peer_messages,
                 ..Share::default()
             };
             match &row.agent_id {

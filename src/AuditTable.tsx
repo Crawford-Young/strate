@@ -275,6 +275,7 @@ function columnsFor({
     plain('Tokens', tokenTotal, compact),
     plain('Sessions', (m) => m.sessions),
     plain('Agents', (m) => m.agents),
+    plain('Peer messages', (m) => m.peerMessages),
     column(
       'Progress',
       (m) => (m.progress ? m.progress.completed / m.progress.total : -1),

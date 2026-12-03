@@ -1027,6 +1027,50 @@ aat $P1 /work/peer '"isSidechain":false'
   aenv $PN:01:00 p1-07; echo "{$AE,\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Lorem ipsum.\"},\"origin\":$(porigin ipsum-lead)}"
   aprompt $PN:01:10 p1-08
 } > "$PH/projects/-work-peer/$P1.jsonl"
+# The peer-message count per audit cell (#179); hand values in tests/audit_peers.rs.
+# P1 above has no title (Unlinked) and two peer messages (p1-02, p1-03).
+# P2, window repo_lorem: on 2026-11-30 one opus and two sonnet requests
+# (sonnet the bucket's dominant model) around two tagged peer messages, a
+# quote-only peer record, an untagged hand-back and a non-peer meta record
+# with a block; on 2026-12-01 one more peer message and an opus request. Its
+# subagent a7000000000000001 gets one peer message of its own, with an opus
+# and a sonnet request, every record at one instant: a bucket with no time,
+# whose count still sits on one model row (sonnet, the later of the tie).
+# P3, window repo_ipsum, has one peer message on 2026-11-30.
+P2=5e55c2c2-0000-4000-8000-0000000000f2
+P3=5e55c2c2-0000-4000-8000-0000000000f3
+PSUB=a7000000000000001
+mkdir -p "$PH/projects/-work-peer/$P2/subagents" "$PH/projects/-work-ipsum"
+PCROSS="$(xmsg cross-session-message " from=${Q}uds:lorem${Q} from-name=${Q}ipsum-lead${Q}" 'Dolor sit.')"
+PMATE="$(xmsg teammate-message " teammate_id=${Q}lorem-mate${Q}" 'Amet elit.')"
+aat $P2 /work/peer '"isSidechain":false'
+{ atitle repo_lorem
+  aprompt $PN:00:00 p2-01
+  areply $PN:00:10 p2-02 req_p2a $OPUS "$UO" "$TEXT"
+  pmeta $PN:00:20 p2-03 "\"$PCROSS\"" "$(porigin ipsum-lead)"
+  areply $PN:00:30 p2-04 req_p2b $SONNET "$US" "$(ktool toolu_p2 Agent '{"subagent_type":"implementer","description":"Lorem","prompt":"Lorem ipsum."}')"
+  pmeta $PN:00:40 p2-05 "[{\"type\":\"text\",\"text\":\"$PMATE\"}]" "$(porigin lorem-mate)"
+  pmeta $PN:00:50 p2-06 '"Lorem `<teammate-message>` ipsum."' "$(porigin lorem-mate)"
+  pmeta $PN:01:00 p2-07 '"Lorem hand-back."' "$(porigin ipsum-lead)"
+  pmeta $PN:01:10 p2-08 "\"$PCROSS\"" -
+  aresult $PN:02:00 p2-09 toolu_p2
+  areply $PN:02:10 p2-10 req_p2c $SONNET "$US" "$TEXT"
+  pmeta 2026-12-01T09:00:00 p2-11 "\"$PCROSS\"" "$(porigin ipsum-lead)"
+  areply 2026-12-01T09:00:10 p2-12 req_p2d $OPUS "$UO" "$TEXT"
+} > "$PH/projects/-work-peer/$P2.jsonl"
+aat $P2 /work/peer "\"isSidechain\":true,\"agentId\":\"$PSUB\""
+{ atask $PN:00:35 p2s-1
+  pmeta $PN:00:35 p2s-2 "\"$PMATE\"" "$(porigin lorem-mate)"
+  areply $PN:00:35 p2s-3 req_p2s $OPUS "$UO" "$TEXT"
+  areply $PN:00:35 p2s-4 req_p2t $SONNET "$US" "$TEXT"
+} > "$PH/projects/-work-peer/$P2/subagents/agent-$PSUB.jsonl"
+ameta implementer toolu_p2 > "$PH/projects/-work-peer/$P2/subagents/agent-$PSUB.meta.json"
+aat $P3 /work/ipsum '"isSidechain":false'
+{ atitle repo_ipsum
+  aprompt $PN:00:00 p3-01
+  pmeta $PN:00:10 p3-02 "\"$PCROSS\"" "$(porigin ipsum-lead)"
+  areply $PN:00:20 p3-03 req_p3a $OPUS "$UO" "$TEXT"
+} > "$PH/projects/-work-ipsum/$P3.jsonl"
 # The cloud roster (#178; cloud/): issue comments as `gh api
 # repos/{o}/{r}/issues/{n}/comments?per_page=100&page=N` returns them.
 # page1.json is a full page of 100: 97 plain comments, an older roster, a
