@@ -272,9 +272,9 @@ pub(super) fn rollup<'a>(
                 }
                 defer(conn, [id])?;
                 if starts {
-                    eprintln!(
+                    (retries.log)(&format!(
                         "strate: rollup of session {id} failed; it keeps its last rollup: {e}"
-                    );
+                    ));
                 }
             }
         }
@@ -292,16 +292,21 @@ const RETRY_CAP: Duration = Duration::from_secs(300);
 /// marked stale, but a roll-up skips it until its stored events move (a
 /// batch of its own, or one sharing a request with it: [`Self::touch`]),
 /// or its backoff runs out: [`RETRY_FIRST`] after the first failure,
-/// doubling with each failure in a row, at most [`RETRY_CAP`]. Nothing
-/// wakes for the backoff; the first roll-up after it, such as any live
-/// batch's, retries the session. A success forgets it. This lives in
-/// memory, so a new [`super::Store`] tries every stale session once on
-/// open. A session is logged as it starts failing, so one that recovers
-/// and fails again is logged again (#181).
+/// doubling with each failure in a row, at most [`RETRY_CAP`]. So a failing
+/// session still being written to is retried with each of its own batches,
+/// since new events can change the result; the backoff only spares the
+/// batches of other sessions. Nothing wakes for the backoff; the first
+/// roll-up after it, such as any live batch's, retries the session. A
+/// success forgets it. This lives in memory, so a new [`super::Store`]
+/// tries every stale session once on open. A session is logged as it
+/// starts failing, so one that recovers and fails again is logged again
+/// (#181).
 #[derive(Debug)]
 pub(super) struct Retries {
     first: Duration,
     failing: HashMap<String, Retry>,
+    /// Where a failure is logged: stderr outside tests.
+    log: fn(&str),
 }
 
 #[derive(Debug)]
@@ -326,7 +331,14 @@ impl Retries {
         Self {
             first,
             failing: HashMap::new(),
+            log: |line| eprintln!("{line}"),
         }
+    }
+
+    /// Logs each failure that starts a run to `log` instead of stderr.
+    #[cfg(test)]
+    pub(super) fn logging_to(self, log: fn(&str)) -> Self {
+        Self { log, ..self }
     }
 
     /// Whether a roll-up at `now` recomputes `id`: it is not failing, its
