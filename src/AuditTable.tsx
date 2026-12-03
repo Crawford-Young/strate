@@ -8,6 +8,7 @@ import {
   InlineStackedBar,
   Sparkbars,
   ChartLegend,
+  type DataTableColumnMeta,
   type InlineStackedBarSegment,
 } from '@crawfordyoung/ui'
 import type { ColumnDef, Row } from '@tanstack/react-table'
@@ -216,6 +217,8 @@ function columnsFor({
     {
       id: 'Name',
       header: 'Name',
+      // Stays in view while the metric columns scroll sideways (#195).
+      meta: { pinned: 'left' } satisfies DataTableColumnMeta,
       accessorFn: (n) => (n.kind === 'unlinked' ? undefined : n.label),
       sortUndefined: 'last',
       cell: ({ row }) => {
