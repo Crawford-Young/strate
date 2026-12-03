@@ -1,6 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
+use std::hash::{DefaultHasher, Hasher};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
@@ -31,9 +32,10 @@ pub(super) fn discover(root: &Path) -> io::Result<Graph> {
 /// Discovers a config dir pass after pass, keeping what each transcript's
 /// records give a pass, so a pass costs what changed since the last (#121):
 /// a transcript whose size and mtime are unchanged is not opened, one that
-/// grew is read from its last complete line, and one that shrank, was
-/// replaced (another file identity) or kept its size under a newer mtime is
-/// read whole, as the tailer does. Metas
+/// grew is read from its last complete line once the [`CHECK`] bytes before
+/// that line still hash the same, and one that shrank, was replaced (another
+/// file identity), kept its size under a newer mtime or was truncated and
+/// regrown (the check differs, #137) is read whole. Metas
 /// and team configs are small and read every pass, so a meta's `finished`
 /// is as fresh as a full scan's.
 #[derive(Debug, Default)]
@@ -58,7 +60,8 @@ impl Scanner {
         Self::default()
     }
 
-    /// Transcript bytes read by every pass so far.
+    /// Transcript bytes read by every pass so far, the check bytes a grown
+    /// transcript reads back included.
     pub fn bytes_read(&self) -> u64 {
         self.bytes_read
     }
@@ -223,28 +226,59 @@ impl Records {
     }
 }
 
+/// How many bytes before a transcript's offset a grown transcript reads
+/// back to tell growth from a file truncated and regrown past its old length
+/// (#137), which no size, mtime or identity tells apart. Every record of a
+/// session ends in the same fields (`cwd`, `sessionId`, `version`,
+/// `gitBranch`), so a short window matches any record's end; on the real
+/// store (2026-12) a record's `uuid` sits a median ~400 B and a p99 ~20 KB
+/// before its end, so one page reaches it for ~96% of records and otherwise
+/// lies in the record's own content. The cost is one page per grown
+/// transcript per pass.
+const CHECK: usize = 4096;
+
 /// One transcript as read so far.
 #[derive(Debug, Default)]
 struct Transcript {
     /// Bytes through the last complete line, and the lines in them.
     offset: u64,
     lines: usize,
+    /// A hash of the [`CHECK`] bytes before `offset` (all of them when
+    /// there are fewer).
+    check: u64,
     complete: Records,
     /// The line after `offset` that has no newline yet.
     partial: Records,
 }
 
 impl Transcript {
-    /// Reads `path` from `offset` to its end, counting the bytes read.
+    /// Reads `path` from `offset` to its end, counting the bytes read; when
+    /// the bytes before `offset` changed, reads it whole instead.
     fn read_from(&mut self, path: &Path, bytes_read: &mut u64) -> io::Result<()> {
         let mut reader = BufReader::new(File::open(path)?);
-        reader.seek(SeekFrom::Start(self.offset))?;
+        let mut window = Window::default();
+        if self.offset > 0 {
+            let start = self.offset.saturating_sub(CHECK as u64);
+            reader.seek(SeekFrom::Start(start))?;
+            let mut before = Vec::new();
+            (&mut reader)
+                .take(self.offset - start)
+                .read_to_end(&mut before)?;
+            *bytes_read += before.len() as u64;
+            if hash(&before) == self.check {
+                window.push(before);
+            } else {
+                *self = Self::default();
+                reader.seek(SeekFrom::Start(0))?;
+            }
+        }
         self.partial = Records::default();
         let mut line = Vec::new();
         loop {
             line.clear();
             let n = reader.read_until(b'\n', &mut line)?;
             if n == 0 {
+                self.check = window.hash();
                 return Ok(());
             }
             *bytes_read += n as u64;
@@ -252,6 +286,7 @@ impl Transcript {
                 self.lines += 1;
                 self.complete.add(self.lines, &line);
                 self.offset += n as u64;
+                line = window.push(line);
             } else {
                 self.partial.add(self.lines + 1, &line);
             }
@@ -285,6 +320,48 @@ impl Transcript {
             warn(warnings, path, WarningKind::MalformedLines(bad));
         }
     }
+}
+
+/// The last complete lines a read went through, as few as hold [`CHECK`]
+/// bytes. Lines move in and out whole, so no byte is copied until the end.
+#[derive(Default)]
+struct Window {
+    lines: VecDeque<Vec<u8>>,
+    len: usize,
+}
+
+impl Window {
+    /// Takes `line` and gives back a buffer for the next one: a line no
+    /// longer needed, emptied, else a new one.
+    fn push(&mut self, line: Vec<u8>) -> Vec<u8> {
+        self.len += line.len();
+        self.lines.push_back(line);
+        let mut spare = Vec::new();
+        while self.len - self.lines[0].len() >= CHECK {
+            spare = self.lines.pop_front().unwrap_or_default();
+            self.len -= spare.len();
+        }
+        spare.clear();
+        spare
+    }
+
+    /// The hash of the last [`CHECK`] bytes.
+    fn hash(&self) -> u64 {
+        let mut skip = self.len.saturating_sub(CHECK);
+        let mut joined = Vec::with_capacity(self.len.min(CHECK));
+        for line in &self.lines {
+            let from = skip.min(line.len());
+            joined.extend_from_slice(&line[from..]);
+            skip -= from;
+        }
+        hash(&joined)
+    }
+}
+
+fn hash(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
 }
 
 /// Every transcript (session or subagent `.jsonl`) under `root/projects`,
@@ -862,7 +939,7 @@ mod tests {
         let root = crate::tail::test_dir("scan-grows");
         let session = root.join("projects/-work-x/s1.jsonl");
         let subagents = root.join("projects/-work-x/s1/subagents");
-        write(&session, "{\"type\":\"user\",\"cwd\":\"/work/x\"}\n");
+        let first = write(&session, "{\"type\":\"user\",\"cwd\":\"/work/x\"}\n");
         write(&subagents.join("agent-a1.jsonl"), "{\"type\":\"user\"}\n");
         let meta = r#"{"agentType":"x","toolUseId":"toolu_1"}"#;
         write(&subagents.join("agent-a1.meta.json"), meta);
@@ -875,7 +952,11 @@ mod tests {
 
         let grown = append(&session, &dispatching("toolu_1"));
         let (g, read) = pass(&mut scanner, &root);
-        assert_eq!(read, grown, "only the appended bytes");
+        assert_eq!(
+            read,
+            first + grown,
+            "the check, then only the appended bytes"
+        );
         assert_eq!(
             link_of(&g, "a1"),
             Link::Dispatch {
@@ -930,7 +1011,11 @@ mod tests {
 
         append(&session, rest);
         let (g, read) = pass(&mut scanner, &root);
-        assert_eq!(read, partial - head.len() as u64 + rest.len() as u64);
+        assert_eq!(
+            read,
+            partial + rest.len() as u64,
+            "the check, then the line"
+        );
         assert!(g.warnings.is_empty(), "{:?}", g.warnings);
         assert!(matches!(link_of(&g, "a1"), Link::Dispatch { .. }));
         fs::remove_dir_all(&root).expect("cleanup");
@@ -968,6 +1053,64 @@ mod tests {
         let (g, read) = pass(&mut scanner, &root);
         assert_eq!(read, longer, "replaced: read from the start");
         assert!(matches!(link_of(&g, "a1"), Link::Dispatch { .. }));
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// Truncated in place (the same file) and regrown past its old length
+    /// before the next pass: only the bytes before the old offset tell it
+    /// from a file that grew (#137).
+    #[test]
+    fn a_transcript_truncated_and_regrown_past_its_length_is_read_whole() {
+        let root = crate::tail::test_dir("scan-regrown");
+        let session = root.join("projects/-work-x/s1.jsonl");
+        let subagents = root.join("projects/-work-x/s1/subagents");
+        write(&subagents.join("agent-a1.jsonl"), "{\"type\":\"user\"}\n");
+        let meta = r#"{"agentType":"x","toolUseId":"toolu_1"}"#;
+        write(&subagents.join("agent-a1.meta.json"), meta);
+        let old = write(&session, &dispatching("toolu_1"));
+        let mut scanner = Scanner::new();
+        let (g, _) = pass(&mut scanner, &root);
+        assert!(matches!(link_of(&g, "a1"), Link::Dispatch { .. }));
+
+        let identity = FileIdentity::of(&session).expect("identity");
+        let text = format!("{}{{\"type\":\"user\"}}\n", dispatching("toolu_2"));
+        let regrown = write(&session, &text);
+        assert!(regrown > old, "regrown past the old length");
+        assert_eq!(FileIdentity::of(&session).expect("identity"), identity);
+        let (g, read) = pass(&mut scanner, &root);
+        assert_eq!(read, old + regrown, "the check, then the whole file");
+        assert!(matches!(
+            link_of(&g, "a1"),
+            Link::Unresolved(Unresolved::ToolUseNotFound { .. })
+        ));
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// The check costs a grown transcript [`CHECK`] bytes, however long it
+    /// is, and spans as many lines as it takes.
+    #[test]
+    fn a_grown_transcript_reads_back_only_the_check_before_its_offset() {
+        let root = crate::tail::test_dir("scan-check");
+        let session = root.join("projects/-work-x/s1.jsonl");
+        let line = format!(
+            "{{\"type\":\"user\",\"cwd\":\"/work/{}\"}}\n",
+            "x".repeat(900)
+        );
+        write(&session, &line.repeat(20));
+        assert!(len(&session) > 2 * CHECK as u64);
+        let mut scanner = Scanner::new();
+        pass(&mut scanner, &root);
+
+        let grown = append(&session, &dispatching("toolu_1"));
+        let (_, read) = pass(&mut scanner, &root);
+        assert_eq!(read, CHECK as u64 + grown);
+        let grown = append(&session, &dispatching("toolu_2"));
+        let (_, read) = pass(&mut scanner, &root);
+        assert_eq!(
+            read,
+            CHECK as u64 + grown,
+            "the check moved with the offset"
+        );
         fs::remove_dir_all(&root).expect("cleanup");
     }
 
