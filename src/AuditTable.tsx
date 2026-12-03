@@ -7,7 +7,7 @@ import {
   DataTable,
   InlineStackedBar,
   Sparkbars,
-  type ChartToken,
+  ChartLegend,
   type InlineStackedBarSegment,
 } from '@crawfordyoung/ui'
 import type { ColumnDef, Row } from '@tanstack/react-table'
@@ -40,16 +40,6 @@ const LEVEL: Partial<Record<NodeKind, string>> = {
   issue: 'issue',
   pr: 'PR',
   agent: 'agent',
-}
-
-// Literal, so Tailwind generates each; the same classes the library's bars use.
-const SWATCH: Record<ChartToken, string> = {
-  1: 'bg-chart-1',
-  2: 'bg-chart-2',
-  3: 'bg-chart-3',
-  4: 'bg-chart-4',
-  5: 'bg-chart-5',
-  6: 'bg-chart-6',
 }
 
 /** A split's colours over the whole tree, and how its keys read. */
@@ -145,32 +135,19 @@ export const AuditTable = memo(function AuditTable({
   )
 })
 
-/**
- * A split's colour key: each named series, then Other when keys fold into it. The markup
- * of the library's chart legend, which is not exported yet (component-library#139).
- */
+/** A split's colour key: each named series, then Other when keys fold into it. */
 function Legend({ split: { name, palette, label } }: { split: Split }) {
   // Keyed as the bar segments are, so Other never clashes with a key.
   const items = [...palette.named].map(([key, color]) => ({
-    id: `slice:${key}`,
+    key: `slice:${key}`,
     label: label(key),
     color,
   }))
-  if (palette.other !== null) items.push({ id: 'other', label: 'Other', color: palette.other })
+  if (palette.other !== null) items.push({ key: 'other', label: 'Other', color: palette.other })
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
       <span className="text-muted-foreground">{name}</span>
-      <ul aria-label={`${name} colours`} className="flex flex-wrap gap-x-4 gap-y-1">
-        {items.map((item) => (
-          <li key={item.id} className="flex items-center gap-1.5">
-            <span
-              aria-hidden
-              className={`inline-block size-2.5 rounded-sm ${SWATCH[item.color]}`}
-            />
-            {item.label}
-          </li>
-        ))}
-      </ul>
+      <ChartLegend aria-label={`${name} colours`} items={items} />
     </div>
   )
 }

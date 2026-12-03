@@ -535,9 +535,9 @@ describe('daily chart', () => {
     expect(reads()).toBe(1)
     const rows = chartRows()
     expect(rows).toHaveLength(7)
-    expect(rows.at(-3)?.slice(1)).toEqual(['$0.00', '$0.00', '$9.00'])
-    expect(rows.at(-2)?.slice(1)).toEqual(['$2.50', '$1.00', '$0.00'])
-    expect(rows.at(-1)?.slice(1)).toEqual(['$4.00', '$0.00', '$0.00'])
+    expect(rows.at(-3)?.slice(1)).toEqual(['—', '—', '$9.00'])
+    expect(rows.at(-2)?.slice(1)).toEqual(['$2.50', '$1.00', '—'])
+    expect(rows.at(-1)?.slice(1)).toEqual(['$4.00', '—', '—'])
   })
 
   it('follows the $ / hours toggle, hours being agent-hours', async () => {
@@ -549,7 +549,7 @@ describe('daily chart', () => {
     expect(within(region('Per day')).getByRole('heading')).toHaveTextContent(
       'Agent-hours per day, stacked by repo',
     )
-    expect(chartRows().at(-2)?.slice(1)).toEqual(['3h', '0.5h', '0h'])
+    expect(chartRows().at(-2)?.slice(1)).toEqual(['3h', '0.5h', '—'])
   })
 
   it('charts the rows of the filtered tree, so a repo picked charts what its tree shows', async () => {
@@ -598,7 +598,7 @@ describe('tree table', () => {
       .map((c) => c.textContent)
     // The name carries its level badge; the breakdown cells draw bars, with no text.
     expect(api).toEqual([
-      'acme/apirepo',
+      'Level 1, acme/apirepo',
       '1h 30m',
       '0m',
       '30m',
@@ -658,7 +658,7 @@ describe('tree table', () => {
     const guess = within(tableRow(/#13 Guess/))
     expect(guess.getByText('no GitHub')).toBeInTheDocument()
     expect(within(tableRow(/#10 Epic/)).queryByText('no GitHub')).toBeNull()
-    const web = within(tableRow(/^acme\/web/))
+    const web = within(tableRow(/^Level 1, acme\/web/))
       .getAllByRole('cell')
       .map((c) => c.textContent)
     // Background agent-hours are measured like foreground ones: no estimate marker (#60).
@@ -685,7 +685,7 @@ describe('tree table', () => {
 
   it('draws By day over the range and the splits on the measure the chart uses', async () => {
     await show()
-    const web = within(tableRow(/^acme\/web/))
+    const web = within(tableRow(/^Level 1, acme\/web/))
     const days = ['2026-10-07', '2026-10-08', '2026-10-09', '2026-10-10', '2026-10-11']
     const quiet = days.map((d) => `${shortDay(d)} $0.00`).join(', ')
     expect(web.getByRole('img', { name: /^By day/ })).toHaveAccessibleName(

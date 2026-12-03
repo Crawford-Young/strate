@@ -3,12 +3,13 @@
 // that resumes it, or for a parked background job, attaches to it (#120): a click anywhere on a
 // parked row copies, the button stays the keyboard path.
 import {
+  Badge,
   Button,
+  ListRow,
   Popover,
   PopoverContent,
   PopoverTrigger,
   StatusDot,
-  badgeVariants,
 } from '@crawfordyoung/ui'
 import { ChevronDown } from 'lucide-react'
 import { useState } from 'react'
@@ -93,13 +94,14 @@ export function NeedsYouChip({ waits, sessions, tabs, onGoToTab }: NeedsYouChipP
   }
   return (
     <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger
-        // whitespace-nowrap until the library's Badge has it (component-library#139).
-        className={`${badgeVariants({ variant: 'outline' })} gap-1.5 whitespace-nowrap hover:bg-item-hover`}
-      >
-        <StatusDot state="needs-you" />
-        {count === 1 ? '1 needs you' : `${count} need you`}
-        <ChevronDown aria-hidden className="size-3.5" />
+      <PopoverTrigger asChild>
+        <Badge asChild variant="outline" className="gap-1.5 hover:bg-item-hover">
+          <button type="button">
+            <StatusDot state="needs-you" />
+            {count === 1 ? '1 needs you' : `${count} need you`}
+            <ChevronDown aria-hidden className="size-3.5" />
+          </button>
+        </Badge>
       </PopoverTrigger>
       <PopoverContent aria-label="Waiting on you" align="end" className="w-[400px] p-1">
         <div className="flex justify-between px-2 pb-1.5 pt-2 text-xs text-muted-foreground">
@@ -128,14 +130,14 @@ function WaitRow({ row, onGoToTab }: { row: Row; onGoToTab: (id: number) => void
   const actionButton = (label: string, onClick: () => void) => (
     <Button
       variant="link"
-      size="sm"
+      size="xs"
       aria-label={`${label} for ${row.name}`}
       onClick={(e) => {
         // A parked row copies on click too; the button's own click must not bubble into a second.
         e.stopPropagation()
         onClick()
       }}
-      className="mr-1 h-7 flex-none px-2 text-xs"
+      className="mr-1"
     >
       {label}
     </Button>
@@ -147,25 +149,26 @@ function WaitRow({ row, onGoToTab }: { row: Row; onGoToTab: (id: number) => void
     )
   const wholeRow = action?.kind === 'copy' && action.wholeRow ? action : null
   return (
-    <li
-      onClick={wholeRow ? () => copy(wholeRow.command) : undefined}
-      className={`flex items-center gap-1 rounded hover:bg-item-hover [&+&]:border-t [&+&]:border-border${wholeRow ? ' cursor-pointer' : ''}`}
-    >
-      <div className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5">
-        <StatusDot state="needs-you" />
-        <span className="max-w-[9.5em] truncate font-mono text-[13px]">{row.name}</span>
-        <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{row.what}</span>
-        {row.sinceMs !== null && (
-          <span className="whitespace-nowrap text-xs tabular-nums text-muted-foreground">
-            {duration(now - row.sinceMs)}
-          </span>
-        )}
-      </div>
-      {action?.kind === 'tab' && actionButton('go to tab', () => onGoToTab(action.tab))}
-      {action?.kind === 'copy' &&
-        actionButton(copied === 'idle' ? action.label : COPIED_LABEL[copied], () =>
-          copy(action.command),
-        )}
+    <li className="rounded hover:bg-item-hover [&+&]:border-t [&+&]:border-border">
+      <ListRow
+        leading={<StatusDot state="needs-you" />}
+        meta={row.sinceMs !== null && duration(now - row.sinceMs)}
+        action={
+          action?.kind === 'tab'
+            ? actionButton('go to tab', () => onGoToTab(action.tab))
+            : action?.kind === 'copy' &&
+              actionButton(copied === 'idle' ? action.label : COPIED_LABEL[copied], () =>
+                copy(action.command),
+              )
+        }
+        onClick={wholeRow ? () => copy(wholeRow.command) : undefined}
+        className={wholeRow ? 'cursor-pointer' : undefined}
+      >
+        <span className="mr-2 inline-block max-w-[9.5em] truncate align-bottom font-mono text-[13px]">
+          {row.name}
+        </span>
+        <span className="text-xs text-muted-foreground">{row.what}</span>
+      </ListRow>
     </li>
   )
 }
