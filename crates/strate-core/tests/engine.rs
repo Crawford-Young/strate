@@ -7,21 +7,36 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use strate_core::engine::{Config, DEBOUNCE, Engine, REDISCOVER_AFTER};
+use strate_core::engine::{Config, DEBOUNCE, Engine, REDISCOVER_AFTER, Status};
 use strate_core::registry::Runner;
 use strate_core::store::Store;
+use strate_core::store::views;
 
-/// A fresh, empty directory under the system temp dir.
-fn scratch(tag: &str) -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "strate-engine-it-{}-{}-{tag}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+/// A fresh, empty directory under the system temp dir, removed on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "strate-engine-it-{}-{}-{tag}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.clone()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// A runner that counts its calls and returns a synthetic one-entry payload.
@@ -75,19 +90,21 @@ fn config_new_has_the_host_defaults() {
 
 #[test]
 fn start_creates_the_store_at_the_host_set_path_and_stop_returns() {
-    let root = scratch("root");
-    let db = scratch("db").join("custom-name.sqlite");
-    let engine = Engine::start(Config::new(root, db.clone()), || {}).unwrap();
+    let root = Scratch::new("root");
+    let dir = Scratch::new("db");
+    let db = dir.path().join("custom-name.sqlite");
+    let engine = Engine::start(Config::new(root.path(), db.clone()), || {}).unwrap();
     assert!(db.is_file(), "store not created at {}", db.display());
     engine.stop();
 }
 
 #[test]
 fn host_set_poll_interval_drives_the_registry_into_the_store() {
-    let root = scratch("root");
-    let db = scratch("db").join("poll.sqlite");
+    let root = Scratch::new("root");
+    let dir = Scratch::new("db");
+    let db = dir.path().join("poll.sqlite");
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut config = Config::new(root, db.clone());
+    let mut config = Config::new(root.path(), db.clone());
     config.poll.every = Duration::from_millis(25);
     config.registry = Some(counting_runner(calls.clone()));
     let engine = Engine::start(config, || {}).unwrap();
@@ -105,22 +122,46 @@ fn host_set_poll_interval_drives_the_registry_into_the_store() {
     engine.stop();
 }
 
+/// One synthetic session transcript line pair, enough to make a workstream.
+const SESSION: &str = concat!(
+    r#"{"type":"user","uuid":"u1","timestamp":"2026-10-08T10:00:00.000Z","#,
+    r#""cwd":"/work/alpha","message":{"role":"user","content":"Lorem ipsum."}}"#,
+    "\n"
+);
+
 #[test]
 fn on_change_fires_after_a_change() {
-    let root = scratch("root");
-    let db = scratch("db").join("change.sqlite");
-    let fired = Arc::new(AtomicUsize::new(0));
-    let mut config = Config::new(root, db);
-    config.poll.every = Duration::from_millis(25);
-    config.registry = Some(counting_runner(Arc::new(AtomicUsize::new(0))));
-    let seen = fired.clone();
+    let root = Scratch::new("root");
+    let dir = Scratch::new("db");
+    let db = dir.path().join("change.sqlite");
+    let projects = root.path().join("projects/-work-alpha");
+    std::fs::create_dir_all(&projects).unwrap();
+    let mut config = Config::new(root.path(), db.clone());
+    config.debounce = Duration::from_millis(25);
+    // The caught-up signal also calls `on_change`, so count only the calls
+    // that find the transcript's workstream already in the store.
+    let after_change = Arc::new(AtomicUsize::new(0));
+    let seen = after_change.clone();
+    let reader_db = db.clone();
     let engine = Engine::start(config, move || {
-        seen.fetch_add(1, Ordering::SeqCst);
+        let reader = Store::open_reader(&reader_db).unwrap();
+        if !views::workstreams(&reader).unwrap().is_empty() {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
     })
     .unwrap();
+    let progress = engine.progress();
     assert!(
-        wait_for(Duration::from_secs(5), || fired.load(Ordering::SeqCst) >= 1),
-        "on_change never fired"
+        wait_for(Duration::from_secs(5), || progress.status() == Status::Live),
+        "never caught up"
+    );
+
+    std::fs::write(projects.join("s-alpha.jsonl"), SESSION).unwrap();
+    assert!(
+        wait_for(Duration::from_secs(5), || after_change
+            .load(Ordering::SeqCst)
+            >= 1),
+        "on_change never fired for the new transcript"
     );
     engine.stop();
 }
