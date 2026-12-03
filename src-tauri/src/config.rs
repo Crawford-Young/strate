@@ -5,11 +5,16 @@
 //! names a port, binding 127.0.0.1 there. `STRATE_HOOK_TOKEN`, when set,
 //! is the bearer token every hook must carry (the README's hook snippet
 //! sends the same variable). strate never edits Claude Code's settings.
+//!
+//! Cloud sessions are opt-in too (#178): `STRATE_CLOUD_ROSTER`, an issue as
+//! `owner/repo#N`, is where the company director keeps its roster comment;
+//! unset or empty leaves cloud off and fetches nothing.
 
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use strate_core::cloud::{self, Source};
 use strate_core::discovery::resolve_config_dir;
 use strate_core::engine::Config;
 use strate_core::github::{self, resolve_gh};
@@ -19,6 +24,7 @@ use strate_core::registry::{cli_runner, resolve_claude};
 pub const HOOK_PORT: &str = "STRATE_HOOK_PORT";
 pub const HOOK_TOKEN: &str = "STRATE_HOOK_TOKEN";
 pub const DB_PATH: &str = "STRATE_DB";
+pub const CLOUD_ROSTER: &str = "STRATE_CLOUD_ROSTER";
 
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -30,6 +36,8 @@ pub struct Settings {
     pub gh: Option<PathBuf>,
     /// `Some` when the hook receiver is opted in.
     pub hooks: Option<HookOptions>,
+    /// The issue holding the cloud roster; `None` leaves cloud off.
+    pub cloud: Option<Source>,
 }
 
 impl Settings {
@@ -44,14 +52,19 @@ impl Settings {
             claude: resolve_claude(None, env("PATH"), home),
             gh: resolve_gh(env("PATH")),
             hooks: hook_options(env(HOOK_PORT), env(HOOK_TOKEN))?,
+            cloud: cloud_source(env(CLOUD_ROSTER))?,
         })
     }
 
     /// The engine config for these settings with the store at `db`.
     pub fn engine(self, db: PathBuf) -> Config {
+        let gh = |path: Option<PathBuf>| path.map_or_else(missing_gh, github::cli_runner);
         Config {
             registry: self.claude.map(cli_runner),
-            github: Some(self.gh.map_or_else(missing_gh, github::cli_runner)),
+            cloud: self
+                .cloud
+                .map(|source| cloud::Options::new(source, gh(self.gh.clone()))),
+            github: Some(gh(self.gh)),
             hooks: self.hooks,
             ..Config::new(self.root, db)
         }
@@ -86,6 +99,20 @@ pub fn resolve_db(debug: bool, data: &Path, over: Option<OsString>) -> Result<Pa
         ));
     }
     Ok(path)
+}
+
+/// The roster source, when set: a bad value fails startup instead of
+/// silently leaving cloud off.
+fn cloud_source(value: Option<OsString>) -> Result<Option<Source>, String> {
+    let Some(value) = value.filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .ok_or_else(|| format!("{CLOUD_ROSTER} must be valid Unicode"))?
+        .parse()
+        .map(Some)
+        .map_err(|e| format!("{CLOUD_ROSTER}: {e}"))
 }
 
 fn hook_options(
@@ -167,6 +194,38 @@ mod tests {
     }
 
     #[test]
+    fn cloud_is_off_unless_a_roster_source_is_set() {
+        let off = Settings::from_env(env(&[]), home()).expect("settings");
+        assert_eq!(off.cloud, None);
+        assert!(off.engine(PathBuf::from("/data/strate.db")).cloud.is_none());
+        let empty = Settings::from_env(env(&[(CLOUD_ROSTER, "")]), home()).expect("settings");
+        assert_eq!(empty.cloud, None);
+
+        let on = Settings::from_env(env(&[(CLOUD_ROSTER, " lorem/ledger#7 ")]), home())
+            .expect("settings");
+        assert_eq!(
+            on.cloud.as_ref().map(ToString::to_string).as_deref(),
+            Some("lorem/ledger#7")
+        );
+        let mut cloud = on
+            .engine(PathBuf::from("/data/strate.db"))
+            .cloud
+            .expect("opted in");
+        assert_eq!(cloud.source.to_string(), "lorem/ledger#7");
+        assert_eq!(cloud.every, Duration::from_secs(60));
+        let err = (cloud.runner)(&[]).expect_err("no gh");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_bad_roster_source_is_an_error_naming_the_variable() {
+        for bad in ["lorem", "lorem/ledger", "lorem/ledger#x"] {
+            let err = Settings::from_env(env(&[(CLOUD_ROSTER, bad)]), home()).expect_err(bad);
+            assert!(err.contains(CLOUD_ROSTER), "{err}");
+        }
+    }
+
+    #[test]
     fn the_config_dir_follows_claude_config_dir_and_needs_a_home_otherwise() {
         let custom =
             Settings::from_env(env(&[("CLAUDE_CONFIG_DIR", "/cfg/alt")]), None).expect("settings");
@@ -181,6 +240,7 @@ mod tests {
             claude: None,
             gh: None,
             hooks: None,
+            cloud: None,
         };
         let config = settings.engine(PathBuf::from("/data/strate.db"));
         assert_eq!(config.debounce, Duration::from_millis(250));

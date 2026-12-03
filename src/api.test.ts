@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import { openUrl } from '@tauri-apps/plugin-opener'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   STORE_CHANGED,
@@ -11,6 +12,7 @@ import {
   liveGraph,
   needsYou,
   onStoreChanged,
+  openCloudSession,
   status,
   workstreamCosts,
   workstreams,
@@ -27,6 +29,7 @@ import {
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
+vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn() }))
 
 const invokeMock = vi.mocked(invoke)
 const listenMock = vi.mocked(listen)
@@ -79,9 +82,11 @@ describe('commands', () => {
           links: [1],
           cwd: '/work/demo-app/.worktrees/demo-12-search',
           gitBranch: 'feat/12-search',
+          cloud: null,
         },
       ],
       edges: [{ kind: 'launch', parent: 1, child: 2 }],
+      roster: null,
     }
     invokeMock.mockResolvedValueOnce(graph)
     await expect(liveGraph(7)).resolves.toEqual(graph)
@@ -336,6 +341,13 @@ describe('commands', () => {
       suggestedName: 'audit.csv',
     })
     await expect(writeExport('a,b\r\n', 'audit.csv')).resolves.toBe(false)
+  })
+
+  it('opens a cloud session through the opener plugin, not a command', async () => {
+    vi.mocked(openUrl).mockResolvedValueOnce()
+    await expect(openCloudSession('https://claude.ai/code/session_lorem1')).resolves.toBe(undefined)
+    expect(openUrl).toHaveBeenCalledWith('https://claude.ai/code/session_lorem1')
+    expect(invokeMock).not.toHaveBeenCalled()
   })
 
   it('a command error rejects with the message', async () => {

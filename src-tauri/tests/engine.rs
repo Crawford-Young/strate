@@ -67,6 +67,7 @@ impl Temp {
                 ..PollOptions::default()
             },
             hooks,
+            cloud: None,
             tail: TailOptions {
                 rescan_every: Duration::from_millis(100),
                 ..TailOptions::default()

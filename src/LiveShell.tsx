@@ -1,5 +1,6 @@
 // The live view: the header, then two resizable panels, the canvas centre and the console right.
-// The console opens when a node is selected and shows its transcript. Audit is the only full-screen view:
+// The console opens when a node is selected and shows its transcript, or for a cloud session (#178)
+// what the roster says of it. Audit is the only full-screen view:
 // while it shows, this view stays mounted, `hidden` instead, so its state survives the visit.
 import {
   Button,
@@ -18,6 +19,7 @@ import { X } from 'lucide-react'
 import { useEffect, useRef, useState, type RefObject } from 'react'
 import { liveGraph, needsYou, status, workstreams, type GraphAgent, type Workstream } from './api'
 import { Canvas, agentName } from './Canvas'
+import { CloudConsole } from './CloudConsole'
 import { AgentTranscript } from './Console'
 import { Header } from './Header'
 import { useLoad, useStoreVersion } from './hooks'
@@ -247,6 +249,17 @@ export function LiveShell({ hidden, auditButtonRef, onOpenAudit }: LiveShellProp
               </div>
               {viewed === null ? (
                 <EmptyState message="Select an agent to see its transcript." />
+              ) : selectedAgent?.cloud ? (
+                <CloudConsole
+                  key={viewed}
+                  agent={selectedAgent}
+                  cloud={selectedAgent.cloud}
+                  roster={graph?.roster ?? null}
+                  labelledBy={HEADING_ID}
+                />
+              ) : viewed < 0 ? (
+                // A cloud id names no agent row: there is no transcript to read.
+                <EmptyState message="This cloud session left the roster." />
               ) : (
                 // Its own instance per agent, so each starts at its own newest entry; and gone
                 // while the console is closed, so a reopen reads afresh.

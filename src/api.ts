@@ -3,6 +3,7 @@
 // refetches on `store-changed` instead of polling.
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { openUrl } from '@tauri-apps/plugin-opener'
 
 export const STORE_CHANGED = 'store-changed'
 
@@ -39,6 +40,11 @@ export interface Workstream {
   kind: string | null
   /** That row's background short id, what `claude attach` takes; null with no row or none given. */
   bgId: string | null
+  /**
+   * A cloud tab (#178): a root of the company's roster tree. Its id is negative (a cloud id never
+   * names an agent row), and `startedAt` is its root's roster `updatedAt`.
+   */
+  cloud: boolean
 }
 
 export interface WorkstreamCost {
@@ -48,7 +54,8 @@ export interface WorkstreamCost {
 }
 
 export interface NeedsYou {
-  source: 'registry' | 'hook'
+  /** `cloud`: a blocked cloud session, on its root's cloud tab, `waitingFor` its title. */
+  source: 'registry' | 'hook' | 'cloud'
   sessionId: string | null
   agentId: string | null
   waitingFor: string | null
@@ -58,8 +65,36 @@ export interface NeedsYou {
   bgId: string | null
 }
 
-/** How an agent runs, kebab-case. Lanes added later (e.g. `cloud`) arrive as their own string. */
-export type Lane = 'subagent' | 'background-session' | 'interactive' | (string & {})
+/** How an agent runs, kebab-case. Lanes added later arrive as their own string. */
+export type Lane = 'subagent' | 'background-session' | 'interactive' | 'cloud' | (string & {})
+
+/** A cloud session's status as claude.ai buckets it; `blocked` waits on you. */
+export type CloudStatus = 'working' | 'blocked' | 'review_ready' | 'completed' | 'failed'
+
+/** What the roster says of a cloud session beyond the graph's fields (#178). */
+export interface CloudAgent {
+  status: CloudStatus
+  /** Its claude.ai/code page; null when the roster gives none. */
+  url: string | null
+  tags: string[]
+  /** When the roster last saw it change (RFC 3339, as written). */
+  updatedAt: string
+}
+
+/** How fresh the cloud roster is, and whether its last read failed. */
+export interface CloudRoster {
+  /** The issue it is read from, `owner/repo#N`. */
+  source: string
+  /** The last good roster's `written_at`, as written; null before one. */
+  writtenAt: string | null
+  writtenAtMs: number | null
+  /** When it goes stale (`writtenAtMs` plus 30 minutes); null before a good read. */
+  staleAtMs: number | null
+  /** The last read, good or failed (ms since the epoch). */
+  checkedAtMs: number | null
+  /** Why the last read failed; null after a good one. */
+  error: string | null
+}
 
 export type ChargeKind = 'repo' | 'epic' | 'issue' | 'pr' | 'topic'
 
@@ -109,6 +144,11 @@ export interface GraphAgent {
   cwd: string | null
   /** The git branch it works on; null when unrecorded. */
   gitBranch: string | null
+  /**
+   * A cloud session's roster entry; null on a local agent. A cloud agent's cost, context and
+   * transcript are unknown (null, never 0): they stay on the server.
+   */
+  cloud: CloudAgent | null
 }
 
 /**
@@ -135,6 +175,8 @@ export interface LiveGraph {
   pid: number | null
   /** That registry row's process start (ms since the epoch); null with no row. */
   startedAtMs: number | null
+  /** On a cloud tab's graph, the roster's freshness; null on a local one. */
+  roster: CloudRoster | null
 }
 
 export type TranscriptToolStatus = 'pending' | 'success' | 'error'
@@ -522,6 +564,12 @@ export const writeExport = (text: string, suggestedName: string) =>
  * error: its repos show in `Audit.githubErrors`, their issues with no GitHub data.
  */
 export const auditRefresh = (): Promise<void> => invoke('audit_refresh')
+
+/**
+ * Opens a cloud session's page in the default browser. The capability lets the opener open only
+ * `https://claude.ai/code/*`, the only links the roster keeps.
+ */
+export const openCloudSession = (url: string): Promise<void> => openUrl(url)
 
 /** Calls `callback` after each (debounced) store change; resolves to the unlisten. */
 export function onStoreChanged(callback: () => void): Promise<UnlistenFn> {

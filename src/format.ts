@@ -1,6 +1,6 @@
 // Display formatting for the shell, following the mockup's copy.
 import type { AgentNodeState } from '@crawfordyoung/ui'
-import type { AgentState, Lane, LiveGraph, Workstream } from './api'
+import type { AgentState, CloudRoster, CloudStatus, Lane, LiveGraph, Workstream } from './api'
 
 /** Dollars to the cent; a dash when nothing is priced. */
 export function money(usd: number | null): string {
@@ -21,6 +21,7 @@ const LANE_LABEL: ReadonlyMap<string, string> = new Map([
   ['subagent', 'subagent'],
   ['background-session', 'background'],
   ['interactive', 'interactive'],
+  ['cloud', 'cloud'],
 ])
 
 /** A lane in short; one this build doesn't know shows as it came. */
@@ -44,6 +45,42 @@ export const STATE_LABEL = {
   idle: 'idle',
   done: 'done',
 } as const satisfies Record<AgentState, string>
+
+/** Each cloud status in words. */
+export const CLOUD_STATUS_LABEL = {
+  working: 'working',
+  blocked: 'blocked',
+  review_ready: 'review ready',
+  completed: 'completed',
+  failed: 'failed',
+} as const satisfies Record<CloudStatus, string>
+
+/** How long ago the roster was written, in whole minutes; a clock behind the writer's reads as just now. */
+export function rosterAge(writtenAtMs: number, nowMs: number): string {
+  const ms = nowMs - writtenAtMs
+  return ms < 60_000 ? 'written just now' : `written ${duration(ms)} ago`
+}
+
+/** Whether the roster is stale at `nowMs`; never before a good read. */
+export function isStale(roster: CloudRoster | null, nowMs: number): boolean {
+  return roster?.staleAtMs != null && nowMs >= roster.staleAtMs
+}
+
+/**
+ * The line over a cloud tab's canvas: the roster's age (stale marked) and needs-you. A cloud
+ * session's run time and $ stay on the server, so neither shows.
+ */
+export function cloudLine(ws: Workstream, roster: CloudRoster | null, nowMs: number): string {
+  const written = roster?.writtenAtMs ?? null
+  const parts = [
+    ws.live ? 'cloud' : 'cloud, finished',
+    written === null ? 'roster not read yet' : `roster ${rosterAge(written, nowMs)}`,
+  ]
+  if (isStale(roster, nowMs)) parts.push('stale')
+  if (roster?.error != null) parts.push('last read failed')
+  if (ws.needsYou > 0) parts.push(`${ws.needsYou} needs you`)
+  return parts.join(' · ')
+}
 
 /** The library spells `needs_you` as `needs-you`. */
 export function nodeState(state: AgentState): AgentNodeState {

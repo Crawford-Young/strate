@@ -1,12 +1,13 @@
 // The canvas node card, "C: chips": the library's AgentNodeCard contents plus one chips row (path
 // chip beside branch chip) between the lane/charge row and the context gauge. Composed here from
 // the library's StatusDot, AgentNodeCharge and ContextGauge because the library card has no slot
-// for the chips; its markup and classes are reproduced.
+// for the chips; its markup and classes are reproduced. A cloud session (#178) runs nowhere local:
+// its chips row holds its model instead, and its state reads as the roster's status.
 import { AgentNodeCharge, ContextGauge, StatusDot } from '@crawfordyoung/ui'
-import { Folder, GitBranch } from 'lucide-react'
+import { Cpu, Folder, GitBranch } from 'lucide-react'
 import type { ButtonHTMLAttributes } from 'react'
 import type { AgentState, GraphAgent } from './api'
-import { STATE_LABEL, laneLabel, money, nodeState } from './format'
+import { CLOUD_STATUS_LABEL, STATE_LABEL, laneLabel, money, nodeState } from './format'
 
 export const agentName = (a: GraphAgent) => a.name ?? a.agentType ?? a.kind
 
@@ -69,6 +70,19 @@ function BranchChip({ branch }: { branch: string | null }) {
   )
 }
 
+function ModelChip({ model }: { model: string | null }) {
+  return (
+    <span
+      data-slot="model-chip"
+      title={model ?? undefined}
+      className={`${CHIP} min-w-0 shrink ${model === null ? ABSENT : ''}`}
+    >
+      <Cpu aria-hidden="true" className="size-3 shrink-0" />
+      <span className="truncate">{model ?? 'no model'}</span>
+    </span>
+  )
+}
+
 interface AgentCardProps extends Omit<
   ButtonHTMLAttributes<HTMLButtonElement>,
   'type' | 'children'
@@ -110,7 +124,7 @@ export function AgentCard({ agent: a, selected, className, ...props }: AgentCard
           <span data-slot="cost" className="mr-1 font-normal tabular-nums text-muted-foreground">
             {money(a.costUsd)}
           </span>{' '}
-          {STATE_LABEL[a.state]}
+          {a.cloud ? CLOUD_STATUS_LABEL[a.cloud.status] : STATE_LABEL[a.state]}
         </span>
       </span>
       <span
@@ -121,8 +135,14 @@ export function AgentCard({ agent: a, selected, className, ...props }: AgentCard
         <AgentNodeCharge chargeKey={a.chargeKey} source={a.chargeSource} />
       </span>
       <span data-slot="chips" className="flex min-w-0 gap-1">
-        <PathChip path={a.cwd} />
-        <BranchChip branch={a.gitBranch} />
+        {a.cloud ? (
+          <ModelChip model={a.model} />
+        ) : (
+          <>
+            <PathChip path={a.cwd} />
+            <BranchChip branch={a.gitBranch} />
+          </>
+        )}
       </span>
       {a.contextPct !== null && (
         <ContextGauge value={a.contextPct} label={`${Math.round(a.contextPct)}%`} />

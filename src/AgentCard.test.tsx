@@ -31,6 +31,7 @@ function agent(over: Partial<GraphAgent> = {}): GraphAgent {
     links: [],
     cwd: '/work/demo-app/.worktrees/demo-12-search',
     gitBranch: 'feat/12-search',
+    cloud: null,
     ...over,
   }
 }
@@ -309,5 +310,79 @@ describe('index.css effects', () => {
     expect(block).toMatch(/animation:\s*none/)
     expect(block).not.toMatch(/box-shadow:\s*none/)
     expect(block).not.toMatch(/opacity:\s*0/)
+  })
+})
+
+describe('AgentCard for a cloud session', () => {
+  const cloudAgent = (over: Partial<GraphAgent> = {}) =>
+    agent({
+      id: -3,
+      agentId: null,
+      kind: 'orchestrator',
+      name: 'Lorem director',
+      lane: 'cloud',
+      state: 'idle',
+      costUsd: null,
+      contextPct: null,
+      cwd: null,
+      gitBranch: null,
+      chargeKey: null,
+      chargeSource: 'unlinked',
+      model: 'claude-opus-5-5',
+      cloud: {
+        status: 'review_ready',
+        url: 'https://claude.ai/code/session_lorem1',
+        tags: [],
+        updatedAt: '2026-12-03T09:59:00Z',
+      },
+      ...over,
+    })
+
+  it('shows its lane, roster status and model, and an unknown cost', () => {
+    render(<AgentCard agent={cloudAgent()} selected={false} />)
+    const card = screen.getByRole('button', { name: /Lorem director/ })
+    expect(card).toHaveAttribute('data-agent', '-3')
+    expect(card.querySelector('[data-slot="meta"]')).toHaveTextContent(/^cloud/)
+    expect(card).toHaveTextContent('review ready')
+    expect(card).not.toHaveTextContent(/\bidle\b/)
+    expect(card.querySelector('[data-slot="cost"]')).toHaveTextContent('$—')
+    const model = card.querySelector('[data-slot="model-chip"]') as HTMLElement
+    expect(model).toHaveTextContent('claude-opus-5-5')
+    expect(model).toHaveAttribute('title', 'claude-opus-5-5')
+    expect(screen.queryByRole('meter')).not.toBeInTheDocument()
+  })
+
+  it('has no path or branch chip: a cloud session runs nowhere local', () => {
+    render(<AgentCard agent={cloudAgent()} selected={false} />)
+    expect(document.querySelector('[data-slot="path-chip"]')).toBeNull()
+    expect(document.querySelector('[data-slot="branch-chip"]')).toBeNull()
+  })
+
+  it('shows a dashed "no model" chip when the roster names none', () => {
+    render(<AgentCard agent={cloudAgent({ model: null })} selected={false} />)
+    const model = document.querySelector('[data-slot="model-chip"]') as HTMLElement
+    expect(model).toHaveTextContent('no model')
+    expect(model).toHaveClass('border-dashed')
+    expect(model).not.toHaveAttribute('title')
+  })
+
+  it('names each roster status on the card', () => {
+    const { rerender } = render(<AgentCard agent={cloudAgent()} selected={false} />)
+    for (const [status, words] of [
+      ['working', 'working'],
+      ['blocked', 'blocked'],
+      ['completed', 'completed'],
+      ['failed', 'failed'],
+    ] as const) {
+      rerender(
+        <AgentCard
+          agent={cloudAgent({
+            cloud: { status, url: null, tags: [], updatedAt: '2026-12-03T09:59:00Z' },
+          })}
+          selected={false}
+        />,
+      )
+      expect(screen.getByRole('button')).toHaveTextContent(words)
+    }
   })
 })
