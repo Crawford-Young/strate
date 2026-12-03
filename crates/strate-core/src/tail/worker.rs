@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, select, tick};
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher, WatcherKind};
 
 use super::reader::{Limits, Stopped, tail_file};
 use super::{Batch, Offsets, TailEvent};
@@ -77,9 +77,11 @@ impl Worker {
                                 // A recursive inotify watch on a new dir starts after
                                 // the dir exists, so files written into it straight
                                 // away (a new session's `subagents/`) raise no event
-                                // of their own. Read what a new dir already holds.
+                                // of their own. Read what a new dir already holds,
+                                // once it is watched.
                                 if event.kind.is_create() {
                                     for dir in event.paths.iter().filter(|p| p.is_dir()) {
+                                        self.watch_new_dir(dir);
                                         dirty.extend(transcripts_under(&self.root, dir));
                                     }
                                 }
@@ -123,6 +125,22 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    /// Returns once notify watches `dir`, a dir just created under
+    /// `projects/`, so the walk that follows misses nothing: a file older
+    /// than the watch is listed, a newer one raises its own event. notify's
+    /// inotify backend (Linux) forwards a new dir's create and only then
+    /// watches it; a file written in between, after a walk that came too
+    /// early, waited for the rescan (#184). Watching the dir from here waits
+    /// on notify's thread until it is past that point. Other backends watch
+    /// the tree natively, and a new watch restarts a macOS FSEvents stream.
+    fn watch_new_dir(&mut self, dir: &Path) {
+        if RecommendedWatcher::kind() == WatcherKind::Inotify {
+            // A dir already gone, or a full inotify watch table, is left to
+            // the rescan.
+            let _ = self.watcher.watch(dir, RecursiveMode::Recursive);
+        }
     }
 
     /// `path` as a path under `root`: an event path reported through the
@@ -300,6 +318,82 @@ mod tests {
             vec![started, original, twin, resume, unstamped, missing, sub]
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// notify's inotify backend hands a new dir's `Create` to the handler
+    /// and only then adds its own watch on that dir, so a file written in
+    /// between raises no event. Here the notify thread is held at exactly
+    /// that point while the transcript is written (#184).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_transcript_written_before_notify_watches_its_new_dir_is_read() {
+        use crossbeam_channel::{bounded, unbounded};
+        use notify::EventKind;
+        use notify::event::CreateKind;
+
+        let root = test_dir("new-dir-race");
+        fs::create_dir_all(root.join("projects/-work-x")).expect("projects");
+        let (fs_tx, fs_events) = unbounded();
+        let (held_tx, held) = bounded(1);
+        let (release, released) = bounded::<()>(1);
+        let mut hold = true;
+        let watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+            let new_dir =
+                matches!(&event, Ok(e) if e.kind == EventKind::Create(CreateKind::Folder));
+            let _gone = fs_tx.send(event);
+            if new_dir && std::mem::take(&mut hold) {
+                let _gone = held_tx.send(());
+                let _gone = released.recv();
+            }
+        })
+        .expect("watcher");
+        let (out, batches) = bounded(8);
+        let (stop, stop_rx) = bounded::<()>(0);
+        let worker = Worker {
+            real_root: fs::canonicalize(&root).ok().filter(|real| *real != root),
+            root: root.clone(),
+            offsets: Offsets::new(),
+            limits: Limits {
+                chunk_bytes: 64 * 1024,
+                batch_records: 512,
+            },
+            // Only notify, or a walk it prompts, can deliver the transcript.
+            rescan_every: Duration::from_secs(3600),
+            bytes_read: Arc::new(AtomicU64::new(0)),
+            out,
+            stop: stop_rx,
+            watcher,
+            fs_events,
+            watching: false,
+            seen: HashMap::new(),
+        };
+        let worker = std::thread::spawn(move || worker.run());
+        let patience = Duration::from_secs(5);
+        let caught_up = batches.recv_timeout(patience).expect("caught up");
+        assert_eq!(caught_up.events, vec![TailEvent::CaughtUp]);
+
+        let dir = root.join("projects/-work-x/s-late/subagents");
+        fs::create_dir_all(&dir).expect("dirs");
+        held.recv_timeout(patience)
+            .expect("notify reports the new dir");
+        // Gives the worker time to take the event and walk the still-empty
+        // dir before the write. Only exposing the race depends on it: the
+        // transcript must arrive however the threads are scheduled.
+        std::thread::sleep(Duration::from_millis(200));
+        let transcript = dir.join("agent-a1.jsonl");
+        fs::write(&transcript, "{\"n\":0}\n").expect("write");
+        release.send(()).expect("release notify");
+
+        let batch = batches.recv_timeout(patience);
+        drop(stop);
+        worker.join().expect("worker");
+        let _ = fs::remove_dir_all(&root);
+        let batch = batch.expect("the transcript in the new dir is delivered");
+        assert_eq!(*batch.path, *transcript);
+        assert!(matches!(
+            batch.events.as_slice(),
+            [TailEvent::Record { offset: 0, value, .. }] if value["n"] == 0
+        ));
     }
 
     #[test]
