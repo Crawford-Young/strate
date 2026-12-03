@@ -57,9 +57,13 @@ pub struct Config {
     /// Runs `gh` for [`Refresher::request`]; `None` leaves GitHub off, so a
     /// request is done at once.
     pub github: Option<github::Runner>,
+    /// How often, and with what buffering, the registry is polled. Used
+    /// only when `registry` is `Some`.
     pub poll: PollOptions,
     /// `Some` starts the hook receiver (opt-in).
     pub hooks: Option<HookOptions>,
+    /// How the transcript tailer reads: batch and chunk sizes and the rescan
+    /// interval.
     pub tail: TailOptions,
     /// Shortest gap between two change notifications.
     pub debounce: Duration,
@@ -95,7 +99,8 @@ pub enum Status {
     Live,
 }
 
-/// What the engine thread publishes for commands to read.
+/// What the engine thread publishes for the host to read from any thread,
+/// e.g. a Tauri command.
 #[derive(Debug, Default)]
 pub struct Progress {
     live: AtomicBool,
@@ -103,6 +108,8 @@ pub struct Progress {
 }
 
 impl Progress {
+    /// [`Status::Live`] once the initial scan has caught up, else
+    /// [`Status::Indexing`]. It never goes back to indexing in this run.
     pub fn status(&self) -> Status {
         if self.live.load(Ordering::Acquire) {
             Status::Live
@@ -228,6 +235,9 @@ impl Engine {
         })
     }
 
+    /// The handle the engine thread publishes its [`Status`] and bytes read
+    /// through. Clones share the same state, so a host keeps one after the
+    /// engine is stopped.
     pub fn progress(&self) -> Arc<Progress> {
         self.progress.clone()
     }
