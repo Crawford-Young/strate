@@ -701,7 +701,11 @@ impl<F: FnMut()> Ingest<F> {
         {
             self.roll_up();
             self.notify.held = None;
-            self.notify.last = None;
+            // Only a capped signal skips the debounce: with nothing dirty no
+            // signal goes, and the next one keeps its debounce (#180).
+            if self.notify.dirty {
+                self.notify.last = None;
+            }
         }
     }
 
