@@ -29,7 +29,8 @@ use serde_json::Value;
 use reader::Limits;
 use worker::Worker;
 
-pub use checkpoint::{CHECK, Checkpoint, FileIdentity, Offsets, check_hash};
+pub(crate) use checkpoint::{CHECK, check_hash};
+pub use checkpoint::{Checkpoint, FileIdentity, Offsets};
 pub use crossbeam_channel::Receiver;
 
 /// One delivery: at most [`TailOptions::batch_records`] events, all from

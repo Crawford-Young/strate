@@ -78,7 +78,11 @@ fn tail_all(root: &Path, start: Offsets, mut on_batch: impl FnMut(&Batch)) -> Ve
     let (tailer, rx) = Tailer::start(root, start, options).expect("start");
     let deadline = Instant::now() + PATIENCE;
     let mut batches = Vec::new();
-    while target.iter().any(|(p, c)| delivered.get(p) != Some(c)) {
+    let place = |c: &Checkpoint| (c.offset, c.identity);
+    while target
+        .iter()
+        .any(|(p, c)| delivered.get(p).map(place) != Some(place(c)))
+    {
         let left = deadline.saturating_duration_since(Instant::now());
         let batch = rx
             .recv_timeout(left)

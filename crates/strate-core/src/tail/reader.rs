@@ -72,7 +72,11 @@ pub(super) fn tail_file(
             } else {
                 None
             };
+            let short = before
+                .as_ref()
+                .is_some_and(|b| b.len() as u64 != c.offset.min(CHECK as u64));
             match (before, c.check) {
+                (Some(_), _) if short => Some(ResetReason::Truncated),
                 (Some(before), Some(check)) if check_hash(&before) != check => {
                     Some(ResetReason::Truncated)
                 }
@@ -136,7 +140,7 @@ pub(super) fn tail_file(
 
 /// The [`CHECK`] bytes before `offset` (all of them when there are fewer),
 /// counted as read. Fewer than the file should hold, because it shrank under
-/// the read, is `UnexpectedEof`.
+/// the read, comes back short, which the caller treats as a rewrite.
 fn read_before(file: &mut File, offset: u64, bytes_read: &AtomicU64) -> io::Result<Vec<u8>> {
     let start = offset.saturating_sub(CHECK as u64);
     file.seek(SeekFrom::Start(start))?;
@@ -166,7 +170,8 @@ impl Tail<'_> {
     fn push_line(&mut self, line: &[u8]) {
         let offset = self.committed;
         self.committed += line.len() as u64;
-        self.recent.extend_from_slice(line);
+        self.recent
+            .extend_from_slice(&line[line.len().saturating_sub(CHECK)..]);
         if self.recent.len() > 2 * CHECK {
             self.recent.drain(..self.recent.len() - CHECK);
         }
