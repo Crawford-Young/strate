@@ -118,15 +118,18 @@ pub(super) fn batch(conn: &Connection, batch: &Batch) -> Result<BTreeSet<String>
     }
     if let Some(c) = batch.checkpoint {
         conn.prepare_cached(
-            "INSERT INTO offsets (path, byte_offset, volume, file_index) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO offsets (path, byte_offset, volume, file_index, check_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (path) DO UPDATE SET byte_offset = excluded.byte_offset,
-                 volume = excluded.volume, file_index = excluded.file_index",
+                 volume = excluded.volume, file_index = excluded.file_index,
+                 check_hash = excluded.check_hash",
         )?
         .execute(params![
             file,
             c.offset as i64,
             c.identity.volume as i64,
-            c.identity.index.to_string()
+            c.identity.index.to_string(),
+            c.check.map(|h| h as i64)
         ])?;
     }
     account::touched(conn, &owner.session_id, &requests)

@@ -29,7 +29,7 @@ use serde_json::Value;
 use reader::Limits;
 use worker::Worker;
 
-pub use checkpoint::{Checkpoint, FileIdentity, Offsets};
+pub use checkpoint::{CHECK, Checkpoint, FileIdentity, Offsets, check_hash};
 pub use crossbeam_channel::Receiver;
 
 /// One delivery: at most [`TailOptions::batch_records`] events, all from
@@ -75,7 +75,8 @@ pub enum TailEvent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResetReason {
-    /// Shorter than the stored offset.
+    /// Shorter than the stored offset, or its bytes before the offset changed:
+    /// truncated and regrown.
     Truncated,
     /// A different file now sits at the path.
     Replaced,

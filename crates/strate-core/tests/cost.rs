@@ -63,6 +63,7 @@ fn batch(events: Vec<TailEvent>) -> Batch {
                 volume: 0,
                 index: 0,
             },
+            check: None,
         }),
         events,
     }
