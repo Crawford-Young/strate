@@ -110,7 +110,7 @@ impl Store {
     pub fn offsets(&self) -> Result<Offsets> {
         let mut stmt = self
             .conn
-            .prepare("SELECT path, byte_offset, volume, file_index FROM offsets")?;
+            .prepare("SELECT path, byte_offset, volume, file_index, check_hash FROM offsets")?;
         let rows = stmt.query_map([], |r| {
             let index: String = r.get(3)?;
             let index = index.parse().map_err(|e| {
@@ -122,6 +122,7 @@ impl Store {
                     volume: r.get::<_, i64>(2)? as u64,
                     index,
                 },
+                check: r.get::<_, Option<i64>>(4)?.map(|h| h as u64),
             };
             Ok((r.get::<_, String>(0)?.into(), checkpoint))
         })?;

@@ -298,6 +298,7 @@ mod tests {
             Checkpoint {
                 offset: 1,
                 identity,
+                check: None,
             },
         );
         let missing = root.join("projects/-work-x/gone.jsonl");

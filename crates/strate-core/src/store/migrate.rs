@@ -29,6 +29,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     include_str!("0024_drop_intents.sql"),
     include_str!("0025_cloud.sql"),
     include_str!("0026_peer_messages.sql"),
+    include_str!("0027_offset_check.sql"),
 ];
 
 /// Applies every migration past the db's `user_version`, each in its own
@@ -168,6 +169,22 @@ mod tests {
             .expect("agents");
         assert_eq!(agents, 2, "the agents an intent named are kept");
         assert_eq!(version(&conn), 24);
+    }
+
+    #[test]
+    fn v27_gives_a_stored_offset_no_check() {
+        let mut conn = Connection::open_in_memory().expect("db");
+        migrate(&mut conn, &MIGRATIONS[..26]).expect("v26");
+        conn.execute_batch(
+            "INSERT INTO offsets (path, byte_offset, volume, file_index) VALUES ('p', 9, 1, '2');",
+        )
+        .expect("v26 row");
+        migrate(&mut conn, &MIGRATIONS[..27]).expect("v27");
+        let check: Option<i64> = conn
+            .query_row("SELECT check_hash FROM offsets", [], |r| r.get(0))
+            .expect("row");
+        assert_eq!(check, None, "trusted once, then given one");
+        assert_eq!(version(&conn), 27);
     }
 
     #[test]
