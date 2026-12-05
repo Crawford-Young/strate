@@ -1105,6 +1105,7 @@ mod tests {
 
     /// One root given relative on one pass and absolute on the next is one
     /// root: the transcript gone between the passes is forgotten (#211).
+    #[cfg(unix)]
     #[test]
     fn a_root_given_relative_then_absolute_leaves_no_stale_entries() {
         let abs = crate::tail::test_dir("scan-relative");
@@ -1119,7 +1120,9 @@ mod tests {
         fs::remove_dir_all(&abs).expect("cleanup");
     }
 
-    /// `dir` as a path relative to the current directory.
+    /// `dir` as a path relative to the current directory (Unix: on Windows
+    /// the temp dir can sit on another drive).
+    #[cfg(unix)]
     fn pathdiff(dir: &Path) -> PathBuf {
         let cwd = std::env::current_dir().expect("cwd");
         let up = cwd.components().count();
@@ -1268,10 +1271,10 @@ mod tests {
 
     #[test]
     fn a_pass_on_another_root_keeps_the_first_roots_transcripts() {
-        let (a, b) = (
-            crate::tail::test_dir("scan-root-a"),
-            crate::tail::test_dir("scan-root-b"),
-        );
+        // Canonical, as the cache keys are (macOS puts /tmp under /private).
+        let canonical =
+            |name| fs::canonicalize(crate::tail::test_dir(name)).expect("canonical test dir");
+        let (a, b) = (canonical("scan-root-a"), canonical("scan-root-b"));
         let (in_a, in_b) = (
             a.join("projects/-work-x/s1.jsonl"),
             b.join("projects/-work-y/s2.jsonl"),
