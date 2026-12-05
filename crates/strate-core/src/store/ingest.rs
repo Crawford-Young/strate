@@ -603,7 +603,9 @@ pub(super) fn graph(conn: &Connection, g: &Graph) -> Result<()> {
             kind,
             agent_type,
             meta.description,
-            meta.spawn_depth.map(|d| d as i64),
+            // Saturates: a corrupt depth above i64::MAX stays huge, never negative.
+            meta.spawn_depth
+                .map(|d| i64::try_from(d).unwrap_or(i64::MAX)),
             meta.team_name,
             meta.model,
             meta.effort,
