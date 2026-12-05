@@ -138,6 +138,8 @@ fn restart_reads_only_the_appended_bytes() {
     drop(store);
 
     let appended = lines(3..5);
+    // The check before the offset: the whole session, under one window.
+    let check = fs::metadata(&session).expect("meta").len();
     append(&session, &appended);
 
     let mut store = Store::open(root.store_file()).expect("reopen store");
@@ -145,7 +147,7 @@ fn restart_reads_only_the_appended_bytes() {
     let (tailer, rx) = Tailer::start(root.path(), offsets, notify_only()).expect("restart");
     let events = collect_until(&rx, |b| ingest(&mut store, b), |e| record_count(e) == 2);
     assert_eq!(ns(&events, &session), vec![3, 4]);
-    assert_eq!(tailer.bytes_read(), appended.len() as u64);
+    assert_eq!(tailer.bytes_read(), check + appended.len() as u64);
     tailer.stop();
     let late: Vec<Batch> = rx
         .try_iter()

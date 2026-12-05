@@ -58,11 +58,11 @@ pub struct Checkpoint {
 }
 
 /// How many bytes before a checkpoint's offset [`Checkpoint::check`] covers.
-pub const CHECK: usize = 4096;
+pub(crate) const CHECK: usize = 4096;
 
 /// A hash of `bytes` that is stable across toolchains (FNV-1a), because it
 /// is stored.
-pub fn check_hash(bytes: &[u8]) -> u64 {
+pub(crate) fn check_hash(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     })
