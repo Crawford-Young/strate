@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
@@ -31,6 +31,10 @@ pub struct Scanner {
     last: HashMap<PathBuf, Cached>,
     /// The transcripts this pass has read.
     next: HashMap<PathBuf, Cached>,
+    /// The root this pass was given and its canonical form: cache keys use
+    /// the canonical one, so a root given relative on one pass and absolute
+    /// on the next is one root (#211).
+    scope: (PathBuf, PathBuf),
     bytes_read: u64,
 }
 
@@ -56,6 +60,8 @@ impl Scanner {
     /// Discovers the graph under `root`, as [`super::discover`] documents.
     pub fn discover(&mut self, root: &Path) -> io::Result<Graph> {
         fs::read_dir(root)?;
+        let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        self.scope = (root.to_path_buf(), canon.clone());
         let mut g = Graph::default();
         g.teams = read_teams(&root.join("teams"), &mut g.warnings);
         for path in sorted_entries(&root.join("projects"), &mut g.warnings) {
@@ -67,7 +73,7 @@ impl Scanner {
         }
         // A transcript gone from under `root` is forgotten; another root's
         // stay for that root's next pass.
-        self.last.retain(|path, _| !path.starts_with(root));
+        self.last.retain(|path, _| !path.starts_with(&canon));
         self.last.extend(self.next.drain());
         Ok(g)
     }
@@ -149,10 +155,18 @@ impl Scanner {
         }
     }
 
+    /// Where `path`, under this pass's root, is cached.
+    fn key(&self, path: &Path) -> PathBuf {
+        let (root, canon) = &self.scope;
+        path.strip_prefix(root)
+            .map_or_else(|_| path.to_path_buf(), |rel| canon.join(rel))
+    }
+
     /// What the transcript at `path` holds now, warning when it is
     /// unreadable or has lines that do not parse.
     fn read(&mut self, path: &Path, warnings: &mut Vec<Warning>) -> Option<&Transcript> {
-        let cached = self.last.remove(path);
+        let key = self.key(path);
+        let cached = self.last.remove(&key);
         let read = fs::metadata(path).and_then(|m| {
             let (len, modified, known) = (m.len(), m.modified().ok(), identity_in(&m));
             let cached = match cached {
@@ -189,8 +203,8 @@ impl Scanner {
                 return None;
             }
         };
-        self.next.insert(path.to_path_buf(), cached);
-        let t = &self.next[path].transcript;
+        self.next.insert(key.clone(), cached);
+        let t = &self.next[&key].transcript;
         t.warn(path, warnings);
         Some(t)
     }
@@ -282,7 +296,7 @@ impl Transcript {
                 .read_to_end(&mut before)?;
             *bytes_read += before.len() as u64;
             if hash(&before) == self.check {
-                window.push(before);
+                window.push(&before);
             } else {
                 *self = Self::default();
                 reader.seek(SeekFrom::Start(0))?;
@@ -302,7 +316,7 @@ impl Transcript {
                 self.lines += 1;
                 self.complete.add(self.lines, &line);
                 self.offset += n as u64;
-                line = window.push(line);
+                window.push(&line);
             } else {
                 self.partial.add(self.lines + 1, &line);
             }
@@ -338,39 +352,26 @@ impl Transcript {
     }
 }
 
-/// The last complete lines a read went through, as few as hold [`CHECK`]
-/// bytes. Lines move in and out whole, so no byte is copied until the end.
+/// The last [`CHECK`] bytes (at least) of the complete lines a read went
+/// through. Only each line's own last [`CHECK`] bytes are copied, so a long
+/// line costs no more than a short one and the read keeps one line buffer.
 #[derive(Default)]
 struct Window {
-    lines: VecDeque<Vec<u8>>,
-    len: usize,
+    bytes: Vec<u8>,
 }
 
 impl Window {
-    /// Takes `line` and gives back a buffer for the next one: a line no
-    /// longer needed, emptied, else a new one.
-    fn push(&mut self, line: Vec<u8>) -> Vec<u8> {
-        self.len += line.len();
-        self.lines.push_back(line);
-        let mut spare = Vec::new();
-        while self.len - self.lines[0].len() >= CHECK {
-            spare = self.lines.pop_front().unwrap_or_default();
-            self.len -= spare.len();
+    fn push(&mut self, line: &[u8]) {
+        self.bytes
+            .extend_from_slice(&line[line.len().saturating_sub(CHECK)..]);
+        if self.bytes.len() > 2 * CHECK {
+            self.bytes.drain(..self.bytes.len() - CHECK);
         }
-        spare.clear();
-        spare
     }
 
     /// The hash of the last [`CHECK`] bytes.
     fn hash(&self) -> u64 {
-        let mut skip = self.len.saturating_sub(CHECK);
-        let mut joined = Vec::with_capacity(self.len.min(CHECK));
-        for line in &self.lines {
-            let from = skip.min(line.len());
-            joined.extend_from_slice(&line[from..]);
-            skip -= from;
-        }
-        hash(&joined)
+        hash(&self.bytes[self.bytes.len().saturating_sub(CHECK)..])
     }
 }
 
@@ -1100,6 +1101,33 @@ mod tests {
             Link::Unresolved(Unresolved::ToolUseNotFound { .. })
         ));
         fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// One root given relative on one pass and absolute on the next is one
+    /// root: the transcript gone between the passes is forgotten (#211).
+    #[test]
+    fn a_root_given_relative_then_absolute_leaves_no_stale_entries() {
+        let abs = crate::tail::test_dir("scan-relative");
+        let session = abs.join("projects/-work-x/s1.jsonl");
+        write(&session, "{\"type\":\"user\"}\n");
+        let relative = pathdiff(&abs);
+        let mut scanner = Scanner::new();
+        pass(&mut scanner, &relative);
+        fs::remove_file(&session).expect("gone");
+        pass(&mut scanner, &abs);
+        assert!(scanner.last.is_empty(), "{:?}", scanner.last.keys());
+        fs::remove_dir_all(&abs).expect("cleanup");
+    }
+
+    /// `dir` as a path relative to the current directory.
+    fn pathdiff(dir: &Path) -> PathBuf {
+        let cwd = std::env::current_dir().expect("cwd");
+        let up = cwd.components().count();
+        let mut rel = PathBuf::new();
+        for _ in 0..up {
+            rel.push("..");
+        }
+        rel.join(dir.strip_prefix("/").expect("absolute"))
     }
 
     /// The check costs a grown transcript [`CHECK`] bytes, however long it
