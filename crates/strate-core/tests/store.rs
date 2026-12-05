@@ -58,6 +58,7 @@ fn caught_up(root: &Path) -> Offsets {
                 Checkpoint {
                     offset: end as u64,
                     identity,
+                    check: None,
                 },
             )
         })
@@ -77,7 +78,11 @@ fn tail_all(root: &Path, start: Offsets, mut on_batch: impl FnMut(&Batch)) -> Ve
     let (tailer, rx) = Tailer::start(root, start, options).expect("start");
     let deadline = Instant::now() + PATIENCE;
     let mut batches = Vec::new();
-    while target.iter().any(|(p, c)| delivered.get(p) != Some(c)) {
+    let place = |c: &Checkpoint| (c.offset, c.identity);
+    while target
+        .iter()
+        .any(|(p, c)| delivered.get(p).map(place) != Some(place(c)))
+    {
         let left = deadline.saturating_duration_since(Instant::now());
         let batch = rx
             .recv_timeout(left)
@@ -155,6 +160,7 @@ fn batch(path: &Arc<Path>, events: Vec<TailEvent>, offset: u64) -> Batch {
                 volume: u64::MAX,
                 index: u128::MAX,
             },
+            check: None,
         }),
     }
 }
@@ -347,6 +353,7 @@ fn a_batch_and_its_checkpoint_commit_together() {
                 volume: u64::MAX - 3,
                 index: u128::MAX - 5,
             },
+            check: Some(u64::MAX - 7),
         }),
         ..batch(&path, vec![record(&path, 0, json!({"type": "user"}))], 0)
     };
@@ -526,6 +533,43 @@ fn reset_drops_the_files_uuidless_events_so_the_rewrite_is_stored() {
     };
     assert_eq!(titles, vec!["new".to_string()]);
     assert_eq!(count(&conn, "events"), 2);
+}
+
+#[test]
+fn a_regrown_transcript_replays_without_duplicates() {
+    let tmp = Temp::new("regrow");
+    let path = session_path(tmp.path(), "s1");
+    let mut store = Store::open(tmp.db()).expect("open");
+    let first = vec![
+        record(&path, 0, json!({"type": "ai-title", "aiTitle": "old"})),
+        record(&path, 30, json!({"type": "user", "uuid": "u1"})),
+        record(&path, 60, json!({"type": "user", "uuid": "u2"})),
+    ];
+    store.ingest(&batch(&path, first, 90)).expect("first read");
+    // Truncated and regrown past 90: the tailer re-reads from 0 (#209).
+    let replay = vec![
+        TailEvent::Reset {
+            path: path.clone(),
+            reason: ResetReason::Truncated,
+        },
+        record(&path, 0, json!({"type": "ai-title", "aiTitle": "new"})),
+        record(&path, 30, json!({"type": "user", "uuid": "u1"})),
+        record(&path, 60, json!({"type": "user", "uuid": "u3"})),
+        record(&path, 90, json!({"type": "user", "uuid": "u4"})),
+    ];
+    store.ingest(&batch(&path, replay, 120)).expect("replay");
+    let conn = reader(&tmp.db());
+    let uuids: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT uuid FROM events WHERE uuid IS NOT NULL ORDER BY uuid")
+            .expect("prepare");
+        stmt.query_map([], |r| r.get(0))
+            .expect("query")
+            .map(|u| u.expect("uuid"))
+            .collect()
+    };
+    assert_eq!(uuids, ["u1", "u2", "u3", "u4"], "each uuid once");
+    assert_eq!(count(&conn, "events"), 5, "one title, no duplicate");
 }
 
 #[test]

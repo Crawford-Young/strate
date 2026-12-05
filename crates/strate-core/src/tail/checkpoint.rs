@@ -49,6 +49,23 @@ impl FileIdentity {
 pub struct Checkpoint {
     pub offset: u64,
     pub identity: FileIdentity,
+    /// [`check_hash`] of the [`CHECK`] bytes before `offset` (all of them
+    /// when there are fewer); `None` for a checkpoint stored before this
+    /// existed, which is trusted once and then gets one. A grown file whose
+    /// bytes there differ was truncated and regrown past `offset` (#209),
+    /// which neither size nor identity tells from an append.
+    pub check: Option<u64>,
+}
+
+/// How many bytes before a checkpoint's offset [`Checkpoint::check`] covers.
+pub(crate) const CHECK: usize = 4096;
+
+/// A hash of `bytes` that is stable across toolchains (FNV-1a), because it
+/// is stored.
+pub(crate) fn check_hash(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// A [`Checkpoint`] per transcript path. The tailer starts from the store's

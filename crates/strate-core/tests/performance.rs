@@ -67,6 +67,7 @@ fn lines(path: &Path, range: Range<usize>) -> Batch {
                 volume: 0,
                 index: 0,
             },
+            check: None,
         }),
     }
 }

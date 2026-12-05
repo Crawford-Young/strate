@@ -116,6 +116,7 @@ pub fn batch(path: &Path) -> Batch {
                 volume: 0,
                 index: 0,
             },
+            check: None,
         }),
     }
 }
