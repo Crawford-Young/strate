@@ -486,6 +486,33 @@ fn a_uuid_replayed_into_another_file_is_stored_once() {
 }
 
 #[test]
+fn a_spawn_depth_above_i64_max_is_stored_saturated_not_negative() {
+    let tmp = Temp::new("spawn-depth");
+    let root = fixture(&tmp);
+    let meta = root.join(
+        "projects/-work-demo-repo/5e55a0a0-0000-4000-8000-00000000000a/subagents/\
+         agent-a1000000000000003.meta.json",
+    );
+    let text = fs::read_to_string(&meta).expect("meta");
+    assert!(text.contains("\"spawnDepth\":2"), "{text}");
+    fs::write(
+        &meta,
+        text.replace("\"spawnDepth\":2", "\"spawnDepth\":18446744073709551615"),
+    )
+    .expect("rewrite");
+    let mut store = Store::open(tmp.db()).expect("open");
+    ingest_root(&mut store, &root);
+    let depth: i64 = reader(&tmp.db())
+        .query_row(
+            "SELECT spawn_depth FROM agents WHERE agent_id = 'a1000000000000003'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("depth");
+    assert_eq!(depth, i64::MAX);
+}
+
+#[test]
 fn reset_drops_the_files_uuidless_events_so_the_rewrite_is_stored() {
     let tmp = Temp::new("reset");
     let path = session_path(tmp.path(), "s1");
