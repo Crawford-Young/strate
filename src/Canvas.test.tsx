@@ -234,7 +234,7 @@ describe('live graph', () => {
     const dots = screen.getByTestId('background')
     expect(dots).toHaveAttribute('data-variant', 'dots')
     expect(dots).toHaveAttribute('data-gap', '20')
-    expect(dots).toHaveAttribute('data-color', 'rgb(63 63 70 / 0.5)')
+    expect(dots).toHaveAttribute('data-color', 'rgb(var(--border))')
   })
 
   it('zooms out and in from the buttons', async () => {
@@ -656,6 +656,7 @@ describe('layout', () => {
     layout.mockRejectedValueOnce(new Error('worker crashed'))
     rerender(view({ graph: join(5) }))
     await screen.findByText("Couldn't lay out the graph: worker crashed")
+    expect(screen.getByRole('alert')).toHaveClass('text-destructive-text')
     // The drawn graph stays up under the error line.
     expect([1, 2, 3, 4].map(pos)).toEqual(before)
     expect(screen.queryByTestId('node-5')).not.toBeInTheDocument()
