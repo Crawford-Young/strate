@@ -218,12 +218,16 @@ pub(super) fn defer<'a>(conn: &Connection, ids: impl IntoIterator<Item = &'a str
 }
 
 /// Recomputes every session marked stale ([`rollup`]) whose retry is due
-/// at `now` ([`Retries::due`]); returns how many it recomputed.
+/// at `now` ([`Retries::due`]), starting none once `budget` is spent but
+/// always one; returns how many it recomputed and whether any due session
+/// is left.
 pub(super) fn roll_up_stale(
     conn: &Connection,
     retries: &mut Retries,
     now: Instant,
-) -> Result<usize> {
+    budget: Duration,
+) -> Result<(usize, bool)> {
+    let started = Instant::now();
     let ids: Vec<String> = conn
         .prepare_cached(
             "SELECT substr(key, length(?1) + 1) FROM meta
@@ -236,7 +240,14 @@ pub(super) fn roll_up_stale(
         .map(String::as_str)
         .filter(|id| retries.due(id, now))
         .collect();
-    rollup(conn, due, retries, now)
+    let mut taken = 0;
+    let slice = due.iter().copied().take_while(|_| {
+        let take = taken == 0 || started.elapsed() < budget;
+        taken += usize::from(take);
+        take
+    });
+    let done = rollup(conn, slice, retries, now)?;
+    Ok((done, taken < due.len()))
 }
 
 /// Recomputes the rollups and audit cells of the given sessions and their

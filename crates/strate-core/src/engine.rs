@@ -21,7 +21,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cloud::{self, Roster, Source};
-use crate::discovery::{Link, Scanner};
+use crate::discovery::{Graph, Link, Scanner};
 use crate::github::{self, Fetched, Target};
 use crate::hooks::{Hook, HookOptions, HookReceiver};
 use crate::registry::{PollOptions, RegistryEvent, RegistryPoller, Runner};
@@ -52,6 +52,10 @@ const INSERT_RETRY_MAX: Duration = Duration::from_secs(30);
 /// How long a batch's insert may keep failing before the batch is dropped,
 /// so one the store never takes cannot stall ingest for good (#192).
 const INSERT_GIVE_UP: Duration = Duration::from_secs(300);
+
+/// How long one slice of the catch-up's rollups runs before the loop takes
+/// what else came in ([`Ingest::settle`], #227).
+const SETTLE_SLICE: Duration = Duration::from_millis(100);
 
 /// Longest the thread sleeps with nothing pending.
 const IDLE: Duration = Duration::from_secs(3600);
@@ -113,9 +117,9 @@ impl Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
-    /// The initial scan is still running.
+    /// The initial scan, or the rollups it left, are still running.
     Indexing,
-    /// Caught up; changes arrive as they happen.
+    /// Caught up and rolled up; changes arrive as they happen.
     Live,
 }
 
@@ -235,6 +239,8 @@ impl Engine {
             progress: progress.clone(),
             notify: Throttle::new(config.debounce),
             hold_cap: HOLD_CAP,
+            settling: false,
+            slice: SETTLE_SLICE,
             unstored: None,
             discovery: Discovery::new(config.rediscover_after),
             fetcher,
@@ -289,7 +295,8 @@ impl Engine {
     }
 
     /// Stops the poller, the hook receiver and the tailer, then the engine
-    /// thread, once any write in flight commits.
+    /// thread, once any write in flight commits. A discovery pass still
+    /// reading is left to end on its own; its graph is dropped.
     pub fn stop(mut self) {
         self.stop.take();
         let worker = self.worker.take().expect("worker runs until stop");
@@ -514,9 +521,17 @@ struct Discovery {
     linked: HashSet<PathBuf>,
     tries: HashMap<PathBuf, u8>,
     /// Keeps what each transcript gave the last pass, so a pass reads only
-    /// what changed since (#121). Each engine owns its own (#137).
+    /// what changed since (#121). Each engine owns its own (#137). The pass
+    /// running has it.
     scanner: Scanner,
+    /// Where the pass running hands back the scanner and what it found;
+    /// `None` with none running. A first pass reads every transcript, so
+    /// passes run on a thread of their own (#227).
+    scanning: Option<Receiver<Scan>>,
 }
+
+/// A finished discovery pass.
+type Scan = (Scanner, io::Result<Graph>);
 
 impl Discovery {
     fn new(after: Duration) -> Self {
@@ -527,6 +542,7 @@ impl Discovery {
             linked: HashSet::new(),
             tries: HashMap::new(),
             scanner: Scanner::new(),
+            scanning: None,
         }
     }
 
@@ -546,8 +562,9 @@ impl Discovery {
         }
     }
 
+    /// The wait before the next pass; `None` with none due or one running.
     fn wait(&self, now: Instant) -> Option<Duration> {
-        self.due.then(|| {
+        (self.due && self.scanning.is_none()).then(|| {
             self.last.map_or(Duration::ZERO, |last| {
                 (last + self.after).saturating_duration_since(now)
             })
@@ -574,6 +591,12 @@ struct Ingest<F> {
     notify: Throttle,
     /// [`HOLD_CAP`]; shorter in tests.
     hold_cap: Duration,
+    /// Caught up, with the catch-up's rollups under way ([`Self::settle`]).
+    /// Meanwhile the loop takes no batch from the tailer, so none adds to
+    /// them.
+    settling: bool,
+    /// [`SETTLE_SLICE`]; shorter in tests.
+    slice: Duration,
     /// The batch whose insert failed, if any. While it is kept the loop
     /// takes no batch from the tailer, which waits, so it costs one batch of
     /// memory and every file's batches are stored in order.
@@ -620,12 +643,20 @@ impl<F: FnMut()> Ingest<F> {
                 .unstored
                 .as_ref()
                 .map(|u| u.at.saturating_duration_since(now));
-            let wait = [self.notify.wait(now), self.discovery.wait(now), cap, retry]
-                .into_iter()
-                .flatten()
-                .min()
-                .unwrap_or(IDLE);
-            let taking = if self.unstored.is_some() {
+            let settling = self.settling;
+            let wait = [
+                self.notify.wait(now),
+                self.discovery.wait(now),
+                cap,
+                retry,
+                settling.then_some(Duration::ZERO),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(IDLE);
+            let scanning = self.discovery.scanning.clone().unwrap_or_else(never);
+            let taking = if self.unstored.is_some() || settling {
                 &paused
             } else {
                 &batches
@@ -666,6 +697,7 @@ impl<F: FnMut()> Ingest<F> {
                     Ok(read) => self.cloud(&read),
                     Err(_) => cloud = never(),
                 },
+                recv(scanning) -> scan => self.discovered(scan.ok()),
                 default(wait) => {}
             }
             self.progress
@@ -674,6 +706,9 @@ impl<F: FnMut()> Ingest<F> {
             let now = Instant::now();
             if self.unstored.as_ref().is_some_and(|u| now >= u.at) {
                 self.retry_insert(now, !batches.is_empty());
+            }
+            if settling {
+                self.settle();
             }
             if self.discovery.wait(now) == Some(Duration::ZERO) {
                 self.discover(now);
@@ -700,12 +735,8 @@ impl<F: FnMut()> Ingest<F> {
     /// #192); a hold it leaves still ends at the cap.
     fn batch(&mut self, batch: &Batch, more: bool) {
         if batch.events.contains(&TailEvent::CaughtUp) {
-            if !self.roll_up() {
-                self.hold();
-            }
-            self.progress.live.store(true, Ordering::Release);
-            self.discovery.due = true;
-            self.notify.mark();
+            self.settling = true;
+            self.settle();
             return;
         }
         if self.progress.live.load(Ordering::Acquire) {
@@ -726,6 +757,25 @@ impl<F: FnMut()> Ingest<F> {
             return;
         }
         self.stored(more);
+    }
+
+    /// Rolls up one slice of what the catch-up left stale. A large config
+    /// dir leaves seconds of it, so registry polls and hooks land between
+    /// the slices (#227). With no due session left, or on a failure, which
+    /// holds the signal, the engine is live and the first discovery is due.
+    fn settle(&mut self) {
+        self.notify.mark();
+        match self.store.roll_up_for(self.slice) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("strate: rollup failed: {e}");
+                self.hold();
+            }
+        }
+        self.settling = false;
+        self.progress.live.store(true, Ordering::Release);
+        self.discovery.due = true;
     }
 
     /// Tries the kept batch's insert again at `now`. A failure backs it off
@@ -914,10 +964,37 @@ impl<F: FnMut()> Ingest<F> {
         }
     }
 
+    /// Starts a discovery pass on its own thread; [`Self::discovered`] takes
+    /// what it found.
     fn discover(&mut self, now: Instant) {
         self.discovery.due = false;
         self.discovery.last = Some(now);
-        let graph = match self.discovery.scanner.discover(&self.root) {
+        let mut scanner = std::mem::take(&mut self.discovery.scanner);
+        let root = self.root.clone();
+        let (done, scanning) = bounded(1);
+        self.discovery.scanning = Some(scanning);
+        let started = thread::Builder::new()
+            .name("strate-discover".into())
+            .spawn(move || {
+                let graph = scanner.discover(&root);
+                let _engine_stopped = done.send((scanner, graph));
+            });
+        // Its end of the channel went with it: `discovered` hears that next.
+        if let Err(e) = started {
+            eprintln!("strate: starting discovery failed: {e}");
+        }
+    }
+
+    /// Takes back the scanner and stores what the pass found; `None` when
+    /// its thread ended without a result, and the scanner went with it.
+    fn discovered(&mut self, scan: Option<Scan>) {
+        self.discovery.scanning = None;
+        let Some((scanner, graph)) = scan else {
+            eprintln!("strate: the discovery thread ended without a result");
+            return;
+        };
+        self.discovery.scanner = scanner;
+        let graph = match graph {
             Ok(graph) => graph,
             Err(e) => {
                 eprintln!("strate: discovery failed: {e}");
@@ -930,6 +1007,9 @@ impl<F: FnMut()> Ingest<F> {
             .filter(|s| matches!(s.link, Link::Dispatch { .. } | Link::Teammate { .. }))
             .map(|s| s.path.clone())
             .collect();
+        if graph.sessions.is_empty() && graph.subagents.is_empty() && graph.teams.is_empty() {
+            return; // Nothing to store, so no change to signal.
+        }
         match self.store.ingest_graph(&graph) {
             Ok(()) => self.notify.mark(),
             Err(e) => eprintln!("strate: storing discovery failed: {e}"),
@@ -1091,6 +1171,8 @@ mod tests {
             progress: Arc::default(),
             notify: Throttle::new(Duration::ZERO),
             hold_cap: HOLD_CAP,
+            settling: false,
+            slice: SETTLE_SLICE,
             unstored: None,
             discovery: Discovery::new(Duration::ZERO),
             fetcher,
@@ -1190,12 +1272,87 @@ mod tests {
         );
     }
 
+    /// The rollup backlog of a catch-up goes a slice at a time: a registry
+    /// poll that comes while some sessions are rolled up and others still
+    /// stale is stored before the rest are, and the engine reads live only
+    /// once none is stale (#227).
+    #[test]
+    fn a_registry_poll_lands_between_the_rollups_of_a_catch_up() {
+        let dir = temp("settle");
+        let db = Store::open(dir.join("strate.db")).map(drop);
+        db.expect("store");
+        let reader = Store::open_reader(dir.join("strate.db")).expect("reader");
+        let count =
+            move |sql: &str| -> i64 { reader.query_row(sql, [], |r| r.get(0)).expect("count") };
+        let (poll, registry) = unbounded();
+        let (seen, signals) = unbounded();
+        let progress = Arc::new(Progress::default());
+        let status = progress.clone();
+        let mut polled = false;
+        let on_change = move || {
+            let stale = count("SELECT count(*) FROM meta WHERE key GLOB 'rollup_stale:*'");
+            let rolled = count("SELECT count(*) FROM sessions WHERE run_ms IS NOT NULL");
+            let listed = count("SELECT count(*) FROM registry");
+            if stale > 0 && rolled > 0 && !polled {
+                polled = true;
+                let entry = crate::registry::parse_snapshot(
+                    br#"[{"pid":1,"cwd":"/w","kind":"interactive","startedAt":1,"status":"busy"}]"#,
+                )
+                .expect("entry")
+                .remove(0);
+                poll.send(RegistryEvent::Appeared { entry, at_ms: 1 })
+                    .expect("polled");
+            }
+            let _ = seen.send((stale, listed, status.status()));
+        };
+        let mut ingest = ingest_in(dir.clone(), None, on_change);
+        ingest.progress = progress;
+        ingest.slice = Duration::ZERO;
+        let (feed, batches) = unbounded();
+        for n in 0..5 {
+            feed.send(session_batch(&dir, &format!("s{n}"), 0, "00:00"))
+                .expect("queued");
+        }
+        feed.send(caught_up(&dir)).expect("queued");
+        let (stop, worker) = run_loop_with(ingest, &dir, batches, registry);
+        let mut observed = Vec::new();
+        while observed.last().is_none_or(|&(_, _, s)| s != Status::Live) {
+            let signal = signals.recv_timeout(Duration::from_secs(10));
+            observed.push(signal.expect("goes live"));
+        }
+        drop(stop);
+        worker.join().expect("loop");
+        assert!(
+            observed
+                .iter()
+                .any(|&(stale, listed, _)| stale > 0 && listed == 1),
+            "the poll waited for every rollup: {observed:?}"
+        );
+        assert!(
+            observed
+                .iter()
+                .all(|&(stale, _, s)| s == Status::Indexing || stale == 0),
+            "live with a rollup stale: {observed:?}"
+        );
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
     /// Runs `ingest`'s real loop on its own thread over `batches`, with no
     /// other source. Dropping the sender stops it.
     fn run_loop<F: FnMut() + Send + 'static>(
         ingest: Ingest<F>,
         dir: &Path,
         batches: Receiver<Batch>,
+    ) -> (Sender<()>, JoinHandle<()>) {
+        run_loop_with(ingest, dir, batches, never())
+    }
+
+    /// [`run_loop`] with registry polls from `registry`.
+    fn run_loop_with<F: FnMut() + Send + 'static>(
+        ingest: Ingest<F>,
+        dir: &Path,
+        batches: Receiver<Batch>,
+        registry: Receiver<RegistryEvent>,
     ) -> (Sender<()>, JoinHandle<()>) {
         let (tailer, _tailed) =
             Tailer::start(dir, Default::default(), TailOptions::default()).expect("tailer");
@@ -1206,7 +1363,7 @@ mod tests {
             poller: None,
             receiver: None,
             batches,
-            registry: never(),
+            registry,
             hooks: never(),
             refresh,
             fetched: never(),
@@ -1965,11 +2122,16 @@ mod tests {
             ingest_in(dir, None, || {})
         });
         let now = Instant::now();
-        a.discover(now);
+        let pass = |ingest: &mut Ingest<_>| {
+            ingest.discover(now);
+            let scan = ingest.discovery.scanning.clone().expect("a pass runs");
+            ingest.discovered(Some(scan.recv().expect("the pass ends")));
+        };
+        pass(&mut a);
         let read = a.discovery.scanner.bytes_read();
         assert!(read > 0, "a first pass reads the transcript");
-        b.discover(now);
-        a.discover(now);
+        pass(&mut b);
+        pass(&mut a);
         assert_eq!(a.discovery.scanner.bytes_read(), read, "nothing changed");
         let dirs = [a.root.clone(), b.root.clone()];
         drop((a, b));

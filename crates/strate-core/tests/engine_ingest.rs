@@ -203,6 +203,64 @@ fn a_subagent_dispatched_after_catch_up_gets_its_edge() {
     engine.stop();
 }
 
+/// A discovery pass reads every transcript, seconds of work on a large
+/// config dir; registry polls keep landing while one runs (#227). A meta
+/// that is a named pipe holds the pass open for as long as the test needs.
+#[cfg(unix)]
+#[test]
+fn registry_polls_are_applied_while_a_discovery_pass_runs() {
+    let temp = Temp::new("slow-discovery");
+    temp.write("s-alpha.jsonl", &session_lines());
+    // An empty transcript: only discovery reads its meta.
+    let pipe = temp
+        .write("s-alpha/subagents/agent-a1.jsonl", "")
+        .with_file_name("agent-a1.meta.json");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.expect("mkfifo").success());
+
+    // Each run lists s-alpha under a new name.
+    let runs = Arc::new(AtomicUsize::new(0));
+    let polled = runs.clone();
+    let runner: Runner = Box::new(move || {
+        let n = polled.fetch_add(1, Ordering::SeqCst);
+        Ok(format!(
+            r#"[{{"pid":4101,"cwd":"/work/alpha","kind":"interactive","startedAt":1791000000000,
+                "sessionId":"s-alpha","name":"poll-{n}","status":"busy"}}]"#
+        )
+        .into_bytes())
+    });
+    let (_changes, on_change) = counter();
+    let engine = Engine::start(temp.config(Some(runner), None), on_change).expect("start");
+
+    // Opening a pipe to write waits for its reader: the pass is in the meta.
+    let (opened, pass) = std::sync::mpsc::channel();
+    thread::spawn(move || opened.send(OpenOptions::new().write(true).open(pipe)));
+    let mut meta = pass
+        .recv_timeout(PATIENCE)
+        .expect("a discovery pass reads the meta")
+        .expect("pipe");
+
+    let reader = Store::open_reader(temp.db()).expect("reader");
+    let listed = runs.load(Ordering::SeqCst);
+    wait_for("a poll run during the pass", || {
+        let name: String = reader
+            .query_row("SELECT name FROM registry", [], |r| r.get(0))
+            .expect("row");
+        name["poll-".len()..].parse::<usize>().expect("run") > listed
+    });
+
+    meta.write_all(br#"{"agentType":"implementer","toolUseId":"toolu_1"}"#)
+        .expect("meta");
+    drop(meta);
+    wait_for("the pass's edge", || {
+        reader
+            .query_row("SELECT count(*) FROM edges", [], |r| r.get::<_, i64>(0))
+            .expect("edges")
+            == 1
+    });
+    engine.stop();
+}
+
 #[test]
 fn a_restart_reads_no_indexed_bytes() {
     let temp = Temp::new("restart");
