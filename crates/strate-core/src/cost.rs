@@ -463,6 +463,8 @@ mod tests {
     fn context_pct_divides_by_the_model_window_and_never_guesses() {
         assert_eq!(context_window("claude-fable-5-2"), Some(1_000_000));
         assert_eq!(context_window("claude-opus-5-5"), Some(1_000_000));
+        assert_eq!(context_window("claude-opus-5-6"), Some(1_000_000));
+        assert_eq!(context_window("claude-sonnet-5-6"), Some(1_000_000));
         assert_eq!(context_window("claude-haiku-5-5"), Some(1_000_000));
         assert_eq!(context_window("claude-haiku-5-5-20261001"), Some(1_000_000));
         assert_eq!(context_window("claude-haiku-4-5-20251001"), Some(200_000));
@@ -505,7 +507,7 @@ mod tests {
     #[test]
     fn the_windows_table_carries_its_verification() {
         let table: Value = serde_json::from_str(WINDOWS_JSON).expect("json");
-        assert_eq!(table["verified"], "2026-11-16");
+        assert_eq!(table["verified"], "2026-12-22");
         let source = table["source"].as_str().expect("a source");
         assert!(source.contains("max_input_tokens"), "{source}");
         assert!(
