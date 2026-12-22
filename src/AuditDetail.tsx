@@ -1,10 +1,12 @@
 // The Audit row detail (#27 U2): the per-day timeline of the selected row, docked at the bottom.
 // It reads only while mounted, and not while Audit is hidden.
-import { Alert, AlertDescription, Button, DayTimeline, EmptyState } from '@crawfordyoung/ui'
+import { Alert, AlertDescription, DayTimeline } from '@crawfordyoung/ui'
 import { X } from 'lucide-react'
 import { useId } from 'react'
 import type { AuditFilter, AuditPath } from './api'
 import { shortDay } from './audit'
+import { IconButton } from './IconButton'
+import { LoadingState } from './States'
 import { useTimeline } from './useTimeline'
 
 // Legend order, which also sets each kind's colour. The agent spans are non-idle subagent time,
@@ -41,16 +43,14 @@ export function AuditDetail({ filter, path, label, active, version, onClose }: A
         <p className="flex-1 truncate text-xs text-muted-foreground">
           Active, waiting and subagent time (non-idle) per day.
         </p>
-        <Button variant="ghost" size="icon" aria-label="Close row detail" onClick={onClose}>
-          <X aria-hidden className="size-4" />
-        </Button>
+        <IconButton label="Close row detail" icon={X} onClick={onClose} />
       </header>
       {/* A stop of its own, so the keyboard can scroll the timeline; the heading names it. */}
       <div
         role="region"
         aria-labelledby={headingId}
         tabIndex={0}
-        className="relative min-h-0 flex-1 overflow-auto p-4"
+        className="relative min-h-0 flex-1 overflow-auto p-4 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       >
         {error !== null && (
           <Alert variant="destructive">
@@ -58,7 +58,7 @@ export function AuditDetail({ filter, path, label, active, version, onClose }: A
           </Alert>
         )}
         {days === null ? (
-          error === null && <EmptyState message="Loading…" />
+          error === null && <LoadingState message="Loading timeline…" />
         ) : (
           <DayTimeline
             days={days}

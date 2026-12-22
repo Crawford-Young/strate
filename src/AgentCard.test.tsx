@@ -221,6 +221,21 @@ describe('AgentCard chips row', () => {
 })
 
 describe('AgentCard effects', () => {
+  it('colours the state label with the text tone tokens', () => {
+    const tones = {
+      working: 'text-success-text',
+      needs_you: 'text-warning-text',
+      idle: 'text-muted-foreground',
+      done: 'text-muted-foreground',
+    } as const
+    for (const state of Object.keys(tones) as (keyof typeof tones)[]) {
+      const { unmount } = render(<AgentCard agent={agent({ state })} selected={false} />)
+      const cost = screen.getByRole('button').querySelector('[data-slot="cost"]') as HTMLElement
+      expect(cost.parentElement).toHaveClass(tones[state])
+      unmount()
+    }
+  })
+
   it('breathes the dot of a working agent only', () => {
     const { rerender } = render(<AgentCard agent={agent({ state: 'working' })} selected={false} />)
     expect(dot(screen.getByRole('button'))).toHaveClass('agent-dot-breathe')

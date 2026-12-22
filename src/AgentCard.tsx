@@ -22,8 +22,8 @@ export function splitPath(path: string): { head: string; leaf: string } {
 }
 
 const STATE_TEXT: Record<AgentState, string> = {
-  working: 'text-success',
-  needs_you: 'text-warning',
+  working: 'text-success-text',
+  needs_you: 'text-warning-text',
   idle: 'text-muted-foreground',
   done: 'text-muted-foreground',
 }

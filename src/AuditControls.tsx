@@ -1,7 +1,7 @@
 // The Audit view's only bar: `title` at its left start, then date range, the repo chips and
 // the $ / hours toggle (the chart and breakdown columns), with `actions` at its right end
-// (Refresh GitHub, Export CSV and "‹ Live", #27 U2). Its box matches the live header's, so
-// "‹ Live" lands where Audit was.
+// (Refresh GitHub, Export CSV and "Back to live", #27 U2). Its box matches the live header's, so
+// "Back to live" lands where "Open audit" was.
 import { DateRangePicker, FilterChip, ToggleGroup, ToggleGroupItem } from '@crawfordyoung/ui'
 import type { ReactNode } from 'react'
 import { localDay, parseDay, UNLINKED, type Measure } from './audit'

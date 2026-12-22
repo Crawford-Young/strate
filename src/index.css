@@ -5,8 +5,15 @@
 
 @import '@crawfordyoung/ui/styles.css';
 
+/* Geist, bundled: the CSP allows no font CDN. */
+@import '@fontsource-variable/geist';
+@import '@fontsource-variable/geist-mono';
+
 :root {
   color-scheme: dark;
+  /* Over the library's system-font defaults (its styles.css). */
+  --font-sans: 'Geist Variable', system-ui, sans-serif;
+  --font-mono: 'Geist Mono Variable', ui-monospace, monospace;
 }
 
 /* The app shell fills the window and its panels scroll; the page itself never does, whatever
