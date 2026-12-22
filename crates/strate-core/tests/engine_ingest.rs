@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rusqlite::OptionalExtension;
 use strate_core::engine::{Config, Engine, Status};
 use strate_core::github;
 use strate_core::hooks::HookOptions;
@@ -234,6 +233,8 @@ fn pass_in(pipe: PathBuf) -> std::fs::File {
 #[cfg(unix)]
 #[test]
 fn registry_polls_are_applied_while_a_discovery_pass_runs() {
+    use rusqlite::OptionalExtension;
+
     let temp = Temp::new("slow-discovery");
     let pipe = held_meta(&temp);
 
