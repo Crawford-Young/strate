@@ -45,6 +45,7 @@ import {
   type Viewport,
 } from './framing'
 import { NODE_HEIGHT, NODE_WIDTH, drawnEdges, type Point, type Positions } from './graphLayout'
+import { COVERED_RING } from './focus'
 import { useClock } from './hooks'
 import { IconButton } from './IconButton'
 import { IconEmptyState, LoadingState } from './States'
@@ -89,8 +90,8 @@ export function Canvas({
   return (
     <TabsContent
       value={String(active.id)}
-      // Inset: the canvas clips a ring outside it.
-      className="mt-0 h-full focus-visible:ring-inset focus-visible:ring-offset-0"
+      // The library's own ring is outside the panel, where the canvas clips it.
+      className={`mt-0 h-full focus-visible:ring-0 focus-visible:ring-offset-0 ${COVERED_RING}`}
     >
       <SessionHeader ws={active} graph={graph ?? null} firstSeen={firstSeen} />
       {graph === null && (
@@ -533,24 +534,27 @@ function seenAt(firstSeen: Map<string, FirstSeen>, graph: LiveGraph | null): num
 
 /**
  * The tab's name and the one line over the canvas, on a scrim so nodes panned under it stay out of
- * the text. It ends short of the zoom buttons (`right-24`) and cuts what doesn't fit.
+ * the text. The outer box ends short of the zoom buttons (`right-24`); the inner one is as wide as
+ * its text, up to that, and cuts what doesn't fit.
  */
 function SessionHeader({ ws, graph, firstSeen }: SessionHeaderProps) {
   return (
-    <div className="pointer-events-none absolute left-2 right-24 top-2.5 z-10 flex w-fit flex-col gap-0.5 rounded-md bg-background/70 px-2 py-1 backdrop-blur-sm">
-      <h2 className="truncate font-mono text-sm font-semibold">{ws.name}</h2>
-      {ws.cloud ? (
-        <CloudText ws={ws} graph={graph} />
-      ) : (
-        // A reread with no new run time (a store change elsewhere) or a return from another tab
-        // keeps the count going; a new run time starts it again.
-        <SessionText
-          key={`${graph?.sessionId}:${graph?.runMs}`}
-          ws={ws}
-          graph={graph}
-          firstSeen={firstSeen}
-        />
-      )}
+    <div className="pointer-events-none absolute left-2 right-24 top-2.5 z-10 flex">
+      <div className="flex min-w-0 flex-col gap-0.5 rounded-md bg-background/70 px-2 py-1 backdrop-blur-sm">
+        <h2 className="truncate font-mono text-sm font-semibold">{ws.name}</h2>
+        {ws.cloud ? (
+          <CloudText ws={ws} graph={graph} />
+        ) : (
+          // A reread with no new run time (a store change elsewhere) or a return from another tab
+          // keeps the count going; a new run time starts it again.
+          <SessionText
+            key={`${graph?.sessionId}:${graph?.runMs}`}
+            ws={ws}
+            graph={graph}
+            firstSeen={firstSeen}
+          />
+        )}
+      </div>
     </div>
   )
 }

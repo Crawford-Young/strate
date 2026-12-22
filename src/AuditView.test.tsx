@@ -930,7 +930,9 @@ describe('keyboard focus', () => {
   it('rings each place focus is sent to, and the scrolling timeline', async () => {
     await show()
     expect(screen.getByRole('heading', { level: 1, name: 'Audit' })).toHaveClass(...RING)
-    expect(region('Breakdown')).toHaveClass(...RING)
+    // On top, since the table's sticky column would cover a ring of its own.
+    const over = RING.map((c) => c.replace('visible:', 'visible:after:'))
+    expect(region('Breakdown')).toHaveClass('relative', ...over)
     fireEvent.click(rowButton('acme/web'))
     const detail = screen.getByRole('complementary', { name: 'Row detail' })
     expect(await within(detail).findByRole('region', { name: 'acme/web' })).toHaveClass(...RING)

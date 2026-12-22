@@ -20,6 +20,7 @@ import { Canvas, agentName } from './Canvas'
 import { CloudConsole } from './CloudConsole'
 import { AgentTranscript } from './Console'
 import { Header } from './Header'
+import { COVERED_RING } from './focus'
 import { useLoad, useStoreVersion } from './hooks'
 import { IconButton } from './IconButton'
 import { MIN_SIZE, type Layout } from './layout'
@@ -185,7 +186,7 @@ export function LiveShell({ hidden, auditButtonRef, onOpenAudit }: LiveShellProp
           <main
             ref={canvasRef}
             tabIndex={-1}
-            className="relative h-full overflow-hidden bg-background outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            className={`relative h-full overflow-hidden bg-background outline-none ${COVERED_RING}`}
           >
             <Canvas
               error={error}

@@ -181,7 +181,9 @@ function WaitRow({ row, onGoToTab }: { row: Row; onGoToTab: (id: number) => void
             <>
               {age}
               {/* Looks like the other rows' buttons; the row around it is the real one. */}
-              <span className={buttonVariants({ variant: 'link', size: 'xs', className: 'ml-1' })}>
+              <span
+                className={buttonVariants({ variant: 'link', size: 'xs', className: '-mr-1 ml-1' })}
+              >
                 {copyLabel(action.label)}
               </span>
             </>

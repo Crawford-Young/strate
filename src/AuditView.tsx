@@ -29,6 +29,7 @@ import { AuditControls, PRESET_DAYS, type Controls } from './AuditControls'
 import { AuditDetail } from './AuditDetail'
 import { AuditTable } from './AuditTable'
 import { toCsv } from './csv'
+import { COVERED_RING } from './focus'
 import { money } from './format'
 import { PerformanceView, Section } from './PerformanceView'
 import { LoadingState } from './States'
@@ -228,7 +229,7 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
                     ref={breakdownRef}
                     aria-label="Breakdown"
                     tabIndex={-1}
-                    className="rounded outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                    className={`relative outline-none ${COVERED_RING}`}
                   >
                     <AuditTable
                       root={main.audit.root}

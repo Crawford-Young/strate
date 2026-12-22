@@ -1183,8 +1183,10 @@ describe('keyboard focus', () => {
   it('rings the canvas and the tabs inside their own box, which would clip an outer ring', async () => {
     render(<App />)
     expect(await screen.findByRole('tab', { name: /strate-17/ })).toHaveClass(...RING)
-    expect(screen.getByRole('main')).toHaveClass(...RING)
-    expect(screen.getByRole('tabpanel')).toHaveClass(...RING)
+    // On top, since the opaque canvas inside them would cover a ring of their own.
+    const over = RING.map((c) => c.replace('visible:', 'visible:after:'))
+    for (const role of ['main', 'tabpanel'])
+      expect(screen.getByRole(role)).toHaveClass('focus-visible:after:z-20', ...over)
   })
 })
 

@@ -259,7 +259,9 @@ describe('session header', () => {
     await screen.findByTestId('flow')
     const name = screen.getByRole('heading', { name: 'ws-1' })
     const header = name.parentElement as HTMLElement
-    expect(header).toHaveClass('absolute', 'right-24', 'w-fit')
+    expect(header.parentElement).toHaveClass('absolute', 'right-24', 'flex')
+    // Without it the uncut text's width is the least the box takes, and it runs under the buttons.
+    expect(header).toHaveClass('min-w-0')
     expect(header.className).toMatch(/(^| )bg-background\/\d+( |$)/)
     expect(name).toHaveClass('truncate')
     expect(within(header).getByText(/this session/)).toHaveClass('truncate')
