@@ -24,7 +24,7 @@ pub use github::{GhRepo, gh_issues, gh_repos, gh_reverts};
 
 use std::cell::RefCell;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
@@ -174,9 +174,19 @@ impl Store {
         Ok(n)
     }
 
+    /// [`Store::roll_up`] in slices: starts no session's recompute once
+    /// `budget` is spent, but always does one; returns whether any due
+    /// session is left (#227).
+    pub(crate) fn roll_up_for(&mut self, budget: Duration) -> Result<bool> {
+        let tx = self.transaction()?;
+        let (_, more) = tx.roll_up_for(budget)?;
+        tx.commit()?;
+        Ok(more)
+    }
+
     /// Backs a session's first failed rollup off for `first` instead of 1 s.
     #[cfg(test)]
-    pub(crate) fn set_retry_after(&mut self, first: std::time::Duration) {
+    pub(crate) fn set_retry_after(&mut self, first: Duration) {
         self.retries = RefCell::new(account::Retries::new(first));
     }
 
@@ -267,7 +277,13 @@ impl Ingest<'_> {
 
     /// Recomputes the stale sessions that are due ([`Store::roll_up`]).
     fn roll_up(&self) -> Result<usize> {
-        account::roll_up_stale(&self.tx, &mut self.retries.borrow_mut(), Instant::now())
+        self.roll_up_for(Duration::MAX).map(|(done, _)| done)
+    }
+
+    /// [`Self::roll_up`] within `budget` ([`Store::roll_up_for`]).
+    fn roll_up_for(&self, budget: Duration) -> Result<(usize, bool)> {
+        let mut retries = self.retries.borrow_mut();
+        account::roll_up_stale(&self.tx, &mut retries, Instant::now(), budget)
     }
 
     /// Writes a discovery graph into this transaction.
@@ -300,7 +316,6 @@ mod tests {
     use super::*;
     use crate::tail::{TailEvent, test_dir};
     use std::sync::Arc;
-    use std::time::Duration;
 
     /// The first wait in the retry tests: long enough that only a roll-up
     /// at a chosen `now` can outwait it.
@@ -362,7 +377,8 @@ mod tests {
         /// [`Store::roll_up`] as if at `now`.
         fn roll_up_at(&mut self, now: Instant) -> Result<usize> {
             let tx = self.store.transaction()?;
-            let n = account::roll_up_stale(&tx.tx, &mut tx.retries.borrow_mut(), now)?;
+            let retries = &mut tx.retries.borrow_mut();
+            let (n, _) = account::roll_up_stale(&tx.tx, retries, now, Duration::MAX)?;
             tx.commit()?;
             Ok(n)
         }
