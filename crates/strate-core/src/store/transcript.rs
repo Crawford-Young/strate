@@ -20,7 +20,8 @@
 //!   one `/name args` entry, whatever its args quote). Every
 //!   `<system-reminder>` and `<side-sessions-event>` block is stripped first
 //!   (a block's open tag starts a line; a mention mid-sentence is text, see
-//!   `without_blocks`); a record with nothing left is none.
+//!   `without_blocks`); a record with nothing left, or only one
+//!   `<side-sessions-event>` tag, is none.
 //! - A `user` record of origin `peer` (#138; every real one is `isMeta`) is
 //!   a message from another session or a teammate: it gives only its
 //!   teammate-message and cross-session-message blocks, each with its
@@ -331,7 +332,9 @@ impl Transcript {
             }
         } else if !trimmed.is_empty()
             // A lone event tag, which has no close to strip it by.
-            && !(trimmed.starts_with("<side-sessions-event") && trimmed.ends_with('>'))
+            && !trimmed
+                .strip_prefix("<side-sessions-event")
+                .is_some_and(|rest| open_end(rest).is_some_and(|end| end + 1 == rest.len()))
             && !trimmed.starts_with("<command-")
             && !trimmed.starts_with("<local-command-")
         {
@@ -407,8 +410,8 @@ fn prompt_text(content: &Value) -> String {
             .collect(),
     };
     without_blocks(
-        &without_blocks(&texts.join("\n"), "system-reminder"),
-        "side-sessions-event",
+        &texts.join("\n"),
+        &["system-reminder", "side-sessions-event"],
     )
 }
 
@@ -598,33 +601,45 @@ fn tag_blocks(text: &str, around: bool) -> Option<Vec<(Option<String>, String)>>
     any.then_some(out)
 }
 
-/// `text` without its `<tag ...>…</tag>` blocks. An open tag opens one only
-/// where it starts a line (whitespace and removed blocks aside), so a mention
-/// mid-sentence is text. Each closing tag ends the nearest open one before
-/// it, so balanced nesting goes whole and an earlier, repeated open tag stays
-/// as text, as does any tag left unpaired (#234).
-fn without_blocks(text: &str, tag: &str) -> String {
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
+/// `text` without its `<tag ...>…</tag>` blocks of any of `tags`, in one
+/// pass. An open tag opens one only where it starts a line (whitespace and
+/// removed blocks aside), so a mention mid-sentence is text. Each closing tag
+/// ends the nearest open one of its name before it, so balanced nesting goes
+/// whole and an earlier, repeated open tag stays as text, as does any tag
+/// left unpaired outside a block (#234).
+fn without_blocks(text: &str, tags: &[&str]) -> String {
+    let tags: Vec<(String, String)> = tags
+        .iter()
+        .map(|tag| (format!("<{tag}"), format!("</{tag}>")))
+        .collect();
     let mut out = text.to_string();
-    let mut opens = Vec::new();
+    // Each unpaired open tag: where it starts and which tag it is.
+    let mut opens: Vec<(usize, usize)> = Vec::new();
     let mut from = 0;
     while let Some(at) = out[from..].find('<').map(|i| i + from) {
         from = at + 1;
-        if out[at..].starts_with(&close) {
-            if let Some(start) = opens.pop() {
-                out.replace_range(start..at + close.len(), "");
-                from = start;
+        for (tag, (open, close)) in tags.iter().enumerate() {
+            if out[at..].starts_with(close.as_str()) {
+                if let Some(i) = opens.iter().rposition(|&(_, t)| t == tag) {
+                    let start = opens[i].0;
+                    // Any open after it is inside the block.
+                    opens.truncate(i);
+                    out.replace_range(start..at + close.len(), "");
+                    from = start;
+                }
+                break;
             }
-        } else if let Some(after) = out[at..].strip_prefix(&open) {
-            let named = after.starts_with(|c: char| c == '>' || c.is_whitespace());
-            let line = out[..at].rfind('\n').map_or(0, |i| i + 1);
-            if named
-                && out[line..at].trim().is_empty()
-                && let Some(end) = open_end(after)
-            {
-                opens.push(at);
-                from = at + open.len() + end + 1;
+            if let Some(after) = out[at..].strip_prefix(open.as_str()) {
+                let named = after.starts_with(|c: char| c == '>' || c.is_whitespace());
+                let before = out[..at].trim_end_matches(|c: char| c != '\n' && c.is_whitespace());
+                if named
+                    && (before.is_empty() || before.ends_with('\n'))
+                    && let Some(end) = open_end(after)
+                {
+                    opens.push((at, tag));
+                    from = at + open.len() + end + 1;
+                }
+                break;
             }
         }
     }
@@ -1334,6 +1349,35 @@ mod tests {
         let lone = "<side-sessions-event kind=\"x\" />";
         let got = entries(&[user(1, json!(lone)), from(2, "human", json!(lone))]);
         assert_eq!(got, []);
+    }
+
+    #[test]
+    fn a_removed_block_of_either_tag_leaves_the_line_start() {
+        let event = "<side-sessions-event kind=\"x\">E</side-sessions-event>";
+        let reminder = "<system-reminder>R</system-reminder>";
+        // An unpaired tag inside a removed block of the other tag goes with it.
+        let inner = "<system-reminder>\n<side-sessions-event>\n</system-reminder>";
+        let got = entries(&[
+            user(1, json!(format!("{event}{reminder}\nLorem."))),
+            user(2, json!(format!("{reminder}{event}\nIpsum."))),
+            user(3, json!(format!("{inner}\nDolor </side-sessions-event>"))),
+        ]);
+        assert_eq!(
+            got,
+            [
+                said(1, "Lorem."),
+                said(2, "Ipsum."),
+                said(3, "Dolor </side-sessions-event>"),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_whole_side_sessions_tag_is_dropped() {
+        let prose = "<side-sessions-event> wraps Vec<T>";
+        let cut = "<side-sessions-event";
+        let got = entries(&[user(1, json!(prose)), user(2, json!(cut))]);
+        assert_eq!(got, [said(1, prose), said(2, cut)]);
     }
 
     #[test]
