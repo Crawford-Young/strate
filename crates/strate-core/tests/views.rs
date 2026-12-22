@@ -451,7 +451,8 @@ fn stale_and_finished_registry_entries_are_not_live() {
 }
 
 /// A session the registry lists has its tab before any of its transcript is
-/// ingested, and the same tab after (#227).
+/// ingested (#227). Ingesting a session that is no `/clear` link leaves its
+/// tab as it was.
 #[test]
 fn a_listed_session_has_its_tab_before_its_transcript_is_ingested() {
     let temp = Temp::new("listed-first");
@@ -511,7 +512,7 @@ fn a_listed_session_has_its_tab_before_its_transcript_is_ingested() {
             &[prompt("u1", "2026-10-08T10:00:00.000Z")],
         ))
         .expect("transcript");
-    assert_eq!(tabs(), before, "ingest fills the same tabs");
+    assert_eq!(tabs(), before, "no /clear, so the same tabs");
 }
 
 #[test]

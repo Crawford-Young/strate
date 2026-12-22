@@ -119,7 +119,9 @@ impl Config {
 pub enum Status {
     /// The initial scan, or the rollups it left, are still running.
     Indexing,
-    /// Caught up and rolled up; changes arrive as they happen.
+    /// Caught up and rolled up; changes arrive as they happen. The first
+    /// discovery pass starts here, so its dispatch and teammate edges come
+    /// with a later change.
     Live,
 }
 
@@ -132,8 +134,10 @@ pub struct Progress {
 }
 
 impl Progress {
-    /// [`Status::Live`] once the initial scan has caught up, else
-    /// [`Status::Indexing`]. It never goes back to indexing in this run.
+    /// [`Status::Live`] once the initial scan has caught up and its rollups
+    /// ran, which can be before the first discovery pass's edges are stored;
+    /// else [`Status::Indexing`]. It never goes back to indexing in this
+    /// run.
     pub fn status(&self) -> Status {
         if self.live.load(Ordering::Acquire) {
             Status::Live
@@ -148,8 +152,8 @@ impl Progress {
     }
 }
 
-/// A running engine. Dropping it stops everything, as [`Engine::stop`]
-/// does.
+/// A running engine. Dropping it stops it as [`Engine::stop`] does, which
+/// leaves a discovery pass still reading to end on its own.
 pub struct Engine {
     stop: Option<Sender<()>>,
     worker: Option<JoinHandle<()>>,

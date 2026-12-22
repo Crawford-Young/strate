@@ -19,10 +19,10 @@
 //! hook's (#84).
 //!
 //! A tab ([`Workstream`]) is one `/clear` chain: the sessions of one
-//! process root that the registry lists as running or that have
-//! orchestrator records, its links: a live session has its tab before its
-//! transcript is ingested (#227). Its id is its first
-//! link's orchestrator's row id (any link's orchestrator id reads as the
+//! process root with orchestrator records or a registry row not gone (a
+//! blocked background session's too, which is not live), its links. So a
+//! listed session has its tab before its transcript is ingested (#227).
+//! Its id is its first link's orchestrator's row id (any link's orchestrator id reads as the
 //! tab in [`live_graph`]), and it draws one link: a live one first, then
 //! the latest start. It is named by that link's orchestrator: its effective
 //! charge's key (the `agent_charges` rule), else its name, its registry
@@ -391,9 +391,12 @@ impl Tabs {
 }
 
 /// [`tabs`]' query: each session with orchestrator records or a registry
-/// row not gone, by process root (else its own id), in start order. The
-/// registry half draws a live session whose transcript is still waiting for
-/// ingest (#227); once its process goes, only its records keep it.
+/// row not gone (running or blocked), by process root (else its own id), in
+/// start order. The registry half gives a listed session its tab while its
+/// transcript still waits for ingest (#227); once its row is gone, only its
+/// records keep it. Ingest is what fills the process root and the start, so
+/// a `/clear` chain's first link, and with it the tab's id, can change
+/// while indexing.
 const LINKS_SQL: &str = "SELECT ifnull(s.process_root, s.session_id), s.session_id, s.started_at,
          a.id
      FROM sessions AS s JOIN agents AS a ON a.session_id = s.session_id AND a.agent_id IS NULL
