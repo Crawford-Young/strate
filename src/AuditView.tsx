@@ -1,9 +1,10 @@
 // The full-screen Audit view (#27): one bar (the "Audit" heading, the controls, Refresh GitHub,
-// Export CSV and "Back to live"), the performance sections (#51), then Spend: a daily chart stacked by
+// Export CSV and "Back to live"), then two tabs. Spend holds the KPI tiles, a daily chart stacked by
 // the tree's top rows, the tree table with its breakdown columns (#54) and, docked below, the
-// selected row's timeline. One read serves the chart and the tree. It stays mounted while
-// hidden, like LiveShell, reads nothing then, and takes focus each time it is shown. It reads when
-// shown, when a control changes and after Refresh GitHub, never on a store change or a timer.
+// selected row's timeline; Performance holds the performance sections (#51). One read serves the
+// chart and the tree. It stays mounted while hidden, like LiveShell, reads nothing then, and
+// takes focus each time it is shown. It reads when shown, when a control changes and after
+// Refresh GitHub, never on a store change or a timer.
 import {
   Alert,
   AlertDescription,
@@ -12,6 +13,10 @@ import {
   ResizablePanel,
   ResizablePanelGroup,
   StackedBarChart,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
 } from '@crawfordyoung/ui'
 import { ChevronLeft } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -31,7 +36,7 @@ import { AuditTable } from './AuditTable'
 import { toCsv } from './csv'
 import { COVERED_RING } from './focus'
 import { money } from './format'
-import { PerformanceView, Section } from './PerformanceView'
+import { KpiTiles, PerformanceView } from './PerformanceView'
 import { LoadingState } from './States'
 import { useAudit } from './useAudit'
 import { usePerformance } from './usePerformance'
@@ -40,6 +45,11 @@ interface AuditViewProps {
   hidden: boolean
   onBack: () => void
 }
+
+type Tab = 'spend' | 'performance'
+
+// The library's offset ring, drawn inside the tab's box, as on the live view's tabs.
+const TAB_RING = 'focus-visible:ring-inset focus-visible:ring-offset-0'
 
 const START: Controls = {
   range: '7d',
@@ -76,6 +86,7 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
   }
 
   const [controls, setControls] = useState(START)
+  const [tab, setTab] = useState<Tab>('spend')
   // The selected row, for the row detail.
   const [selected, setSelected] = useState<{ path: AuditPath; label: string } | null>(null)
   // Stable, so the memoized table skips rerenders that change none of its props.
@@ -206,47 +217,78 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
                 {main.audit.githubErrors.length > 0 && (
                   <GithubBanner errors={main.audit.githubErrors} />
                 )}
-                {perf.performance && (
-                  <PerformanceView headline={main.audit.headline} performance={perf.performance} />
-                )}
-                <Section title="Spend" sub="Where the $ and time went.">
-                  {chart && (
-                    <section aria-label="Per day" className="space-y-2">
-                      <h3 className="text-xs font-medium text-muted-foreground">
-                        {controls.measure === 'usd' ? '$' : 'Agent-hours'} per day, stacked by repo
-                      </h3>
-                      <StackedBarChart
-                        data={chart.data}
-                        series={chart.series}
-                        xKey="day"
-                        xLabel="Day"
-                        xFormat={shortDay}
-                        format={controls.measure === 'usd' ? money : hoursLabel}
+                <Tabs value={tab} onValueChange={(t) => setTab(t as Tab)}>
+                  <TabsList>
+                    <TabsTrigger value="spend" className={TAB_RING}>
+                      Spend
+                    </TabsTrigger>
+                    <TabsTrigger value="performance" className={TAB_RING}>
+                      Performance
+                    </TabsTrigger>
+                  </TabsList>
+                  {/* Both stay mounted, so a table keeps its expanded rows and its sort. */}
+                  <TabsContent
+                    value="spend"
+                    forceMount
+                    hidden={tab !== 'spend'}
+                    className="space-y-3"
+                  >
+                    {perf.performance && (
+                      <KpiTiles headline={main.audit.headline} outcome={perf.performance.outcome} />
+                    )}
+                    {chart && (
+                      <section aria-label="Per day" className="space-y-2">
+                        <h3 className="text-xs font-medium text-muted-foreground">
+                          {controls.measure === 'usd' ? '$' : 'Agent-hours'} per day, stacked by
+                          repo
+                        </h3>
+                        <StackedBarChart
+                          data={chart.data}
+                          series={chart.series}
+                          xKey="day"
+                          xLabel="Day"
+                          xFormat={shortDay}
+                          format={controls.measure === 'usd' ? money : hoursLabel}
+                        />
+                      </section>
+                    )}
+                    <section
+                      ref={breakdownRef}
+                      aria-label="Breakdown"
+                      tabIndex={-1}
+                      className={`relative outline-none ${COVERED_RING}`}
+                    >
+                      <AuditTable
+                        root={main.audit.root}
+                        days={range}
+                        measure={controls.measure}
+                        selected={shown?.path ?? null}
+                        onSelect={select}
+                        // The tree on screen may be the last filter's while this one is read.
+                        disabled={main.pending}
                       />
                     </section>
-                  )}
-                  <section
-                    ref={breakdownRef}
-                    aria-label="Breakdown"
-                    tabIndex={-1}
-                    className={`relative outline-none ${COVERED_RING}`}
+                  </TabsContent>
+                  <TabsContent
+                    value="performance"
+                    forceMount
+                    hidden={tab !== 'performance'}
+                    className="space-y-4"
                   >
-                    <AuditTable
-                      root={main.audit.root}
-                      days={range}
-                      measure={controls.measure}
-                      selected={shown?.path ?? null}
-                      onSelect={select}
-                      // The tree on screen may be the last filter's while this one is read.
-                      disabled={main.pending}
-                    />
-                  </section>
-                </Section>
+                    {perf.performance && (
+                      <PerformanceView
+                        headline={main.audit.headline}
+                        performance={perf.performance}
+                      />
+                    )}
+                  </TabsContent>
+                </Tabs>
               </>
             )}
           </main>
         </ResizablePanel>
-        {shown && (
+        {/* On Spend only, where its row is: closing it hands focus back there. */}
+        {tab === 'spend' && shown && (
           <>
             <ResizableHandle />
             <ResizablePanel id="audit-detail" defaultSize="38%" minSize="15%" className="relative">

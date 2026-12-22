@@ -1,8 +1,18 @@
-// The Audit view's only bar: `title` at its left start, then date range, the repo chips and
-// the $ / hours toggle (the chart and breakdown columns), with `actions` at its right end
-// (Refresh GitHub, Export CSV and "Back to live", #27 U2). Its box matches the live header's, so
-// "Back to live" lands where "Open audit" was.
-import { DateRangePicker, FilterChip, ToggleGroup, ToggleGroupItem } from '@crawfordyoung/ui'
+// The Audit view's only bar, one row: `title` at its left start, then date range, the repo chips
+// in a popover and the $ / hours toggle (the chart and breakdown columns), with `actions` at its
+// right end (Refresh GitHub, Export CSV and "Back to live", #27 U2). Its box matches the live
+// header's, so "Back to live" lands where "Open audit" was.
+import {
+  Button,
+  DateRangePicker,
+  FilterChip,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+  ToggleGroup,
+  ToggleGroupItem,
+} from '@crawfordyoung/ui'
+import { ChevronDown } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { localDay, parseDay, UNLINKED, type Measure } from './audit'
 
@@ -41,8 +51,12 @@ export function AuditControls({
   title,
   actions,
 }: AuditControlsProps) {
+  const isFiltered = value.repos.length > 0
+  // The picked repos, or all of them when none is; 0 until the first rollup lists them.
+  const shown = isFiltered ? value.repos.length : repos.length
   return (
-    <header className="flex min-h-12 flex-none flex-wrap items-center gap-3 border-b border-border bg-surface px-3 py-2">
+    // One row at any width: a window too narrow for it scrolls the bar rather than clip Live.
+    <header className="relative flex min-h-12 flex-none items-center gap-3 overflow-x-auto border-b border-border bg-surface px-3 py-2 *:shrink-0">
       {title}
       <ToggleGroup
         type="single"
@@ -74,29 +88,49 @@ export function AuditControls({
           }}
         />
       )}
-      <div role="group" aria-label="Repos" className="flex flex-wrap gap-1.5">
-        <FilterChip
-          label="All repos"
-          isSelected={value.repos.length === 0}
-          // Pressed again it stays: every repo is already in.
-          onClick={() => onChange({ repos: [] })}
-          className="h-7"
-        />
-        {repos.map((r) => (
-          <FilterChip
-            key={r}
-            label={r === UNLINKED ? 'Unlinked' : r}
-            isSelected={value.repos.includes(r)}
-            onClick={() => {
-              const picked = new Set(value.repos)
-              if (picked.has(r)) picked.delete(r)
-              else picked.add(r)
-              onChange({ repos: repos.filter((x) => picked.has(x)) })
-            }}
-            className="h-7"
-          />
-        ))}
-      </div>
+      <Popover>
+        <PopoverTrigger asChild>
+          <Button
+            variant="outline"
+            size="sm"
+            // With the chips out of sight, the border says a filter is on.
+            className={isFiltered ? 'gap-1.5 border-accent' : 'gap-1.5'}
+          >
+            Repos{shown > 0 && ` (${shown})`}
+            <ChevronDown aria-hidden className="size-3.5" />
+          </Button>
+        </PopoverTrigger>
+        <PopoverContent
+          align="start"
+          aria-label="Filter by repo"
+          className="relative max-h-(--radix-popover-content-available-height) w-80 overflow-y-auto p-3"
+        >
+          <div role="group" aria-label="Repos" className="flex flex-wrap gap-1.5">
+            <FilterChip
+              label="All repos"
+              isSelected={!isFiltered}
+              // Pressed again it stays: every repo is already in.
+              onClick={() => onChange({ repos: [] })}
+              className="h-7"
+            />
+            {repos.map((r) => (
+              <FilterChip
+                key={r}
+                label={r === UNLINKED ? 'Unlinked' : r}
+                title={r === UNLINKED ? undefined : r}
+                isSelected={value.repos.includes(r)}
+                onClick={() => {
+                  const picked = new Set(value.repos)
+                  if (picked.has(r)) picked.delete(r)
+                  else picked.add(r)
+                  onChange({ repos: repos.filter((x) => picked.has(x)) })
+                }}
+                className="h-7 max-w-full truncate"
+              />
+            ))}
+          </div>
+        </PopoverContent>
+      </Popover>
       <ToggleGroup
         type="single"
         variant="outline"

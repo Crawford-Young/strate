@@ -29,6 +29,22 @@ import {
 import type { AuditNode, AuditPath, Metrics, NodeKind, Slice } from './api'
 import { duration, money } from './format'
 
+/**
+ * A numeric column, header and cells. Its sort button moves right, keeps the text font, and
+ * right-aligns a label that wraps (a button centres it).
+ */
+export const NUMERIC =
+  'text-right font-mono tabular-nums [&:is(td)]:whitespace-nowrap [&>button]:ml-auto [&>button]:text-right [&>button]:font-sans' as const
+
+/** This table's cells: padding under the library's `p-4`, and one line each, headers too. */
+const COMPACT = 'px-2.5 py-2 whitespace-nowrap'
+
+/**
+ * The selected row's tint. `DataTable` can't mark its rows, so the Name cell carries the state;
+ * the tint is on the cells, since the pinned one is opaque and would cover the row's.
+ */
+const SELECTED_ROW = '[&_tr:has([data-state=selected])>td]:bg-surface-raised'
+
 /** Node kinds read from GitHub: only these can lack GitHub data worth flagging. */
 const FROM_GITHUB = new Set(['epic', 'issue', 'pr'])
 
@@ -65,7 +81,7 @@ const rowId = (n: AuditNode, _index: number, parent?: Row<AuditNode>): string =>
 const tokenTotal = ({ tokens: t }: Metrics) => t.input + t.output + t.cacheRead + t.cacheWrite
 
 /**
- * A sortable column over a node's metrics. Unlinked's sort value is undefined and undefined
+ * A sortable numeric column over a node's metrics. Unlinked's sort value is undefined and undefined
  * sorts last in either direction, which keeps Unlinked last; its cell still shows its value.
  */
 function column(
@@ -78,6 +94,7 @@ function column(
     header,
     accessorFn: (n) => (n.kind === 'unlinked' ? undefined : value(n.metrics, n)),
     sortUndefined: 'last',
+    meta: { className: `${COMPACT} ${NUMERIC}` } satisfies DataTableColumnMeta,
     cell: ({ row }) => cell(row.original.metrics, row.original),
   }
 }
@@ -126,6 +143,7 @@ export const AuditTable = memo(function AuditTable({
         <Legend split={splits.model} />
       </div>
       <DataTable
+        className={SELECTED_ROW}
         columns={columns}
         data={root.children}
         getSubRows={(n) => (n.children.length ? n.children : undefined)}
@@ -194,6 +212,7 @@ const breakdown = (header: string, cell: (n: AuditNode) => ReactNode): ColumnDef
   id: header,
   header,
   enableSorting: false,
+  meta: { className: COMPACT } satisfies DataTableColumnMeta,
   cell: ({ row }) => cell(row.original),
 })
 
@@ -217,22 +236,29 @@ function columnsFor({
     {
       id: 'Name',
       header: 'Name',
-      // Stays in view while the metric columns scroll sideways (#195).
-      meta: { pinned: 'left' } satisfies DataTableColumnMeta,
+      // Stays in view while the metric columns scroll sideways (#195). The library indents nested
+      // rows from 1rem, so the top level starts there too.
+      meta: { pinned: 'left', className: `${COMPACT} pl-4` } satisfies DataTableColumnMeta,
       accessorFn: (n) => (n.kind === 'unlinked' ? undefined : n.label),
       sortUndefined: 'last',
       cell: ({ row }) => {
         const node = row.original
         const path = pathOf(row)
+        const isSelected = samePath(selected, path)
         return (
-          <span className="inline-flex items-center gap-1.5">
+          <span
+            data-state={isSelected ? 'selected' : undefined}
+            className="inline-flex items-center gap-1.5"
+          >
             <button
               type="button"
-              aria-pressed={samePath(selected, path)}
+              aria-pressed={isSelected}
               data-path={JSON.stringify(path)}
               disabled={disabled}
               onClick={() => onSelect(path, node.label)}
-              className="rounded text-left hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-pressed:font-semibold aria-pressed:text-accent"
+              // As wide as the name, so caret, name and badge share a line; past the cap it wraps,
+              // mid-token if need be (window names have no spaces).
+              className="w-max max-w-64 shrink-0 whitespace-normal wrap-anywhere rounded text-left hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-pressed:font-semibold aria-pressed:text-accent"
             >
               {node.label}
             </button>

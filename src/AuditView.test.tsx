@@ -179,9 +179,18 @@ const tableRow = (name: RegExp) => within(region('Breakdown')).getByRole('row', 
 const rowButton = (name: string) => within(region('Breakdown')).getByRole('button', { name })
 const pick = (name: string) => fireEvent.click(screen.getByRole('radio', { name }))
 
+const reposButton = () => screen.getByRole('button', { name: /^Repos \(\d+\)$/ })
+/** The repo chips, in their popover, which this opens when it is closed. */
+const chips = () => {
+  if (reposButton().getAttribute('aria-expanded') === 'false') fireEvent.click(reposButton())
+  return within(screen.getByRole('group', { name: 'Repos' }))
+}
 /** The repo chip `name`. */
-const chip = (name: string) =>
-  within(screen.getByRole('group', { name: 'Repos' })).getByRole('button', { name })
+const chip = (name: string) => chips().getByRole('button', { name })
+
+const tab = (name: string) => screen.getByRole('tab', { name })
+/** Switches to the tab `name`; Radix selects on mouse down. */
+const openTab = (name: string) => fireEvent.mouseDown(tab(name), { button: 0 })
 
 /** The chart's data table: one row per day, the day then each series. */
 const chartRows = () =>
@@ -294,10 +303,50 @@ describe('controls', () => {
 
   it("list the read's repos as chips, then Unlinked, with All repos first", async () => {
     await show()
-    const chips = within(screen.getByRole('group', { name: 'Repos' }))
-      .getAllByRole('button')
-      .map((b) => b.textContent)
-    expect(chips).toEqual(['All repos', 'acme/api', 'acme/web', 'Unlinked'])
+    expect(
+      chips()
+        .getAllByRole('button')
+        .map((b) => b.textContent),
+    ).toEqual(['All repos', 'acme/api', 'acme/web', 'Unlinked'])
+  })
+
+  it('keep the repo chips in a popover, closed until its button is clicked', async () => {
+    await show()
+    expect(screen.queryByRole('group', { name: 'Repos' })).toBeNull()
+    fireEvent.click(reposButton())
+    const popover = screen.getByRole('dialog', { name: 'Filter by repo' })
+    expect(popover).toContainElement(screen.getByRole('group', { name: 'Repos' }))
+    fireEvent.keyDown(popover, { key: 'Escape' })
+    expect(screen.queryByRole('group', { name: 'Repos' })).toBeNull()
+  })
+
+  it('count the repos shown on the popover button: all of them, or the ones picked', async () => {
+    await show()
+    // acme/api, acme/web and Unlinked.
+    expect(reposButton()).toHaveTextContent('Repos (3)')
+    expect(reposButton()).not.toHaveClass('border-accent')
+    fireEvent.click(chip('acme/web'))
+    // The popover stays open, to pick more than one.
+    expect(screen.getByRole('group', { name: 'Repos' })).toBeInTheDocument()
+    expect(reposButton()).toHaveTextContent('Repos (1)')
+    expect(reposButton()).toHaveClass('border-accent')
+    fireEvent.click(chip('Unlinked'))
+    expect(reposButton()).toHaveTextContent('Repos (2)')
+    fireEvent.click(chip('All repos'))
+    expect(reposButton()).toHaveTextContent('Repos (3)')
+    expect(reposButton()).not.toHaveClass('border-accent')
+  })
+
+  it('leave the count off the popover button until the first rollup lists the repos', () => {
+    rollupMock.mockReturnValue(new Promise(() => {}))
+    render(<AuditView hidden={false} onBack={() => {}} />)
+    expect(screen.getByRole('button', { name: /^Repos/ })).toHaveTextContent(/^Repos$/)
+  })
+
+  it('cut a long slug off inside its chip, with the whole of it as the title', async () => {
+    await show()
+    expect(chip('acme/web')).toHaveClass('max-w-full', 'truncate')
+    expect(chip('acme/web')).toHaveAttribute('title', 'acme/web')
   })
 
   it('filter to any repos picked, Unlinked as the empty slug, All repos for every one', async () => {
@@ -372,31 +421,25 @@ describe('performance', () => {
       .map((d) => d.textContent)
   const perfCalls = () => performanceMock.mock.calls.map(([f]) => f)
 
-  it('sits above the spend chart and tree: outcome, agents, bottleneck, waste, then spend', async () => {
+  it('has a tab of its own: outcome, agents, bottleneck, then waste', async () => {
     await show()
-    await screen.findByRole('region', { name: 'Outcome' })
-    const sections = within(screen.getByRole('main'))
+    await flush()
+    openTab('Performance')
+    const sections = within(screen.getByRole('tabpanel', { name: 'Performance' }))
       .getAllByRole('heading', { level: 2 })
       .map((h) => h.textContent)
-    expect(sections).toEqual([
-      'Outcome',
-      'Agents & models',
-      'Bottleneck',
-      'Waste & rework',
-      'Spend',
-    ])
-    expect(region('Spend')).toContainElement(region('Breakdown'))
+    expect(sections).toEqual(['Outcome', 'Agents & models', 'Bottleneck', 'Waste & rework'])
   })
 
   it('takes only the median elapsed from the rollup, the other range figures from the days', async () => {
     await show()
-    await screen.findByRole('region', { name: 'Outcome' })
+    await flush()
     expect(tile('Median elapsed')).toEqual(['1d 4h', 'range: first window to close'])
     expect(tile('$ per closed issue')).toEqual(['$—'])
     expect(tile('Issues closed')).toEqual(['0', 'completed only'])
   })
 
-  it('has no headline of its own any more: the outcome tiles carry it', async () => {
+  it('has no Headline section: the KPI tiles carry its figures', async () => {
     await show()
     expect(screen.queryByRole('region', { name: 'Headline' })).toBeNull()
   })
@@ -453,17 +496,26 @@ describe('performance', () => {
     await show()
     await flush()
     expect(screen.getByRole('alert')).toHaveTextContent('bad day: 2026-13-01')
-    expect(screen.queryByRole('region', { name: 'Outcome' })).toBeNull()
     expect(region('Breakdown')).toBeInTheDocument()
+    openTab('Performance')
+    // The report is above the tabs, so it stays; there is nothing to show under it.
+    expect(screen.getByRole('alert')).toHaveTextContent('bad day: 2026-13-01')
+    expect(screen.queryByRole('region', { name: 'Outcome' })).toBeNull()
   })
 
   it('notes that cloud spend is not counted, only when it applies', async () => {
     await show()
-    await screen.findByRole('region', { name: 'Outcome' })
+    await flush()
     expect(screen.queryByText(/Cloud sessions/)).not.toBeInTheDocument()
     rollupMock.mockResolvedValue({ ...tree, headline: headline({ cloudUncounted: true }) })
     pick('14d')
-    expect(await screen.findByText(/Cloud sessions are not counted/)).toBeInTheDocument()
+    await flush()
+    // Both tabs show $ it is missing from.
+    for (const name of ['Spend', 'Performance']) {
+      openTab(name)
+      const panel = within(screen.getByRole('tabpanel', { name }))
+      expect(panel.getByText(/Cloud sessions are not counted/)).toBeInTheDocument()
+    }
   })
 
   it('warns about repos with no GitHub data', async () => {
@@ -473,6 +525,68 @@ describe('performance', () => {
     })
     render(<AuditView hidden={false} onBack={() => {}} />)
     expect(await screen.findByRole('alert')).toHaveTextContent('acme/web: gh: not logged in')
+  })
+})
+
+describe('tabs', () => {
+  it('are Spend, shown first, then Performance, one panel at a time', async () => {
+    await show()
+    await flush()
+    const tabs = within(screen.getByRole('main')).getAllByRole('tab')
+    expect(tabs.map((t) => t.textContent)).toEqual(['Spend', 'Performance'])
+    expect(tab('Spend')).toHaveAttribute('aria-selected', 'true')
+    // The tab names the panel; a heading would say it twice and push the table down.
+    expect(screen.queryByRole('heading', { name: 'Spend' })).toBeNull()
+    expect(screen.getByRole('tabpanel')).toBe(screen.getByRole('tabpanel', { name: 'Spend' }))
+    openTab('Performance')
+    expect(tab('Performance')).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByRole('tabpanel')).toBe(screen.getByRole('tabpanel', { name: 'Performance' }))
+    expect(screen.queryByRole('region', { name: 'Breakdown' })).toBeNull()
+  })
+
+  it('put the four KPI tiles, the daily chart, then the table on Spend', async () => {
+    await show()
+    await flush()
+    const spend = screen.getByRole('tabpanel', { name: 'Spend' })
+    const labels = [...spend.querySelectorAll('dt')]
+    expect(labels.map((l) => l.textContent)).toEqual([
+      '$ per closed issue',
+      '$ per merged PR',
+      'Issues closed',
+      'Median elapsed',
+    ])
+    const order = [labels[3] as HTMLElement, region('Per day'), region('Breakdown')]
+    order.slice(1).forEach((el, i) => {
+      const before = order[i] as HTMLElement
+      expect(before.compareDocumentPosition(el)).toBe(Node.DOCUMENT_POSITION_FOLLOWING)
+    })
+  })
+
+  it('keep the table as it was, rows expanded, across a visit to Performance', async () => {
+    await show()
+    fireEvent.click(screen.getByRole('button', { name: 'Expand repo acme/web' }))
+    openTab('Performance')
+    openTab('Spend')
+    expect(tableRows()).toEqual(['acme/web', '#10 Epic', '#13 Guess', 'acme/api', 'Unlinked'])
+  })
+
+  it('keep the tab picked while Audit is hidden', async () => {
+    const { rerender } = await show()
+    openTab('Performance')
+    rerender(<AuditView hidden onBack={() => {}} />)
+    rerender(<AuditView hidden={false} onBack={() => {}} />)
+    expect(tab('Performance')).toHaveAttribute('aria-selected', 'true')
+  })
+
+  it('show the row detail on Spend only, where its row is, and bring it back', async () => {
+    await show()
+    fireEvent.click(rowButton('acme/api'))
+    openTab('Performance')
+    expect(screen.queryByRole('complementary', { name: 'Row detail' })).toBeNull()
+    openTab('Spend')
+    const detail = screen.getByRole('complementary', { name: 'Row detail' })
+    fireEvent.click(within(detail).getByRole('button', { name: 'Close row detail' }))
+    expect(rowButton('acme/api')).toHaveFocus()
   })
 })
 
@@ -913,7 +1027,10 @@ describe('control bar', () => {
     expect(screen.getAllByRole('banner')).toEqual([bar])
     expect(bar.firstElementChild).toBe(heading)
     expect(within(bar).getByRole('radio', { name: '7d' })).toBeInTheDocument()
-    expect(within(bar).getByRole('group', { name: 'Repos' })).toBeInTheDocument()
+    expect(bar).toContainElement(reposButton())
+    // One row at any width: what doesn't fit scrolls, so Live is never clipped away.
+    expect(bar.className).not.toMatch(/flex-wrap/)
+    expect(bar).toHaveClass('relative', 'overflow-x-auto', '*:shrink-0')
     expect(within(bar).getByRole('radio', { name: 'Hours' })).toBeInTheDocument()
     const buttons = within(bar)
       .getAllByRole('button')
@@ -936,6 +1053,12 @@ describe('keyboard focus', () => {
     fireEvent.click(rowButton('acme/web'))
     const detail = screen.getByRole('complementary', { name: 'Row detail' })
     expect(await within(detail).findByRole('region', { name: 'acme/web' })).toHaveClass(...RING)
+  })
+
+  it('rings the Spend and Performance tabs inside their own box, like the other tabs', async () => {
+    await show()
+    for (const name of ['Spend', 'Performance'])
+      expect(tab(name)).toHaveClass(...RING, 'focus-visible:ring-offset-0')
   })
 })
 
