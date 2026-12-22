@@ -244,6 +244,31 @@ describe('live graph', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }))
     expect(zoomCalls).toEqual(['out', 'in'])
   })
+
+  it.each(['Zoom out', 'Zoom in'])('names the %s icon in a tooltip', async (name) => {
+    render(view({}))
+    await screen.findByTestId('flow')
+    fireEvent.focus(screen.getByRole('button', { name }))
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(name)
+  })
+})
+
+describe('session header', () => {
+  it('stops short of the zoom buttons, cutting a long name or line, over a scrim', async () => {
+    render(view({}))
+    await screen.findByTestId('flow')
+    const name = screen.getByRole('heading', { name: 'ws-1' })
+    const header = name.parentElement as HTMLElement
+    expect(header).toHaveClass('absolute', 'right-24', 'w-fit')
+    expect(header.className).toMatch(/(^| )bg-background\/\d+( |$)/)
+    expect(name).toHaveClass('truncate')
+    expect(within(header).getByText(/this session/)).toHaveClass('truncate')
+  })
+
+  it("cuts a cloud tab's line the same way", () => {
+    render(view({ active: { ...ws(1), cloud: true }, graph: null }))
+    expect(screen.getByText(/^cloud · /)).toHaveClass('truncate')
+  })
 })
 
 describe('node cards', () => {
@@ -503,8 +528,23 @@ describe('keyboard', () => {
     fireEvent.focus(card('builder'))
     spy.mockRestore()
     expect(centerCalls).toEqual([
-      { x: Number(pos(2).x) + NODE_WIDTH / 2, y: Number(pos(2).y) + NODE_HEIGHT / 2, zoom: 1 },
+      {
+        x: Number(pos(2).x) + NODE_WIDTH / 2,
+        y: Number(pos(2).y) + NODE_HEIGHT / 2,
+        zoom: 1,
+        duration: 200,
+      },
     ])
+  })
+
+  it('centres it at once under reduced motion', async () => {
+    motion.reduced = true
+    render(view({}))
+    await screen.findByTestId('flow')
+    const spy = flowAt({ left: 5000, top: 5000, right: 5800, bottom: 5600 })
+    fireEvent.focus(card('builder'))
+    spy.mockRestore()
+    expect(centerCalls).toEqual([expect.objectContaining({ zoom: 1, duration: 0 })])
   })
 
   it('leaves the view alone when the focused card is in view', async () => {
@@ -628,9 +668,9 @@ describe('layout', () => {
   it('says so when ELK fails, and retries on the next structural change', async () => {
     layout.mockRejectedValueOnce(new Error('worker crashed'))
     const { rerender } = render(view({}))
-    expect(
-      await screen.findByText("Couldn't lay out the graph: worker crashed"),
-    ).toBeInTheDocument()
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      "Couldn't lay out the graph: worker crashed",
+    )
     expect(screen.queryByTestId('flow')).not.toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'ws-1' })).toBeInTheDocument()
     const grown: LiveGraph = {
@@ -704,6 +744,7 @@ describe('layout', () => {
   it('shows the empty state when the tab has no session', () => {
     render(view({ graph: null }))
     expect(screen.getByText('No session to draw yet.')).toBeInTheDocument()
+    expect(document.querySelector('svg')).toBeInTheDocument()
     expect(layout).not.toHaveBeenCalled()
   })
 })

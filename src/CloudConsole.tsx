@@ -36,7 +36,7 @@ export function CloudConsole({ agent, cloud, roster, labelledBy }: CloudConsoleP
     ['Tags', cloud.tags.length > 0 ? cloud.tags.join(', ') : 'none'],
     [
       'Updated',
-      <time dateTime={cloud.updatedAt} title={cloud.updatedAt}>
+      <time dateTime={cloud.updatedAt} title={cloud.updatedAt} className="font-mono tabular-nums">
         {clockTime(cloud.updatedAt)}
       </time>,
     ],
@@ -46,7 +46,7 @@ export function CloudConsole({ agent, cloud, roster, labelledBy }: CloudConsoleP
         'not read yet'
       ) : (
         <span className="inline-flex items-center gap-1.5">
-          {rosterAge(written, now)}
+          <span className="font-mono tabular-nums">{rosterAge(written, now)}</span>
           {isStale(roster, now) && (
             <Badge asChild variant="warning" className="px-1.5 py-0 text-[10.5px]">
               <span>stale</span>
@@ -64,7 +64,12 @@ export function CloudConsole({ agent, cloud, roster, labelledBy }: CloudConsoleP
   ]
   if (url === null) rows.push(['Link', 'none in the roster'])
   return (
-    <section aria-labelledby={labelledBy} className="flex-1 overflow-y-auto p-3 text-sm">
+    // A stop of its own, so the keyboard can scroll it, as the transcript's is.
+    <section
+      aria-labelledby={labelledBy}
+      tabIndex={0}
+      className="relative min-h-0 flex-1 overflow-y-auto p-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+    >
       <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-xs">
         {rows.map(([term, value]) => (
           <div key={term} className="contents">

@@ -220,7 +220,8 @@ describe('loading states', () => {
     render(<App />)
     expect(await screen.findByText('Indexing…')).toBeInTheDocument()
     expect(screen.queryByRole('img', { name: /indexing/i })).not.toBeInTheDocument()
-    expect(screen.queryByRole('status', { name: /indexing/i })).not.toBeInTheDocument()
+    // The line itself is the one status; its spinner adds no second.
+    expect(screen.getByRole('status')).toHaveTextContent('Indexing…')
   })
 
   it('titles the window strate', async () => {
@@ -244,12 +245,12 @@ describe('loading states', () => {
     expect(liveGraphMock).not.toHaveBeenCalled()
   })
 
-  it('reports a store error', async () => {
+  it('reports a store error as an alert', async () => {
     workstreamsMock.mockRejectedValue('no such table: workstreams')
     render(<App />)
-    expect(
-      await screen.findByText("Couldn't read the store: no such table: workstreams"),
-    ).toBeInTheDocument()
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      "Couldn't read the store: no such table: workstreams",
+    )
   })
 })
 
@@ -344,9 +345,9 @@ describe('orchestrator tabs', () => {
   it('reports a live-graph error in the canvas', async () => {
     liveGraphMock.mockRejectedValue('database is locked')
     render(<App />)
-    expect(
-      await screen.findByText("Couldn't read the store: database is locked"),
-    ).toBeInTheDocument()
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      "Couldn't read the store: database is locked",
+    )
   })
 })
 
@@ -501,7 +502,7 @@ describe('needs-you chip', () => {
     await screen.findByRole('button', { name: '1 needs you' })
     const header = screen.getByRole('banner')
     const buttons = within(header).getAllByRole('button')
-    expect(buttons.map((b) => b.textContent)).toEqual(['1 needs you', 'Audit'])
+    expect(buttons.map((b) => b.textContent)).toEqual(['1 needs you', 'Open audit'])
   })
 
   it('lists every wait, a session with no tab too, and goes to a tabbed one', async () => {
@@ -510,8 +511,8 @@ describe('needs-you chip', () => {
     fireEvent.click(await screen.findByRole('button', { name: '2 need you' }))
     const list = screen.getByRole('dialog', { name: 'Waiting on you' })
     expect(within(list).getByText('docs-cleanup')).toBeInTheDocument()
-    expect(within(list).getByRole('button', { name: 'copy resume for docs-cleanup' })).toBeVisible()
-    fireEvent.click(within(list).getByRole('button', { name: 'go to tab for /work/app@main' }))
+    expect(within(list).getByRole('button', { name: 'Copy resume for docs-cleanup' })).toBeVisible()
+    fireEvent.click(within(list).getByRole('button', { name: 'Go to tab for /work/app@main' }))
     expect(tab(/app@main/)).toHaveAttribute('aria-selected', 'true')
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
@@ -559,7 +560,7 @@ describe('needs-you chip', () => {
     // Named for the chain that waits, not the root or the session between.
     expect(within(list).getByText('bg-run')).toBeInTheDocument()
     expect(within(list).queryByText('unit-run')).not.toBeInTheDocument()
-    fireEvent.click(within(list).getByRole('button', { name: 'go to tab for bg-run' }))
+    fireEvent.click(within(list).getByRole('button', { name: 'Go to tab for bg-run' }))
     expect(tab(/strate-17/)).toHaveAttribute('aria-selected', 'true')
     // And it is on that tab's canvas, in its own lane.
     const waiting = await screen.findByRole('button', { name: /^bg-run/ })
@@ -748,7 +749,7 @@ describe('console', () => {
     render(<App />)
     fireEvent.click(await screen.findByRole('button', { name: /implementer/ }))
     await within(consolePanel()).findByText('No transcript records yet.')
-    fireEvent.click(screen.getByRole('button', { name: 'Audit' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Open audit' }))
     act(() => storeChanged())
     await act(async () => {})
     expect(transcriptMock).toHaveBeenCalledOnce()
@@ -1176,9 +1177,20 @@ describe('panels', () => {
   })
 })
 
+describe('keyboard focus', () => {
+  const RING = ['focus-visible:ring-2', 'focus-visible:ring-inset', 'focus-visible:ring-ring']
+
+  it('rings the canvas and the tabs inside their own box, which would clip an outer ring', async () => {
+    render(<App />)
+    expect(await screen.findByRole('tab', { name: /strate-17/ })).toHaveClass(...RING)
+    expect(screen.getByRole('main')).toHaveClass(...RING)
+    expect(screen.getByRole('tabpanel')).toHaveClass(...RING)
+  })
+})
+
 describe('audit view', () => {
-  const openAudit = () => fireEvent.click(screen.getByRole('button', { name: 'Audit' }))
-  const back = () => fireEvent.click(screen.getByRole('button', { name: 'Live' }))
+  const openAudit = () => fireEvent.click(screen.getByRole('button', { name: 'Open audit' }))
+  const back = () => fireEvent.click(screen.getByRole('button', { name: 'Back to live' }))
 
   it('starts on the live view with the Audit view hidden, reading no rollup', async () => {
     render(<App />)
@@ -1194,17 +1206,17 @@ describe('audit view', () => {
     const heading = screen.getByRole('heading', { name: 'Audit' })
     expect(heading).toHaveFocus()
     expect(screen.queryByRole('tablist')).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Audit' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Open audit' })).not.toBeInTheDocument()
   })
 
-  it('goes back with ‹ Live, returning focus to the Audit button', async () => {
+  it('goes back with Back to live, returning focus to the Audit button', async () => {
     render(<App />)
     await screen.findByRole('tab', { name: /strate-17/ })
     openAudit()
     back()
     expect(screen.queryByRole('heading', { name: 'Audit' })).not.toBeInTheDocument()
     expect(screen.getByRole('tablist')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Audit' })).toHaveFocus()
+    expect(screen.getByRole('button', { name: 'Open audit' })).toHaveFocus()
   })
 
   it('stops reading while hidden, then catches up with one read per source on show', async () => {

@@ -1,5 +1,5 @@
 // The top bar: the app name, one tab per live orchestrator, then the needs-you chip (while anything
-// waits) and the Audit button on the right.
+// waits) and the "Open audit" button on the right.
 // Must render inside a `Tabs` (the strip is a TabsList).
 import { Button, TabsList } from '@crawfordyoung/ui'
 import { ChartColumnStacked } from 'lucide-react'
@@ -77,7 +77,7 @@ export function Header({
           className="gap-1.5"
         >
           <ChartColumnStacked aria-hidden className="size-3.5" />
-          Audit
+          Open audit
         </Button>
       </div>
     </header>

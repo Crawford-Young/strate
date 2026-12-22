@@ -2,9 +2,8 @@
 // every running agent beneath it, across lanes and at any depth, laid out by ELK and drawn by
 // React Flow. Selecting a node opens its transcript in the console.
 import {
-  BorderTrace,
-  Button,
-  EmptyState,
+  Alert,
+  AlertDescription,
   MOTION,
   TabsContent,
   useReducedMotionSafe,
@@ -24,7 +23,7 @@ import {
   type NodeProps,
 } from '@xyflow/react'
 import '@xyflow/react/dist/base.css'
-import { Minus, Plus } from 'lucide-react'
+import { Inbox, Minus, Plus, Workflow } from 'lucide-react'
 import {
   useCallback,
   useEffect,
@@ -47,6 +46,8 @@ import {
 } from './framing'
 import { NODE_HEIGHT, NODE_WIDTH, drawnEdges, type Point, type Positions } from './graphLayout'
 import { useClock } from './hooks'
+import { IconButton } from './IconButton'
+import { IconEmptyState, LoadingState } from './States'
 import { useGraphLayout } from './useGraphLayout'
 
 export { agentName } from './AgentCard'
@@ -74,24 +75,27 @@ export function Canvas({
 }: CanvasProps) {
   // Outlives tab switches, so a session's count goes on while another tab shows.
   const [firstSeen] = useState(() => new Map<string, FirstSeen>())
-  if (error !== null) return <EmptyState message={`Couldn't read the store: ${error}`} />
-  if (status !== 'live') {
+  if (error !== null) {
     return (
-      <div className="flex h-full items-center justify-center gap-2 text-sm text-muted-foreground">
-        <span aria-hidden="true" className="flex">
-          <BorderTrace size="sm" />
-        </span>
-        Indexing…
+      <div className="p-4">
+        <Alert variant="destructive">
+          <AlertDescription>Couldn&apos;t read the store: {error}</AlertDescription>
+        </Alert>
       </div>
     )
   }
-  if (active === null) return <EmptyState message="No live sessions." />
+  if (status !== 'live') return <LoadingState message="Indexing…" />
+  if (active === null) return <IconEmptyState icon={Inbox} message="No live sessions." />
   return (
-    <TabsContent value={String(active.id)} className="mt-0 h-full">
+    <TabsContent
+      value={String(active.id)}
+      // Inset: the canvas clips a ring outside it.
+      className="mt-0 h-full focus-visible:ring-inset focus-visible:ring-offset-0"
+    >
       <SessionHeader ws={active} graph={graph ?? null} firstSeen={firstSeen} />
       {graph === null && (
         <div className="p-4 pt-16">
-          <EmptyState message="No session to draw yet." />
+          <IconEmptyState icon={Workflow} message="No session to draw yet." />
         </div>
       )}
       {graph && (
@@ -128,6 +132,7 @@ function AgentNode({
   positionAbsoluteY,
 }: NodeProps<AgentFlowNode>) {
   const { setCenter, getZoom, flowToScreenPosition } = useReactFlow()
+  const reduced = useReducedMotionSafe()
   // A departed node stays drawn through its fade, then goes.
   useEffect(() => {
     if (!onGone) return
@@ -152,7 +157,7 @@ function AgentNode({
     if (inView) return
     void setCenter(positionAbsoluteX + NODE_WIDTH / 2, positionAbsoluteY + NODE_HEIGHT / 2, {
       zoom: getZoom(),
-      duration: 200,
+      duration: reduced ? 0 : 200,
     })
   }
   return (
@@ -393,7 +398,9 @@ function GraphView({ graph, selected, onSelect, resizing }: GraphViewProps) {
     return (
       failure && (
         <div className="p-4 pt-16">
-          <EmptyState message={failure} />
+          <Alert variant="destructive">
+            <AlertDescription>{failure}</AlertDescription>
+          </Alert>
         </div>
       )
     )
@@ -484,24 +491,18 @@ function GraphView({ graph, selected, onSelect, resizing }: GraphViewProps) {
         </p>
       )}
       <div className="absolute right-3 top-3 z-10 flex gap-0.5 rounded-md border border-border bg-surface p-px">
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label="Zoom out"
+        <IconButton
+          label="Zoom out"
+          icon={Minus}
           onClick={() => void flow.zoomOut()}
           className="size-7"
-        >
-          <Minus aria-hidden className="size-4" />
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label="Zoom in"
+        />
+        <IconButton
+          label="Zoom in"
+          icon={Plus}
           onClick={() => void flow.zoomIn()}
           className="size-7"
-        >
-          <Plus aria-hidden className="size-4" />
-        </Button>
+        />
       </div>
     </>
   )
@@ -530,11 +531,14 @@ function seenAt(firstSeen: Map<string, FirstSeen>, graph: LiveGraph | null): num
   return at
 }
 
-/** The tab's name and the one line over the canvas. */
+/**
+ * The tab's name and the one line over the canvas, on a scrim so nodes panned under it stay out of
+ * the text. It ends short of the zoom buttons (`right-24`) and cuts what doesn't fit.
+ */
 function SessionHeader({ ws, graph, firstSeen }: SessionHeaderProps) {
   return (
-    <div className="pointer-events-none absolute left-4 top-3.5 z-10 flex flex-col gap-0.5">
-      <h2 className="font-mono text-sm font-semibold">{ws.name}</h2>
+    <div className="pointer-events-none absolute left-2 right-24 top-2.5 z-10 flex w-fit flex-col gap-0.5 rounded-md bg-background/70 px-2 py-1 backdrop-blur-sm">
+      <h2 className="truncate font-mono text-sm font-semibold">{ws.name}</h2>
       {ws.cloud ? (
         <CloudText ws={ws} graph={graph} />
       ) : (
@@ -555,7 +559,11 @@ function SessionHeader({ ws, graph, firstSeen }: SessionHeaderProps) {
 function CloudText({ ws, graph }: { ws: Workstream; graph: LiveGraph | null }) {
   const roster = graph?.roster ?? null
   const now = useClock(roster?.writtenAtMs ?? 0)
-  return <p className="text-xs tabular-nums text-muted-foreground">{cloudLine(ws, roster, now)}</p>
+  return (
+    <p className="truncate text-xs tabular-nums text-muted-foreground">
+      {cloudLine(ws, roster, now)}
+    </p>
+  )
 }
 
 /** The session line, its run time ticking on from when it was first seen, as its minutes change. */
@@ -563,7 +571,7 @@ function SessionText({ ws, graph, firstSeen }: SessionHeaderProps) {
   const [readAt] = useState(() => seenAt(firstSeen, graph))
   const now = useClock(readAt - (graph?.runMs ?? 0))
   return (
-    <p className="text-xs tabular-nums text-muted-foreground">
+    <p className="truncate text-xs tabular-nums text-muted-foreground">
       {sessionLine(ws, graph, now - readAt)}
     </p>
   )

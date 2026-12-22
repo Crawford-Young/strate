@@ -1,11 +1,12 @@
 // The header's "N need you" chip and its popover: every wait on the user, tab or not (#69).
 // Longest wait first; a tabbed wait's action goes to its tab, a tab-less one's copies the command
-// that resumes it, or for a parked background job, attaches to it (#120): a click anywhere on a
-// parked row copies, the button stays the keyboard path. A blocked cloud session (#178) acts only
+// that resumes it, or for a parked background job, attaches to it (#120): a parked row is
+// one button, so a click anywhere on it copies. A blocked cloud session (#178) acts only
 // through its cloud tab: nothing local resumes it.
 import {
   Badge,
   Button,
+  buttonVariants,
   ListRow,
   Popover,
   PopoverContent,
@@ -53,13 +54,13 @@ function toRow(wait: NeedsYou, sessions: Workstream[], tabIds: Set<number>): Row
           ? {
               kind: 'copy',
               command: `claude attach ${wait.bgId}`,
-              label: 'copy attach',
+              label: 'Copy attach',
               wholeRow: true,
             }
           : {
               kind: 'copy',
               command: `claude --resume ${wait.sessionId}`,
-              label: 'copy resume',
+              label: 'Copy resume',
               wholeRow: false,
             }
         : null
@@ -84,6 +85,8 @@ function toRow(wait: NeedsYou, sessions: Workstream[], tabIds: Set<number>): Row
  */
 const byLongestWait = (a: Row, b: Row) => (a.sinceMs ?? Infinity) - (b.sinceMs ?? Infinity)
 
+const FIGURES = 'font-mono tabular-nums'
+
 export function NeedsYouChip({ waits, sessions, tabs, onGoToTab }: NeedsYouChipProps) {
   const [open, setOpen] = useState(false)
   const tabIds = new Set(tabs.map((w) => w.id))
@@ -96,10 +99,17 @@ export function NeedsYouChip({ waits, sessions, tabs, onGoToTab }: NeedsYouChipP
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
-        <Badge asChild variant="outline" className="gap-1.5 hover:bg-item-hover">
+        <Badge
+          asChild
+          variant="outline"
+          // The library's badge rings on any focus, which sticks after a click: keyboard focus only.
+          className="gap-1.5 hover:bg-item-hover focus:ring-0 focus:ring-offset-0 focus-visible:ring-2 focus-visible:ring-ring"
+        >
           <button type="button">
             <StatusDot state="needs-you" />
-            {count === 1 ? '1 needs you' : `${count} need you`}
+            <span>
+              <span className={FIGURES}>{count}</span> {count === 1 ? 'needs you' : 'need you'}
+            </span>
             <ChevronDown aria-hidden className="size-3.5" />
           </button>
         </Badge>
@@ -107,7 +117,7 @@ export function NeedsYouChip({ waits, sessions, tabs, onGoToTab }: NeedsYouChipP
       <PopoverContent aria-label="Waiting on you" align="end" className="w-[400px] p-1">
         <div className="flex justify-between px-2 pb-1.5 pt-2 text-xs text-muted-foreground">
           <span className="font-semibold text-foreground">Waiting on you</span>
-          <span>{count}</span>
+          <span className={FIGURES}>{count}</span>
         </div>
         <ul>
           {rows.map((row) => (
@@ -121,55 +131,89 @@ export function NeedsYouChip({ waits, sessions, tabs, onGoToTab }: NeedsYouChipP
 
 type Copied = 'idle' | 'copied' | 'failed'
 
-const COPIED_LABEL = { copied: 'copied', failed: 'copy failed' } as const
+const COPIED_LABEL = { copied: 'Copied', failed: 'Copy failed' } as const
 
-/** One dense line: dot, name, what it waits for, how long, then its action. */
+/**
+ * One dense line: dot, name, what it waits for, how long, then its action. The action is a button
+ * beside the line, or for a parked job the line is itself the button.
+ */
 function WaitRow({ row, onGoToTab }: { row: Row; onGoToTab: (id: number) => void }) {
   const now = useClock(row.sinceMs ?? 0)
   const [copied, setCopied] = useState<Copied>('idle')
   const { action } = row
+  const copy = (command: string) => {
+    // Cleared first, so the same result twice running is announced twice.
+    setCopied('idle')
+    void navigator.clipboard.writeText(command).then(
+      () => setCopied('copied'),
+      () => setCopied('failed'),
+    )
+  }
+  const copyLabel = (label: string) => (copied === 'idle' ? label : COPIED_LABEL[copied])
   const actionButton = (label: string, onClick: () => void) => (
     <Button
       variant="link"
       size="xs"
       aria-label={`${label} for ${row.name}`}
-      onClick={(e) => {
-        // A parked row copies on click too; the button's own click must not bubble into a second.
-        e.stopPropagation()
-        onClick()
-      }}
+      onClick={onClick}
       className="mr-1"
     >
       {label}
     </Button>
   )
-  const copy = (command: string) =>
-    navigator.clipboard.writeText(command).then(
-      () => setCopied('copied'),
-      () => setCopied('failed'),
-    )
-  const wholeRow = action?.kind === 'copy' && action.wholeRow ? action : null
+  const leading = <StatusDot state="needs-you" />
+  const age = row.sinceMs !== null && duration(now - row.sinceMs)
+  const text = (
+    <>
+      <span className="mr-2 inline-block max-w-[9.5em] truncate align-bottom font-mono text-[13px]">
+        {row.name}
+      </span>
+      <span className="text-xs text-muted-foreground">{row.what}</span>
+    </>
+  )
   return (
     <li className="rounded hover:bg-item-hover [&+&]:border-t [&+&]:border-border">
-      <ListRow
-        leading={<StatusDot state="needs-you" />}
-        meta={row.sinceMs !== null && duration(now - row.sinceMs)}
-        action={
-          action?.kind === 'tab'
-            ? actionButton('go to tab', () => onGoToTab(action.tab))
-            : action?.kind === 'copy' &&
-              actionButton(copied === 'idle' ? action.label : COPIED_LABEL[copied], () =>
-                copy(action.command),
-              )
-        }
-        onClick={wholeRow ? () => copy(wholeRow.command) : undefined}
-        className={wholeRow ? 'cursor-pointer' : undefined}
-      >
-        <span className="mr-2 inline-block max-w-[9.5em] truncate align-bottom font-mono text-[13px]">
-          {row.name}
+      {action?.kind === 'copy' && action.wholeRow ? (
+        <ListRow
+          asChild
+          leading={leading}
+          meta={
+            <>
+              {age}
+              {/* Looks like the other rows' buttons; the row around it is the real one. */}
+              <span className={buttonVariants({ variant: 'link', size: 'xs', className: 'ml-1' })}>
+                {copyLabel(action.label)}
+              </span>
+            </>
+          }
+        >
+          {/* The row's own hover colour shows through. */}
+          <button
+            type="button"
+            onClick={() => copy(action.command)}
+            className="hover:bg-transparent"
+          >
+            {text}
+          </button>
+        </ListRow>
+      ) : (
+        <ListRow
+          leading={leading}
+          meta={age}
+          action={
+            action?.kind === 'tab'
+              ? actionButton('Go to tab', () => onGoToTab(action.tab))
+              : action && actionButton(copyLabel(action.label), () => copy(action.command))
+          }
+        >
+          {text}
+        </ListRow>
+      )}
+      {action?.kind === 'copy' && (
+        <span role="status" aria-live="polite" className="sr-only">
+          {copyLabel('')}
         </span>
-        <span className="text-xs text-muted-foreground">{row.what}</span>
-      </ListRow>
+      )}
     </li>
   )
 }
