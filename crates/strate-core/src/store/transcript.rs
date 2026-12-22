@@ -12,7 +12,11 @@
 //!   are found anywhere in the text, one entry per block in text order, its
 //!   `sender` the block's `teammate_id`, or `from-name` (else `from`) for a
 //!   cross-session one, none when the tag names no one; the text before,
-//!   between and after blocks is an entry of its own, no sender. Every
+//!   between and after blocks is an entry of its own, no sender. Only the
+//!   text decides what a block is: an open tag with no closing tag of its name
+//!   after it is plain text, tag and all, else its block runs to the first
+//!   such close, over any open tag between; and a closed block a human quotes
+//!   reads as sent, from whoever its tag names. Every
 //!   `<system-reminder>` and `<side-sessions-event>` block is stripped first;
 //!   a record with nothing left is none.
 //! - A `user` record of origin `peer` (#138; every real one is `isMeta`) is
@@ -521,6 +525,12 @@ fn attribute(attrs: &str, names: &[&str]) -> Option<String> {
 /// The first closed `<tag ...>…</tag>` block in `text`: where it starts and
 /// ends, its open tag's attributes and its inner text. The tag name ends at
 /// whitespace or `>`, so `<tag-s` is another tag.
+///
+/// The first open tag takes the first close after it. So an open tag with no
+/// close is no block, and one left unclosed before a closed block of the same
+/// name takes that block's close: one block, under the first tag's sender,
+/// the second open tag in its text. That is the rule that keeps a block which
+/// only mentions its own open tag whole; the two read alike.
 fn next_block<'a>(text: &'a str, tag: &str) -> Option<(usize, usize, &'a str, &'a str)> {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
@@ -1090,6 +1100,86 @@ mod tests {
             [
                 sent(1, "Quoting <teammate-message teammate_id=\"z\"> here", "a"),
                 said(2, longer),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unclosed_open_tag_is_plain_text_tag_and_all() {
+        let teammate = "<teammate-message teammate_id=\"a\">\nLorem ipsum.";
+        let cross = "<cross-session-message from=\"uds:x\">\nDolor sit.";
+        let after = format!("{}\n{teammate}", tm(" teammate_id=\"b\"", "Amet."));
+        let got = entries(&[
+            user(1, json!(teammate)),
+            user(2, json!(cross)),
+            user(3, json!(after)),
+        ]);
+        assert_eq!(
+            got,
+            [
+                said(1, teammate),
+                said(2, cross),
+                sent(3, "Amet.", "b"),
+                said(3, teammate),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unclosed_tag_takes_the_next_close_of_its_name_as_one_block() {
+        let same = format!(
+            "<teammate-message teammate_id=\"a\">\nLorem.\n{}",
+            tm(" teammate_id=\"b\"", "Ipsum.")
+        );
+        let other = format!(
+            "<cross-session-message from=\"uds:x\">\nLorem.\n{}",
+            tm(" teammate_id=\"b\"", "Ipsum.")
+        );
+        let got = entries(&[user(1, json!(same)), user(2, json!(other))]);
+        assert_eq!(
+            got,
+            [
+                sent(
+                    1,
+                    "Lorem.\n<teammate-message teammate_id=\"b\">\nIpsum.",
+                    "a"
+                ),
+                said(2, "<cross-session-message from=\"uds:x\">\nLorem."),
+                sent(2, "Ipsum.", "b"),
+            ],
+            "one name merges under the first sender; another name stays apart"
+        );
+    }
+
+    #[test]
+    fn a_peer_record_gives_nothing_for_an_unclosed_tag_alone() {
+        let unclosed = "<teammate-message teammate_id=\"a\">\nLorem.";
+        let merged = format!("{unclosed}\n{}", tm(" teammate_id=\"b\"", "Ipsum."));
+        let records = [
+            meta(1, Some("peer"), json!(unclosed)),
+            meta(2, Some("peer"), json!(merged)),
+        ];
+        assert_eq!(
+            entries(&records),
+            [sent(
+                2,
+                "Lorem.\n<teammate-message teammate_id=\"b\">\nIpsum.",
+                "a"
+            )]
+        );
+        assert_eq!(records.map(|r| peer_messages(&r)), [0, 1]);
+    }
+
+    #[test]
+    fn a_closed_block_a_human_quotes_reads_as_sent() {
+        let quoted = format!("Lorem ipsum: `{}` dolor?", tm(" teammate_id=\"a\"", "Sit."));
+        let got = entries(&[from(1, "human", json!(quoted))]);
+        assert_eq!(
+            got,
+            [
+                said(1, "Lorem ipsum: `"),
+                sent(1, "Sit.", "a"),
+                said(1, "` dolor?"),
             ]
         );
     }
