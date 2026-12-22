@@ -283,7 +283,10 @@ describe('row actions', () => {
     const button = within(row(0)).getByRole('button')
     expect(button).toContainElement(within(row(0)).getByText('dog-eat-dog-18'))
     expect(button).toContainElement(within(row(0)).getByText('parked'))
-    expect(button).toContainElement(within(row(0)).getByText('Copy attach'))
+    const label = within(row(0)).getByText('Copy attach')
+    expect(button).toContainElement(label)
+    // Its button height eats into the row's padding, so the row is no taller than the others.
+    expect(label).toHaveClass('-my-1')
   })
 
   it("copies once, not twice, when a parked row's button is clicked", async () => {

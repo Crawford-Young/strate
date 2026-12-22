@@ -267,9 +267,23 @@ describe('session header', () => {
     expect(within(header).getByText(/this session/)).toHaveClass('truncate')
   })
 
+  it('gives the whole name and line on hover, where they may be cut', async () => {
+    render(view({}))
+    await screen.findByTestId('flow')
+    const name = screen.getByRole('heading', { name: 'ws-1' })
+    const line = screen.getByText(/this session/)
+    expect(name).toHaveAttribute('title', 'ws-1')
+    expect(line).toHaveAttribute('title', line.textContent)
+    // Only the text's own box takes the pointer; the rest of the strip lets it through.
+    expect(name.parentElement).toHaveClass('pointer-events-auto')
+    expect(name.parentElement?.parentElement).toHaveClass('pointer-events-none')
+  })
+
   it("cuts a cloud tab's line the same way", () => {
     render(view({ active: { ...ws(1), cloud: true }, graph: null }))
-    expect(screen.getByText(/^cloud · /)).toHaveClass('truncate')
+    const line = screen.getByText(/^cloud · /)
+    expect(line).toHaveClass('truncate')
+    expect(line).toHaveAttribute('title', line.textContent)
   })
 })
 
@@ -697,7 +711,10 @@ describe('layout', () => {
     })
     layout.mockRejectedValueOnce(new Error('worker crashed'))
     rerender(view({ graph: join(5) }))
-    await screen.findByText("Couldn't lay out the graph: worker crashed")
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent("Couldn't lay out the graph: worker crashed")
+    // The alert's tint is see-through: its box backs it, so the graph doesn't show in the text.
+    expect(alert.parentElement).toHaveClass('absolute', 'bottom-3', 'left-4', 'bg-background')
     // The drawn graph stays up under the error line.
     expect([1, 2, 3, 4].map(pos)).toEqual(before)
     expect(screen.queryByTestId('node-5')).not.toBeInTheDocument()

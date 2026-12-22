@@ -486,10 +486,12 @@ function GraphView({ graph, selected, onSelect, resizing }: GraphViewProps) {
         />
       </ReactFlow>
       {failure && (
-        // A failed relayout keeps the last drawn graph up, under this line.
-        <p role="alert" className="absolute bottom-3 left-4 z-10 text-xs text-destructive">
-          {failure}
-        </p>
+        // A failed relayout keeps the last drawn graph up, under this; opaque, as the alert isn't.
+        <div className="absolute bottom-3 left-4 z-10 max-w-[calc(100%-2rem)] rounded-r-lg bg-background">
+          <Alert variant="destructive">
+            <AlertDescription>{failure}</AlertDescription>
+          </Alert>
+        </div>
       )}
       <div className="absolute right-3 top-3 z-10 flex gap-0.5 rounded-md border border-border bg-surface p-px">
         <IconButton
@@ -535,13 +537,15 @@ function seenAt(firstSeen: Map<string, FirstSeen>, graph: LiveGraph | null): num
 /**
  * The tab's name and the one line over the canvas, on a scrim so nodes panned under it stay out of
  * the text. The outer box ends short of the zoom buttons (`right-24`); the inner one is as wide as
- * its text, up to that, and cuts what doesn't fit.
+ * its text, up to that, and cuts what doesn't fit, which its titles give on hover.
  */
 function SessionHeader({ ws, graph, firstSeen }: SessionHeaderProps) {
   return (
     <div className="pointer-events-none absolute left-2 right-24 top-2.5 z-10 flex">
-      <div className="flex min-w-0 flex-col gap-0.5 rounded-md bg-background/70 px-2 py-1 backdrop-blur-sm">
-        <h2 className="truncate font-mono text-sm font-semibold">{ws.name}</h2>
+      <div className="pointer-events-auto flex min-w-0 flex-col gap-0.5 rounded-md bg-background/70 px-2 py-1 backdrop-blur-sm">
+        <h2 title={ws.name} className="truncate font-mono text-sm font-semibold">
+          {ws.name}
+        </h2>
         {ws.cloud ? (
           <CloudText ws={ws} graph={graph} />
         ) : (
@@ -563,9 +567,10 @@ function SessionHeader({ ws, graph, firstSeen }: SessionHeaderProps) {
 function CloudText({ ws, graph }: { ws: Workstream; graph: LiveGraph | null }) {
   const roster = graph?.roster ?? null
   const now = useClock(roster?.writtenAtMs ?? 0)
+  const line = cloudLine(ws, roster, now)
   return (
-    <p className="truncate text-xs tabular-nums text-muted-foreground">
-      {cloudLine(ws, roster, now)}
+    <p title={line} className="truncate text-xs tabular-nums text-muted-foreground">
+      {line}
     </p>
   )
 }
@@ -574,9 +579,10 @@ function CloudText({ ws, graph }: { ws: Workstream; graph: LiveGraph | null }) {
 function SessionText({ ws, graph, firstSeen }: SessionHeaderProps) {
   const [readAt] = useState(() => seenAt(firstSeen, graph))
   const now = useClock(readAt - (graph?.runMs ?? 0))
+  const line = sessionLine(ws, graph, now - readAt)
   return (
-    <p className="truncate text-xs tabular-nums text-muted-foreground">
-      {sessionLine(ws, graph, now - readAt)}
+    <p title={line} className="truncate text-xs tabular-nums text-muted-foreground">
+      {line}
     </p>
   )
 }
