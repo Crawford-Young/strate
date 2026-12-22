@@ -100,6 +100,8 @@ const numericHeaders = (name: string) => {
       const right = h.classList.contains('text-right')
       expect((cells[i] as HTMLElement).classList.contains('text-right')).toBe(right)
       if (right) expect(cells[i]).toHaveClass('font-mono', 'tabular-nums')
+      // A header that wraps is a button, centred unless told otherwise.
+      if (right) expect(h).toHaveClass('[&>button]:text-right')
       return right
     })
     .map((h) => squash(h.textContent))

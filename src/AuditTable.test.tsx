@@ -118,11 +118,27 @@ describe('layout', () => {
     expect(numeric.map((h) => h.textContent)).toEqual(NUMERIC)
   })
 
-  it('keeps a row to one line: the Name column has a floor, numbers never wrap', () => {
+  it('keeps the header and a row to one line, letting only a long title wrap', () => {
     render(table([web]))
-    const [name, elapsed] = within(row('acme/web')).getAllByRole('cell')
-    expect(name).toHaveClass('min-w-56')
-    expect(elapsed).toHaveClass('[&:is(td)]:whitespace-nowrap')
+    for (const cell of [
+      ...screen.getAllByRole('columnheader'),
+      ...within(row('acme/web')).getAllByRole('cell'),
+    ])
+      expect(cell).toHaveClass('whitespace-nowrap')
+    // The name is as wide as its text up to a cap, and wraps past it; the badge never shrinks.
+    const name = screen.getByRole('button', { name: 'acme/web' })
+    expect(name).toHaveClass('w-max', 'max-w-64', 'shrink-0', 'whitespace-normal')
+  })
+
+  it('pads the Name column as the library indents from, so every level steps the same', () => {
+    render(table([web]))
+    fireEvent.click(screen.getByRole('button', { name: 'Expand repo acme/web' }))
+    const name = within(row('acme/web')).getAllByRole('cell')[0]
+    expect(name).toHaveClass('pl-4')
+    // pl-4 is the 1rem the nested row's indent starts from.
+    const nested = within(row('#1 Fix')).getAllByRole('cell')[0] as HTMLElement
+    expect(nested.style.paddingLeft).toBe('calc(1rem + 1 * 1.5rem)')
+    expect(screen.getByRole('columnheader', { name: 'Name' })).toHaveClass('pl-4')
   })
 
   it('marks the selected row, and only it, for the row-wide tint', () => {

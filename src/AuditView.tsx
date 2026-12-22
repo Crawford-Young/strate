@@ -36,7 +36,7 @@ import { AuditDetail } from './AuditDetail'
 import { AuditTable } from './AuditTable'
 import { toCsv } from './csv'
 import { money } from './format'
-import { KpiTiles, PerformanceView, Section } from './PerformanceView'
+import { KpiTiles, PerformanceView } from './PerformanceView'
 import { useAudit } from './useAudit'
 import { usePerformance } from './usePerformance'
 
@@ -219,47 +219,47 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
                     <TabsTrigger value="performance">Performance</TabsTrigger>
                   </TabsList>
                   {/* Both stay mounted, so a table keeps its expanded rows and its sort. */}
-                  <TabsContent value="spend" forceMount hidden={tab !== 'spend'}>
-                    <Section title="Spend" sub="Where the $ and time went.">
-                      {perf.performance && (
-                        <KpiTiles
-                          headline={main.audit.headline}
-                          outcome={perf.performance.outcome}
-                        />
-                      )}
-                      {chart && (
-                        <section aria-label="Per day" className="space-y-2">
-                          <h3 className="text-xs font-medium text-muted-foreground">
-                            {controls.measure === 'usd' ? '$' : 'Agent-hours'} per day, stacked by
-                            repo
-                          </h3>
-                          <StackedBarChart
-                            data={chart.data}
-                            series={chart.series}
-                            xKey="day"
-                            xLabel="Day"
-                            xFormat={shortDay}
-                            format={controls.measure === 'usd' ? money : hoursLabel}
-                          />
-                        </section>
-                      )}
-                      <section
-                        ref={breakdownRef}
-                        aria-label="Breakdown"
-                        tabIndex={-1}
-                        className="outline-none"
-                      >
-                        <AuditTable
-                          root={main.audit.root}
-                          days={range}
-                          measure={controls.measure}
-                          selected={shown?.path ?? null}
-                          onSelect={select}
-                          // The tree on screen may be the last filter's while this one is read.
-                          disabled={main.pending}
+                  <TabsContent
+                    value="spend"
+                    forceMount
+                    hidden={tab !== 'spend'}
+                    className="space-y-3"
+                  >
+                    {perf.performance && (
+                      <KpiTiles headline={main.audit.headline} outcome={perf.performance.outcome} />
+                    )}
+                    {chart && (
+                      <section aria-label="Per day" className="space-y-2">
+                        <h3 className="text-xs font-medium text-muted-foreground">
+                          {controls.measure === 'usd' ? '$' : 'Agent-hours'} per day, stacked by
+                          repo
+                        </h3>
+                        <StackedBarChart
+                          data={chart.data}
+                          series={chart.series}
+                          xKey="day"
+                          xLabel="Day"
+                          xFormat={shortDay}
+                          format={controls.measure === 'usd' ? money : hoursLabel}
                         />
                       </section>
-                    </Section>
+                    )}
+                    <section
+                      ref={breakdownRef}
+                      aria-label="Breakdown"
+                      tabIndex={-1}
+                      className="outline-none"
+                    >
+                      <AuditTable
+                        root={main.audit.root}
+                        days={range}
+                        measure={controls.measure}
+                        selected={shown?.path ?? null}
+                        onSelect={select}
+                        // The tree on screen may be the last filter's while this one is read.
+                        disabled={main.pending}
+                      />
+                    </section>
                   </TabsContent>
                   <TabsContent
                     value="performance"

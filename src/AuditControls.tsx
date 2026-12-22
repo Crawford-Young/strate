@@ -1,7 +1,7 @@
 // The Audit view's only bar, one row: `title` at its left start, then date range, the repo chips
-// in a popover and the $ / hours toggle (the chart and breakdown columns), with `actions` at its right end
-// (Refresh GitHub, Export CSV and "‹ Live", #27 U2). Its box matches the live header's, so
-// "‹ Live" lands where Audit was.
+// in a popover and the $ / hours toggle (the chart and breakdown columns), with `actions` at its
+// right end (Refresh GitHub, Export CSV and "‹ Live", #27 U2). Its box matches the live header's,
+// so "‹ Live" lands where Audit was.
 import {
   Button,
   DateRangePicker,
@@ -52,6 +52,8 @@ export function AuditControls({
   actions,
 }: AuditControlsProps) {
   const isFiltered = value.repos.length > 0
+  // The picked repos, or all of them when none is; 0 until the first rollup lists them.
+  const shown = isFiltered ? value.repos.length : repos.length
   return (
     // One row at any width: a window too narrow for it scrolls the bar rather than clip Live.
     <header className="relative flex min-h-12 flex-none items-center gap-3 overflow-x-auto border-b border-border bg-surface px-3 py-2 *:shrink-0">
@@ -94,8 +96,7 @@ export function AuditControls({
             // With the chips out of sight, the border says a filter is on.
             className={isFiltered ? 'gap-1.5 border-accent' : 'gap-1.5'}
           >
-            {/* How many are shown: the picked ones, or all of them when none is. */}
-            Repos ({isFiltered ? value.repos.length : repos.length})
+            Repos{shown > 0 && ` (${shown})`}
             <ChevronDown aria-hidden className="size-3.5" />
           </Button>
         </PopoverTrigger>
@@ -116,6 +117,7 @@ export function AuditControls({
               <FilterChip
                 key={r}
                 label={r === UNLINKED ? 'Unlinked' : r}
+                title={r === UNLINKED ? undefined : r}
                 isSelected={value.repos.includes(r)}
                 onClick={() => {
                   const picked = new Set(value.repos)
@@ -123,7 +125,7 @@ export function AuditControls({
                   else picked.add(r)
                   onChange({ repos: repos.filter((x) => picked.has(x)) })
                 }}
-                className="h-7"
+                className="h-7 max-w-full truncate"
               />
             ))}
           </div>

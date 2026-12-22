@@ -29,12 +29,15 @@ import {
 import type { AuditNode, AuditPath, Metrics, NodeKind, Slice } from './api'
 import { duration, money } from './format'
 
-/** A numeric column, header and cells; its sort button moves right and keeps the text font. */
+/**
+ * A numeric column, header and cells. Its sort button moves right, keeps the text font, and
+ * right-aligns a label that wraps (a button centres it).
+ */
 export const NUMERIC =
-  'text-right font-mono tabular-nums [&:is(td)]:whitespace-nowrap [&>button]:ml-auto [&>button]:font-sans' as const
+  'text-right font-mono tabular-nums [&:is(td)]:whitespace-nowrap [&>button]:ml-auto [&>button]:text-right [&>button]:font-sans' as const
 
-/** This table's cell padding, over the library's `p-4`. */
-const COMPACT = 'px-2.5 py-2'
+/** This table's cells: padding under the library's `p-4`, and one line each, headers too. */
+const COMPACT = 'px-2.5 py-2 whitespace-nowrap'
 
 /**
  * The selected row's tint. `DataTable` can't mark its rows, so the Name cell carries the state;
@@ -233,9 +236,9 @@ function columnsFor({
     {
       id: 'Name',
       header: 'Name',
-      // Stays in view while the metric columns scroll sideways (#195); wide enough for caret,
-      // name and badge on one line, while a long title still wraps.
-      meta: { pinned: 'left', className: `${COMPACT} min-w-56` } satisfies DataTableColumnMeta,
+      // Stays in view while the metric columns scroll sideways (#195). The library indents nested
+      // rows from 1rem, so the top level starts there too.
+      meta: { pinned: 'left', className: `${COMPACT} pl-4` } satisfies DataTableColumnMeta,
       accessorFn: (n) => (n.kind === 'unlinked' ? undefined : n.label),
       sortUndefined: 'last',
       cell: ({ row }) => {
@@ -253,7 +256,8 @@ function columnsFor({
               data-path={JSON.stringify(path)}
               disabled={disabled}
               onClick={() => onSelect(path, node.label)}
-              className="rounded text-left hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-pressed:font-semibold aria-pressed:text-accent"
+              // As wide as the name, so caret, name and badge share a line; past the cap it wraps.
+              className="w-max max-w-64 shrink-0 whitespace-normal rounded text-left hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-pressed:font-semibold aria-pressed:text-accent"
             >
               {node.label}
             </button>

@@ -60,15 +60,7 @@ export const PerformanceView = memo(function PerformanceView({
 })
 
 /** A view section: its heading, then the question it answers. */
-export function Section({
-  title,
-  sub,
-  children,
-}: {
-  title: string
-  sub: ReactNode
-  children: ReactNode
-}) {
+function Section({ title, sub, children }: { title: string; sub: ReactNode; children: ReactNode }) {
   return (
     <section aria-label={title} className="space-y-3">
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">

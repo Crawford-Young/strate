@@ -337,6 +337,18 @@ describe('controls', () => {
     expect(reposButton()).not.toHaveClass('border-accent')
   })
 
+  it('leave the count off the popover button until the first rollup lists the repos', () => {
+    rollupMock.mockReturnValue(new Promise(() => {}))
+    render(<AuditView hidden={false} onBack={() => {}} />)
+    expect(screen.getByRole('button', { name: /^Repos/ })).toHaveTextContent(/^Repos$/)
+  })
+
+  it('cut a long slug off inside its chip, with the whole of it as the title', async () => {
+    await show()
+    expect(chip('acme/web')).toHaveClass('max-w-full', 'truncate')
+    expect(chip('acme/web')).toHaveAttribute('title', 'acme/web')
+  })
+
   it('filter to any repos picked, Unlinked as the empty slug, All repos for every one', async () => {
     await show()
     fireEvent.click(chip('acme/web'))
@@ -523,6 +535,8 @@ describe('tabs', () => {
     const tabs = within(screen.getByRole('main')).getAllByRole('tab')
     expect(tabs.map((t) => t.textContent)).toEqual(['Spend', 'Performance'])
     expect(tab('Spend')).toHaveAttribute('aria-selected', 'true')
+    // The tab names the panel; a heading would say it twice and push the table down.
+    expect(screen.queryByRole('heading', { name: 'Spend' })).toBeNull()
     expect(screen.getByRole('tabpanel')).toBe(screen.getByRole('tabpanel', { name: 'Spend' }))
     openTab('Performance')
     expect(tab('Performance')).toHaveAttribute('aria-selected', 'true')
