@@ -234,7 +234,7 @@ describe('live graph', () => {
     const dots = screen.getByTestId('background')
     expect(dots).toHaveAttribute('data-variant', 'dots')
     expect(dots).toHaveAttribute('data-gap', '20')
-    expect(dots).toHaveAttribute('data-color', 'rgb(63 63 70 / 0.5)')
+    expect(dots).toHaveAttribute('data-color', 'rgb(var(--border))')
   })
 
   it('zooms out and in from the buttons', async () => {

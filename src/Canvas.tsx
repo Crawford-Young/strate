@@ -478,12 +478,7 @@ function GraphView({ graph, selected, onSelect, resizing }: GraphViewProps) {
         // Hidden (still laid out and measured) until the first frame lands: no paint off framing C.
         className={shown ? 'bg-transparent' : 'bg-transparent invisible'}
       >
-        <Background
-          variant={BackgroundVariant.Dots}
-          gap={20}
-          size={1}
-          color="rgb(63 63 70 / 0.5)"
-        />
+        <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="rgb(var(--border))" />
       </ReactFlow>
       {failure && (
         // A failed relayout keeps the last drawn graph up, under this; opaque, as the alert isn't.
