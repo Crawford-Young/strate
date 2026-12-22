@@ -450,6 +450,71 @@ fn stale_and_finished_registry_entries_are_not_live() {
     assert!(!graph.live);
 }
 
+/// A session the registry lists has its tab before any of its transcript is
+/// ingested (#227). Ingesting a session that is no `/clear` link leaves its
+/// tab as it was.
+#[test]
+fn a_listed_session_has_its_tab_before_its_transcript_is_ingested() {
+    let temp = Temp::new("listed-first");
+    let (mut store, reader) = temp.open();
+    let ended = parse_snapshot(
+        br#"[{"pid":4103,"cwd":"/work/gamma","kind":"interactive","startedAt":1791000000000,
+            "sessionId":"s-gamma","name":"gamma-3","status":"busy"}]"#,
+    )
+    .expect("entry")
+    .remove(0);
+    store
+        .apply_registry(&[
+            appeared(
+                r#"{"pid":4101,"cwd":"/work/alpha","kind":"interactive","startedAt":1791000000000,
+                    "sessionId":"s-alpha","name":"alpha-1","status":"busy"}"#,
+            ),
+            appeared(
+                r#"{"pid":4102,"cwd":"/work/beta","kind":"interactive","startedAt":1791000000000,
+                    "sessionId":"s-beta","name":"beta-2","status":"waiting","waitingFor":"permission"}"#,
+            ),
+            RegistryEvent::Appeared {
+                entry: ended.clone(),
+                at_ms: 5000,
+            },
+            RegistryEvent::Gone {
+                entry: ended,
+                last_seen_ms: 5000,
+            },
+        ])
+        .expect("registry");
+
+    let tabs = || {
+        let rows = views::workstreams(&reader).expect("workstreams");
+        rows.into_iter()
+            .map(|w| (w.session_id.expect("session"), (w.id, w.live, w.state)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = tabs();
+    assert_eq!(before.len(), 2, "gamma ended: {before:?}");
+    let (alpha, live, state) = before["s-alpha"];
+    assert_eq!((live, state), (true, AgentState::Working));
+    let (beta, live, state) = before["s-beta"];
+    assert_eq!((live, state), (true, AgentState::NeedsYou));
+    let graph = views::live_graph(&reader, alpha)
+        .expect("query")
+        .expect("alpha's graph");
+    assert!(graph.live);
+    assert_eq!(graph.agents.len(), 1);
+    assert_eq!(graph.agents[0].name.as_deref(), Some("alpha-1"));
+    let waits = views::needs_you(&reader).expect("needs_you");
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0].workstream, Some(beta));
+
+    store
+        .ingest(&batch(
+            "s-alpha.jsonl",
+            &[prompt("u1", "2026-10-08T10:00:00.000Z")],
+        ))
+        .expect("transcript");
+    assert_eq!(tabs(), before, "no /clear, so the same tabs");
+}
+
 #[test]
 fn registry_states_map_to_agent_states() {
     let temp = Temp::new("states");

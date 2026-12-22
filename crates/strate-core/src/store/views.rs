@@ -19,8 +19,10 @@
 //! hook's (#84).
 //!
 //! A tab ([`Workstream`]) is one `/clear` chain: the sessions of one
-//! process root with orchestrator records, its links. Its id is its first
-//! link's orchestrator's row id (any link's orchestrator id reads as the
+//! process root with orchestrator records or a registry row not gone (a
+//! blocked background session's too, which is not live), its links. So a
+//! listed session has its tab before its transcript is ingested (#227).
+//! Its id is its first link's orchestrator's row id (any link's orchestrator id reads as the
 //! tab in [`live_graph`]), and it draws one link: a live one first, then
 //! the latest start. It is named by that link's orchestrator: its effective
 //! charge's key (the `agent_charges` rule), else its name, its registry
@@ -334,7 +336,7 @@ fn is_live(listings: &HashMap<String, Listing>, session_id: &str) -> bool {
     listings.get(session_id).is_some_and(|l| l.live)
 }
 
-/// One link of a `/clear` chain: a session with orchestrator records.
+/// One link of a `/clear` chain: a session [`LINKS_SQL`] reads.
 struct Link {
     session_id: String,
     started_at: Option<String>,
@@ -388,13 +390,19 @@ impl Tabs {
     }
 }
 
-/// [`tabs`]' query: each session with orchestrator records, by process
-/// root (else its own id), in start order.
+/// [`tabs`]' query: each session with orchestrator records or a registry
+/// row not gone (running or blocked), by process root (else its own id), in
+/// start order. The registry half gives a listed session its tab while its
+/// transcript still waits for ingest (#227); once its row is gone, only its
+/// records keep it. Ingest is what fills the process root and the start, so
+/// a `/clear` chain's first link, and with it the tab's id, can change
+/// while indexing.
 const LINKS_SQL: &str = "SELECT ifnull(s.process_root, s.session_id), s.session_id, s.started_at,
          a.id
      FROM sessions AS s JOIN agents AS a ON a.session_id = s.session_id AND a.agent_id IS NULL
      WHERE EXISTS (SELECT 1 FROM events AS e
          WHERE e.session_id = s.session_id AND e.agent_id IS NULL)
+         OR s.session_id IN (SELECT session_id FROM registry WHERE gone = 0)
      ORDER BY 1, s.started_at IS NULL, s.started_at, s.session_id";
 
 fn tabs(conn: &Connection) -> Result<Tabs> {
@@ -2135,7 +2143,7 @@ mod tests {
         // v by 5001 ms, x on a subagent by 2000 ms, b blocked in the
         // background. g's registry row is gone, so g needs nothing. A
         // wait's start is never its row's last change (99999). Only s and
-        // v have orchestrator records, and so tabs.
+        // v have orchestrator records.
         let sql = format!(
             "             INSERT INTO sessions (session_id) VALUES ('s'), ('u'), ('v'), ('x'), ('b'),
                  ('g');
@@ -2193,9 +2201,12 @@ mod tests {
             .map(|w| (w.session_id, w.needs_you, w.state))
             .collect();
         let tab = |s: &str, n| (Some(s.to_string()), n, AgentState::NeedsYou);
-        assert_eq!(counts.len(), 2, "{counts:?}");
-        assert!(counts.contains(&tab("s", 1)), "{counts:?}");
-        assert!(counts.contains(&tab("v", 2)), "{counts:?}");
+        // Every listed session has a tab, records or not (#227); g's process
+        // is gone and it has none, so it has no tab.
+        assert_eq!(counts.len(), 5, "{counts:?}");
+        for (session, waits) in [("s", 1), ("u", 1), ("v", 2), ("x", 1), ("b", 1)] {
+            assert!(counts.contains(&tab(session, waits)), "{counts:?}");
+        }
         drop(store);
         std::fs::remove_dir_all(dir).expect("cleanup");
     }

@@ -2,9 +2,8 @@
 // every running agent beneath it, across lanes and at any depth, laid out by ELK and drawn by
 // React Flow. Selecting a node opens its transcript in the console.
 import {
-  BorderTrace,
-  Button,
-  EmptyState,
+  Alert,
+  AlertDescription,
   MOTION,
   TabsContent,
   useReducedMotionSafe,
@@ -24,7 +23,7 @@ import {
   type NodeProps,
 } from '@xyflow/react'
 import '@xyflow/react/dist/base.css'
-import { Minus, Plus } from 'lucide-react'
+import { Inbox, Minus, Plus, Workflow } from 'lucide-react'
 import {
   useCallback,
   useEffect,
@@ -46,7 +45,10 @@ import {
   type Viewport,
 } from './framing'
 import { NODE_HEIGHT, NODE_WIDTH, drawnEdges, type Point, type Positions } from './graphLayout'
+import { COVERED_RING } from './focus'
 import { useClock } from './hooks'
+import { IconButton } from './IconButton'
+import { IconEmptyState, LoadingState } from './States'
 import { useGraphLayout } from './useGraphLayout'
 
 export { agentName } from './AgentCard'
@@ -74,24 +76,27 @@ export function Canvas({
 }: CanvasProps) {
   // Outlives tab switches, so a session's count goes on while another tab shows.
   const [firstSeen] = useState(() => new Map<string, FirstSeen>())
-  if (error !== null) return <EmptyState message={`Couldn't read the store: ${error}`} />
-  if (status !== 'live') {
+  if (error !== null) {
     return (
-      <div className="flex h-full items-center justify-center gap-2 text-sm text-muted-foreground">
-        <span aria-hidden="true" className="flex">
-          <BorderTrace size="sm" />
-        </span>
-        Indexing…
+      <div className="p-4">
+        <Alert variant="destructive">
+          <AlertDescription>Couldn&apos;t read the store: {error}</AlertDescription>
+        </Alert>
       </div>
     )
   }
-  if (active === null) return <EmptyState message="No live sessions." />
+  if (status !== 'live') return <LoadingState message="Indexing…" />
+  if (active === null) return <IconEmptyState icon={Inbox} message="No live sessions." />
   return (
-    <TabsContent value={String(active.id)} className="mt-0 h-full">
+    <TabsContent
+      value={String(active.id)}
+      // The library's own ring is outside the panel, where the canvas clips it.
+      className={`mt-0 h-full focus-visible:ring-0 focus-visible:ring-offset-0 ${COVERED_RING}`}
+    >
       <SessionHeader ws={active} graph={graph ?? null} firstSeen={firstSeen} />
       {graph === null && (
         <div className="p-4 pt-16">
-          <EmptyState message="No session to draw yet." />
+          <IconEmptyState icon={Workflow} message="No session to draw yet." />
         </div>
       )}
       {graph && (
@@ -128,6 +133,7 @@ function AgentNode({
   positionAbsoluteY,
 }: NodeProps<AgentFlowNode>) {
   const { setCenter, getZoom, flowToScreenPosition } = useReactFlow()
+  const reduced = useReducedMotionSafe()
   // A departed node stays drawn through its fade, then goes.
   useEffect(() => {
     if (!onGone) return
@@ -152,7 +158,7 @@ function AgentNode({
     if (inView) return
     void setCenter(positionAbsoluteX + NODE_WIDTH / 2, positionAbsoluteY + NODE_HEIGHT / 2, {
       zoom: getZoom(),
-      duration: 200,
+      duration: reduced ? 0 : 200,
     })
   }
   return (
@@ -393,7 +399,9 @@ function GraphView({ graph, selected, onSelect, resizing }: GraphViewProps) {
     return (
       failure && (
         <div className="p-4 pt-16">
-          <EmptyState message={failure} />
+          <Alert variant="destructive">
+            <AlertDescription>{failure}</AlertDescription>
+          </Alert>
         </div>
       )
     )
@@ -470,38 +478,29 @@ function GraphView({ graph, selected, onSelect, resizing }: GraphViewProps) {
         // Hidden (still laid out and measured) until the first frame lands: no paint off framing C.
         className={shown ? 'bg-transparent' : 'bg-transparent invisible'}
       >
-        <Background
-          variant={BackgroundVariant.Dots}
-          gap={20}
-          size={1}
-          color="rgb(63 63 70 / 0.5)"
-        />
+        <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="rgb(var(--border))" />
       </ReactFlow>
       {failure && (
-        // A failed relayout keeps the last drawn graph up, under this line.
-        <p role="alert" className="absolute bottom-3 left-4 z-10 text-xs text-destructive">
-          {failure}
-        </p>
+        // A failed relayout keeps the last drawn graph up, under this; opaque, as the alert isn't.
+        <div className="absolute bottom-3 left-4 z-10 max-w-[calc(100%-2rem)] rounded-r-lg bg-background">
+          <Alert variant="destructive">
+            <AlertDescription>{failure}</AlertDescription>
+          </Alert>
+        </div>
       )}
       <div className="absolute right-3 top-3 z-10 flex gap-0.5 rounded-md border border-border bg-surface p-px">
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label="Zoom out"
+        <IconButton
+          label="Zoom out"
+          icon={Minus}
           onClick={() => void flow.zoomOut()}
           className="size-7"
-        >
-          <Minus aria-hidden className="size-4" />
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label="Zoom in"
+        />
+        <IconButton
+          label="Zoom in"
+          icon={Plus}
           onClick={() => void flow.zoomIn()}
           className="size-7"
-        >
-          <Plus aria-hidden className="size-4" />
-        </Button>
+        />
       </div>
     </>
   )
@@ -530,23 +529,31 @@ function seenAt(firstSeen: Map<string, FirstSeen>, graph: LiveGraph | null): num
   return at
 }
 
-/** The tab's name and the one line over the canvas. */
+/**
+ * The tab's name and the one line over the canvas, on a scrim so nodes panned under it stay out of
+ * the text. The outer box ends short of the zoom buttons (`right-24`); the inner one is as wide as
+ * its text, up to that, and cuts what doesn't fit, which its titles give on hover.
+ */
 function SessionHeader({ ws, graph, firstSeen }: SessionHeaderProps) {
   return (
-    <div className="pointer-events-none absolute left-4 top-3.5 z-10 flex flex-col gap-0.5">
-      <h2 className="font-mono text-sm font-semibold">{ws.name}</h2>
-      {ws.cloud ? (
-        <CloudText ws={ws} graph={graph} />
-      ) : (
-        // A reread with no new run time (a store change elsewhere) or a return from another tab
-        // keeps the count going; a new run time starts it again.
-        <SessionText
-          key={`${graph?.sessionId}:${graph?.runMs}`}
-          ws={ws}
-          graph={graph}
-          firstSeen={firstSeen}
-        />
-      )}
+    <div className="pointer-events-none absolute left-2 right-24 top-2.5 z-10 flex">
+      <div className="pointer-events-auto flex min-w-0 flex-col gap-0.5 rounded-md bg-background/70 px-2 py-1 backdrop-blur-sm">
+        <h2 title={ws.name} className="truncate font-mono text-sm font-semibold">
+          {ws.name}
+        </h2>
+        {ws.cloud ? (
+          <CloudText ws={ws} graph={graph} />
+        ) : (
+          // A reread with no new run time (a store change elsewhere) or a return from another tab
+          // keeps the count going; a new run time starts it again.
+          <SessionText
+            key={`${graph?.sessionId}:${graph?.runMs}`}
+            ws={ws}
+            graph={graph}
+            firstSeen={firstSeen}
+          />
+        )}
+      </div>
     </div>
   )
 }
@@ -555,16 +562,22 @@ function SessionHeader({ ws, graph, firstSeen }: SessionHeaderProps) {
 function CloudText({ ws, graph }: { ws: Workstream; graph: LiveGraph | null }) {
   const roster = graph?.roster ?? null
   const now = useClock(roster?.writtenAtMs ?? 0)
-  return <p className="text-xs tabular-nums text-muted-foreground">{cloudLine(ws, roster, now)}</p>
+  const line = cloudLine(ws, roster, now)
+  return (
+    <p title={line} className="truncate text-xs tabular-nums text-muted-foreground">
+      {line}
+    </p>
+  )
 }
 
 /** The session line, its run time ticking on from when it was first seen, as its minutes change. */
 function SessionText({ ws, graph, firstSeen }: SessionHeaderProps) {
   const [readAt] = useState(() => seenAt(firstSeen, graph))
   const now = useClock(readAt - (graph?.runMs ?? 0))
+  const line = sessionLine(ws, graph, now - readAt)
   return (
-    <p className="text-xs tabular-nums text-muted-foreground">
-      {sessionLine(ws, graph, now - readAt)}
+    <p title={line} className="truncate text-xs tabular-nums text-muted-foreground">
+      {line}
     </p>
   )
 }

@@ -133,6 +133,7 @@ describe('reading', () => {
   it('says so when the agent has no records yet', async () => {
     render(<AgentTranscript agent={7} working={false} version={0} labelledBy="heading" />)
     expect(await screen.findByText('No transcript records yet.')).toBeInTheDocument()
+    expect(document.querySelector('svg')).toBeInTheDocument()
   })
 
   it('scrolls in one keyboard-reachable container named once, by the list', async () => {
@@ -143,14 +144,15 @@ describe('reading', () => {
     const box = list.parentElement as HTMLElement
     expect(box).toHaveAttribute('tabIndex', '0')
     expect(box).not.toHaveAttribute('aria-label')
+    expect(box).toHaveClass('focus-visible:ring-2', 'focus-visible:ring-inset')
   })
 
   it('reports a read error', async () => {
     transcriptMock.mockRejectedValue('database is locked')
     render(<AgentTranscript agent={7} working={false} version={0} labelledBy="heading" />)
-    expect(
-      await screen.findByText("Couldn't read the transcript: database is locked"),
-    ).toBeInTheDocument()
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      "Couldn't read the transcript: database is locked",
+    )
   })
 
   it('reads only what follows its cursor on a store change and appends it', async () => {

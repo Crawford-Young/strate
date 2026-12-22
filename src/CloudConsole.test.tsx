@@ -84,6 +84,25 @@ describe('CloudConsole', () => {
     expect(updated).toHaveAttribute('dateTime', '2026-12-03T09:50:00Z')
   })
 
+  it('sets its times in tabular mono figures', () => {
+    render(<CloudConsole agent={agent()} cloud={info()} roster={roster()} labelledBy="h" />)
+    expect(within(row('Updated')).getByText(/\d\d:\d\d:\d\d/)).toHaveClass(
+      'font-mono',
+      'tabular-nums',
+    )
+    expect(within(row('Roster')).getByText('written 5m ago')).toHaveClass(
+      'font-mono',
+      'tabular-nums',
+    )
+  })
+
+  it('scrolls from the keyboard, ringed inside its own box', () => {
+    render(<CloudConsole agent={agent()} cloud={info()} roster={roster()} labelledBy="h" />)
+    const region = screen.getByRole('region')
+    expect(region).toHaveAttribute('tabIndex', '0')
+    expect(region).toHaveClass('relative', 'focus-visible:ring-2', 'focus-visible:ring-inset')
+  })
+
   it('says cost, context and transcript are unknown, never 0', () => {
     render(<CloudConsole agent={agent()} cloud={info()} roster={roster()} labelledBy="h" />)
     expect(row('Cost')).toHaveTextContent('unknown')

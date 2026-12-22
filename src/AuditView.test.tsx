@@ -242,9 +242,9 @@ describe('loading', () => {
 
   it('says it is loading until the first rollup lands', async () => {
     render(<AuditView hidden={false} onBack={() => {}} />)
-    expect(screen.getByText('Loading…')).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('Loading audit…')
     await screen.findByRole('region', { name: 'Breakdown' })
-    expect(screen.queryByText('Loading…')).not.toBeInTheDocument()
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
   })
 
   it('reports a failed rollup', async () => {
@@ -1018,7 +1018,7 @@ describe('scrolling', () => {
 })
 
 describe('control bar', () => {
-  it('is the only bar: the Audit heading at its start, ‹ Live at its end, going back', async () => {
+  it('is the only bar: the Audit heading at its start, Back to live at its end, going back', async () => {
     const onBack = vi.fn()
     await show({ onBack })
     const heading = screen.getByRole('heading', { level: 1, name: 'Audit' })
@@ -1035,9 +1035,39 @@ describe('control bar', () => {
     const buttons = within(bar)
       .getAllByRole('button')
       .map((b) => b.textContent)
-    expect(buttons.slice(-3)).toEqual(['Refresh GitHub', 'Export CSV', 'Live'])
-    fireEvent.click(screen.getByRole('button', { name: 'Live' }))
+    expect(buttons.slice(-3)).toEqual(['Refresh GitHub', 'Export CSV', 'Back to live'])
+    fireEvent.click(screen.getByRole('button', { name: 'Back to live' }))
     expect(onBack).toHaveBeenCalledOnce()
+  })
+})
+
+describe('keyboard focus', () => {
+  const RING = ['focus-visible:ring-2', 'focus-visible:ring-inset', 'focus-visible:ring-ring']
+
+  it('rings each place focus is sent to, and the scrolling timeline', async () => {
+    await show()
+    expect(screen.getByRole('heading', { level: 1, name: 'Audit' })).toHaveClass(...RING)
+    // On top, since the table's sticky column would cover a ring of its own.
+    const over = RING.map((c) => c.replace('visible:', 'visible:after:'))
+    expect(region('Breakdown')).toHaveClass('relative', ...over)
+    fireEvent.click(rowButton('acme/web'))
+    const detail = screen.getByRole('complementary', { name: 'Row detail' })
+    expect(await within(detail).findByRole('region', { name: 'acme/web' })).toHaveClass(...RING)
+  })
+
+  it('rings the Spend and Performance tabs inside their own box, like the other tabs', async () => {
+    await show()
+    for (const name of ['Spend', 'Performance'])
+      expect(tab(name)).toHaveClass(...RING, 'focus-visible:ring-offset-0')
+  })
+})
+
+describe('row detail close button', () => {
+  it('names its icon in a tooltip', async () => {
+    await show()
+    fireEvent.click(rowButton('acme/web'))
+    fireEvent.focus(screen.getByRole('button', { name: 'Close row detail' }))
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('Close row detail')
   })
 })
 

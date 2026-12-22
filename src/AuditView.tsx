@@ -1,5 +1,5 @@
 // The full-screen Audit view (#27): one bar (the "Audit" heading, the controls, Refresh GitHub,
-// Export CSV and "‹ Live"), then two tabs. Spend holds the KPI tiles, a daily chart stacked by
+// Export CSV and "Back to live"), then two tabs. Spend holds the KPI tiles, a daily chart stacked by
 // the tree's top rows, the tree table with its breakdown columns (#54) and, docked below, the
 // selected row's timeline; Performance holds the performance sections (#51). One read serves the
 // chart and the tree. It stays mounted while hidden, like LiveShell, reads nothing then, and
@@ -9,7 +9,6 @@ import {
   Alert,
   AlertDescription,
   Button,
-  EmptyState,
   ResizableHandle,
   ResizablePanel,
   ResizablePanelGroup,
@@ -35,8 +34,10 @@ import { AuditControls, PRESET_DAYS, type Controls } from './AuditControls'
 import { AuditDetail } from './AuditDetail'
 import { AuditTable } from './AuditTable'
 import { toCsv } from './csv'
+import { COVERED_RING } from './focus'
 import { money } from './format'
 import { KpiTiles, PerformanceView } from './PerformanceView'
+import { LoadingState } from './States'
 import { useAudit } from './useAudit'
 import { usePerformance } from './usePerformance'
 
@@ -46,6 +47,9 @@ interface AuditViewProps {
 }
 
 type Tab = 'spend' | 'performance'
+
+// The library's offset ring, drawn inside the tab's box, as on the live view's tabs.
+const TAB_RING = 'focus-visible:ring-inset focus-visible:ring-offset-0'
 
 const START: Controls = {
   range: '7d',
@@ -146,7 +150,7 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
           <h1
             ref={headingRef}
             tabIndex={-1}
-            className="pl-1 text-sm font-bold tracking-tight outline-none"
+            className="rounded px-1 text-sm font-bold tracking-tight outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             Audit
           </h1>
@@ -173,10 +177,10 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
             >
               Export CSV
             </Button>
-            {/* "‹ Live" sits where the live header's Audit button does, so the two swap in place. */}
+            {/* It sits where the live header's "Open audit" does, so the two swap in place. */}
             <Button variant="outline" size="sm" onClick={onBack} className="gap-1.5">
               <ChevronLeft aria-hidden className="size-3.5" />
-              Live
+              Back to live
             </Button>
           </>
         }
@@ -207,7 +211,7 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
               </Alert>
             )}
             {main.audit === null ? (
-              main.error === null && <EmptyState message="Loading…" />
+              main.error === null && <LoadingState message="Loading audit…" />
             ) : (
               <>
                 {main.audit.githubErrors.length > 0 && (
@@ -215,8 +219,12 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
                 )}
                 <Tabs value={tab} onValueChange={(t) => setTab(t as Tab)}>
                   <TabsList>
-                    <TabsTrigger value="spend">Spend</TabsTrigger>
-                    <TabsTrigger value="performance">Performance</TabsTrigger>
+                    <TabsTrigger value="spend" className={TAB_RING}>
+                      Spend
+                    </TabsTrigger>
+                    <TabsTrigger value="performance" className={TAB_RING}>
+                      Performance
+                    </TabsTrigger>
                   </TabsList>
                   {/* Both stay mounted, so a table keeps its expanded rows and its sort. */}
                   <TabsContent
@@ -248,7 +256,7 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
                       ref={breakdownRef}
                       aria-label="Breakdown"
                       tabIndex={-1}
-                      className="outline-none"
+                      className={`relative outline-none ${COVERED_RING}`}
                     >
                       <AuditTable
                         root={main.audit.root}
