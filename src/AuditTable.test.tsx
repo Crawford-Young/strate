@@ -83,6 +83,66 @@ describe('AuditTable', () => {
   })
 })
 
+describe('layout', () => {
+  const NUMERIC = [
+    'Elapsed',
+    'Active',
+    'Agent-hours (wall)',
+    'Waiting on you',
+    '$',
+    'Tokens',
+    'Sessions',
+    'Agents',
+    'Peer messages',
+    'Progress',
+  ]
+
+  it('pads every header and cell compactly', () => {
+    render(table([web]))
+    for (const cell of [
+      ...screen.getAllByRole('columnheader'),
+      ...within(row('acme/web')).getAllByRole('cell'),
+    ])
+      expect(cell).toHaveClass('px-2.5', 'py-2')
+  })
+
+  it('sets the numeric columns, and only them, right-aligned in tabular mono', () => {
+    render(table([web]))
+    const cells = within(row('acme/web')).getAllByRole('cell')
+    const numeric = screen.getAllByRole('columnheader').filter((h, i) => {
+      const right = h.classList.contains('text-right')
+      expect((cells[i] as HTMLElement).classList.contains('text-right')).toBe(right)
+      if (right) expect(cells[i]).toHaveClass('font-mono', 'tabular-nums')
+      return right
+    })
+    expect(numeric.map((h) => h.textContent)).toEqual(NUMERIC)
+  })
+
+  it('keeps a row to one line: the Name column has a floor, numbers never wrap', () => {
+    render(table([web]))
+    const [name, elapsed] = within(row('acme/web')).getAllByRole('cell')
+    expect(name).toHaveClass('min-w-56')
+    expect(elapsed).toHaveClass('[&:is(td)]:whitespace-nowrap')
+  })
+
+  it('marks the selected row, and only it, for the row-wide tint', () => {
+    const marked = () =>
+      screen
+        .getAllByRole('row')
+        .filter((r) => r.querySelector('[data-state=selected]'))
+        .map((r) => within(r).getAllByRole('cell')[0]?.textContent)
+    const { container, rerender } = render(table([web, api]))
+    expect(marked()).toEqual([])
+    rerender(table([web, api], { selected: [['repo', 'acme/api']] }))
+    expect(marked()).toEqual([expect.stringContaining('acme/api')])
+    // Every cell takes the tint, the pinned Name one included, which is opaque.
+    const tint = '[&_tr:has([data-state=selected])>td]:bg-surface-raised'
+    expect([...container.querySelectorAll('div')].some((d) => d.classList.contains(tint))).toBe(
+      true,
+    )
+  })
+})
+
 describe('level badges', () => {
   it('names the level of every row, agents straight under the PR, Unlinked as no issue', () => {
     const chain = node('repo', 'acme/web', {}, [
