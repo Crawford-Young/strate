@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rusqlite::OptionalExtension;
 use strate_core::engine::{Config, Engine, Status};
 use strate_core::github;
 use strate_core::hooks::HookOptions;
@@ -255,10 +256,12 @@ fn registry_polls_are_applied_while_a_discovery_pass_runs() {
     let reader = Store::open_reader(temp.db()).expect("reader");
     let listed = runs.load(Ordering::SeqCst);
     wait_for("a poll run during the pass", || {
-        let name: String = reader
+        // No row until the first poll is stored.
+        let name: Option<String> = reader
             .query_row("SELECT name FROM registry", [], |r| r.get(0))
-            .expect("row");
-        name["poll-".len()..].parse::<usize>().expect("run") > listed
+            .optional()
+            .expect("registry");
+        name.is_some_and(|n| n["poll-".len()..].parse::<usize>().expect("run") > listed)
     });
 
     meta.write_all(br#"{"agentType":"implementer","toolUseId":"toolu_1"}"#)
