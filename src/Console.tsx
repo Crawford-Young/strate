@@ -3,8 +3,9 @@
 // results complete their pending calls in place. It follows the newest entry while the reader is at
 // the bottom. Mount one per agent (`key` it by the agent): a new agent starts at its own bottom.
 import {
+  Alert,
+  AlertDescription,
   Badge,
-  EmptyState,
   Transcript,
   TranscriptText,
   TranscriptThinking,
@@ -14,6 +15,7 @@ import {
   TranscriptUserTurn,
   type TranscriptToolCallProps,
 } from '@crawfordyoung/ui'
+import { ScrollText } from 'lucide-react'
 import { useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
 import {
   agentTranscript,
@@ -23,6 +25,7 @@ import {
 } from './api'
 import { clockTime } from './format'
 import { useLoad } from './hooks'
+import { IconEmptyState, LoadingState } from './States'
 
 /** How close to the bottom, in pixels, still counts as reading the newest entry. */
 const FOLLOW_SLACK_PX = 16
@@ -190,10 +193,18 @@ export function AgentTranscript({ agent, working, version, labelledBy }: AgentTr
     if (el && follow.current) el.scrollTop = el.scrollHeight
   }, [entries])
 
-  if (shown === null) return <EmptyState message="Reading the transcript…" />
-  if ('error' in shown)
-    return <EmptyState message={`Couldn't read the transcript: ${shown.error}`} />
-  if (shown.value.entries.length === 0) return <EmptyState message="No transcript records yet." />
+  if (shown === null) return <LoadingState message="Reading the transcript…" />
+  if ('error' in shown) {
+    return (
+      <div className="p-3">
+        <Alert variant="destructive">
+          <AlertDescription>Couldn&apos;t read the transcript: {shown.error}</AlertDescription>
+        </Alert>
+      </div>
+    )
+  }
+  if (shown.value.entries.length === 0)
+    return <IconEmptyState icon={ScrollText} message="No transcript records yet." />
   return (
     // A stop of its own, so the keyboard can scroll it too; the console's heading names it and
     // the list inside carries a name of its own.
@@ -206,7 +217,7 @@ export function AgentTranscript({ agent, working, version, labelledBy }: AgentTr
         const el = e.currentTarget
         follow.current = el.scrollHeight - el.scrollTop - el.clientHeight <= FOLLOW_SLACK_PX
       }}
-      className="relative min-h-0 flex-1 overflow-y-auto p-3"
+      className="relative min-h-0 flex-1 overflow-y-auto p-3 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
     >
       {/* Each entry keeps its record's key for good, so a completed call updates in place. */}
       {list}

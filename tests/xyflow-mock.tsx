@@ -16,8 +16,8 @@ const renders: ReactFlowProps[] = []
 /** The props the flow last rendered with. */
 export const flowProps = (): ReactFlowProps => renders.at(-1) ?? {}
 
-/** Every `setCenter` call: where the view was centred, at what zoom. */
-export const centerCalls: { x: number; y: number; zoom?: number }[] = []
+/** Every `setCenter` call: where the view was centred, at what zoom, over how long. */
+export const centerCalls: { x: number; y: number; zoom?: number; duration?: number }[] = []
 
 /** Every `fitView` call, as the flow's own re-fit would make it. */
 export const fitView = vi.fn<(options?: unknown) => Promise<boolean>>(() => Promise.resolve(true))
@@ -44,8 +44,8 @@ const flow = {
   zoomOut: () => Promise.resolve(zoomCalls.push('out') > 0),
   getZoom: () => 1,
   flowToScreenPosition: (p: { x: number; y: number }) => p,
-  setCenter: (x: number, y: number, options?: { zoom?: number }) =>
-    Promise.resolve(centerCalls.push({ x, y, zoom: options?.zoom }) > 0),
+  setCenter: (x: number, y: number, options?: { zoom?: number; duration?: number }) =>
+    Promise.resolve(centerCalls.push({ x, y, ...options }) > 0),
   fitView,
   setViewport,
 }
