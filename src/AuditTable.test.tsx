@@ -127,7 +127,7 @@ describe('layout', () => {
       expect(cell).toHaveClass('whitespace-nowrap')
     // The name is as wide as its text up to a cap, and wraps past it; the badge never shrinks.
     const name = screen.getByRole('button', { name: 'acme/web' })
-    expect(name).toHaveClass('w-max', 'max-w-64', 'shrink-0', 'whitespace-normal')
+    expect(name).toHaveClass('w-max', 'max-w-64', 'shrink-0', 'whitespace-normal', 'wrap-anywhere')
   })
 
   it('pads the Name column as the library indents from, so every level steps the same', () => {

@@ -256,8 +256,9 @@ function columnsFor({
               data-path={JSON.stringify(path)}
               disabled={disabled}
               onClick={() => onSelect(path, node.label)}
-              // As wide as the name, so caret, name and badge share a line; past the cap it wraps.
-              className="w-max max-w-64 shrink-0 whitespace-normal rounded text-left hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-pressed:font-semibold aria-pressed:text-accent"
+              // As wide as the name, so caret, name and badge share a line; past the cap it wraps,
+              // mid-token if need be (window names have no spaces).
+              className="w-max max-w-64 shrink-0 whitespace-normal wrap-anywhere rounded text-left hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-pressed:font-semibold aria-pressed:text-accent"
             >
               {node.label}
             </button>
