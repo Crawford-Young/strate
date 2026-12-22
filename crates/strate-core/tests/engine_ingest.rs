@@ -293,6 +293,67 @@ fn stop_returns_while_a_discovery_pass_runs() {
     drop(meta);
 }
 
+/// A transcript truncated and regrown past its offset (#209) while a
+/// discovery pass still reads (#227) is ingested again from 0 at once: its
+/// session keeps its live tab, no record doubles, and the pass's edge lands
+/// after.
+#[cfg(unix)]
+#[test]
+fn a_transcript_regrown_while_a_discovery_pass_runs_is_read_again() {
+    let temp = Temp::new("regrown-mid-discovery");
+    let pipe = held_meta(&temp);
+    let (_changes, on_change) = counter();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let engine = Engine::start(temp.config(Some(registry(runs)), None), on_change).expect("start");
+    let mut meta = pass_in(pipe);
+
+    let reader = Store::open_reader(temp.db()).expect("reader");
+    let tabs = || {
+        let rows = views::workstreams(&reader).expect("workstreams");
+        rows.into_iter().map(|w| (w.id, w.live)).collect::<Vec<_>>()
+    };
+    wait_for("the live tab", || matches!(tabs()[..], [(_, true)]));
+    let before = tabs();
+
+    // Over the old bytes in one write, so the file is never seen shorter:
+    // only the check before the offset tells it from an append.
+    let user = |uuid: &str| {
+        line(serde_json::json!({"type": "user", "uuid": uuid,
+            "timestamp": "2026-10-08T10:01:00.000Z", "cwd": "/work/alpha",
+            "message": {"role": "user", "content": "Dolor sit amet."}}))
+    };
+    let regrown = [user("u3"), session_lines(), user("u4")].concat();
+    OpenOptions::new()
+        .write(true)
+        .open(temp.root().join("projects/-work-alpha/s-alpha.jsonl"))
+        .expect("open")
+        .write_all(regrown.as_bytes())
+        .expect("rewrite");
+
+    let stored = || {
+        let mut stmt = reader
+            .prepare("SELECT ifnull(uuid, 'title') FROM events ORDER BY 1")
+            .expect("prepare");
+        let rows = stmt.query_map([], |r| r.get(0)).expect("query");
+        rows.map(|u| u.expect("uuid")).collect::<Vec<String>>()
+    };
+    wait_for("the rewrite stored", || stored().contains(&"u4".into()));
+    assert_eq!(stored(), ["title", "u1", "u2", "u3", "u4"], "each once");
+    assert_eq!(tabs(), before, "the same live tab");
+
+    let edges = || -> i64 {
+        reader
+            .query_row("SELECT count(*) FROM edges", [], |r| r.get(0))
+            .expect("edges")
+    };
+    assert_eq!(edges(), 0, "the pass is still held open");
+    meta.write_all(br#"{"agentType":"implementer","toolUseId":"toolu_1"}"#)
+        .expect("meta");
+    drop(meta);
+    wait_for("the pass's edge", || edges() == 1);
+    engine.stop();
+}
+
 #[test]
 fn a_restart_reads_no_indexed_bytes() {
     let temp = Temp::new("restart");

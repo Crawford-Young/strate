@@ -63,6 +63,7 @@ fn batch(path: &Path, lines: Vec<Value>) -> Batch {
                 volume: 0,
                 index: 0,
             },
+            check: None,
         }),
     }
 }
