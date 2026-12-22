@@ -16,7 +16,8 @@
 //!   text decides what a block is: an open tag with no closing tag of its name
 //!   after it is plain text, tag and all, else its block runs to the first
 //!   such close, over any open tag between; and a closed block a human quotes
-//!   reads as sent, from whoever its tag names. Every
+//!   reads as sent, from whoever its tag names (a slash command's record stays
+//!   one `/name args` entry, whatever its args quote). Every
 //!   `<system-reminder>` and `<side-sessions-event>` block is stripped first;
 //!   a record with nothing left is none.
 //! - A `user` record of origin `peer` (#138; every real one is `isMeta`) is
