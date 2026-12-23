@@ -327,13 +327,13 @@ fn the_roster_draws_as_cloud_tabs_each_root_over_its_tree() {
     assert_eq!(root.name.as_deref(), Some("Lorem director"));
     assert_eq!(root.model.as_deref(), Some("claude-opus-5-5"));
     let info = root.cloud.as_ref().expect("cloud info");
-    assert_eq!(info.status, Status::Working);
+    assert_eq!(info.status, Some(Status::Working));
     assert_eq!(
         info.url.as_deref(),
         Some("https://claude.ai/code/session_lorem1")
     );
     assert_eq!(info.tags, ["lorem", "company"]);
-    assert_eq!(info.updated_at, "2026-12-03T09:59:00Z");
+    assert_eq!(info.updated_at.as_deref(), Some("2026-12-03T09:59:00Z"));
     let worker = by_session(&g, "session_lorem3");
     assert_eq!(worker.parent, Some(id("session_lorem2")));
     assert_eq!(worker.role.as_deref(), Some("implementer"));

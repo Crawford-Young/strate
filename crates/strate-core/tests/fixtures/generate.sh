@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerates the synthetic fixtures (claude-home/ for discovery, workstreams-home/ for #13, cost-home/ for #14, audit-home/ and github/audit-home.json for #26, nest-home/ and github/nest-home.json for #47, perf-home/ and github/perf-home.json for #51, directs-home/ for #53, chain-home/ for #63, teams-home/ for #83, model-home/ and github/model-home.json for #107, lanes-home/ for #108, peers-home/ for #133, sender-home/ for #119, peer-home/ for #138, search-home/ for #20, cloud/ for #178). Field names come from
+# Regenerates the synthetic fixtures (claude-home/ for discovery, workstreams-home/ for #13, cost-home/ for #14, audit-home/ and github/audit-home.json for #26, nest-home/ and github/nest-home.json for #47, perf-home/ and github/perf-home.json for #51, directs-home/ for #53, chain-home/ for #63, teams-home/ for #83, model-home/ and github/model-home.json for #107, lanes-home/ for #108, peers-home/ for #133, sender-home/ for #119, peer-home/ for #138, search-home/ for #20, launch-home/ for #113, cloud/ for #178). Field names come from
 # the "~/.claude format, as observed" comment on strate #10; every value is a placeholder.
 set -eu
 cd "$(dirname "$0")/.."
@@ -1124,6 +1124,44 @@ swork $G1 $G1 /work/ipsum -work-ipsum g1 2026-12-06T08:00:00 2026-12-06T08:20:00
 ssub $H1 /work/hub -work-hub a9000000000000001 h1 2026-12-05T09:02:00 2026-12-05T09:05:00 'Lorem index sit'
 ssub $H2 /work/hub -work-hub a9000000000000002 h2 2026-12-08T22:50:00 2026-12-08T23:20:00 'Dolor layout amet'
 ssub $T1 /work/ipsum -work-ipsum a9000000000000003 t1 2026-12-07T09:00:00 2026-12-07T09:10:00 'Amet INDEX elit'
+# ---- launch-home: cloud sessions started from here (#113); hand values in tests/cloud_launch.rs ----
+# 2026-12-12Z. CL runs `claude --cloud` with a two-line task: the CLI prints
+# session_launch1 and its page, with a query. Its second launch fails
+# ("ok":false), and its third command only messages session_launch1, so it
+# starts nothing. Its subagent W runs `claude -p --environment`, whose JSON
+# result names session_launch2, its title and its page.
+LH=fixtures/launch-home
+CL=5e55c1c1-0000-4000-8000-0000000000a1
+CW=a9200000000000001
+CLD="$LH/projects/-work-launch"
+rm -rf "$LH"
+mkdir -p "$CLD/$CL/subagents"
+cshell() { # time uuid toolUseId model usage command (JSON-escaped): a Bash call
+  areply "$1" "$2" "req_$2" "$4" "$5" "$(ktool "$3" Bash "{\"command\":\"$6\",\"description\":\"Lorem\"}")"
+}
+cout() { # time uuid toolUseId stdout (JSON-escaped): what it printed
+  aenv "$1" "$2"; echo "{$AE,\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"$3\",\"content\":\"$4\",\"is_error\":false}]},\"toolUseResult\":{\"stdout\":\"$4\",\"stderr\":\"\",\"interrupted\":false}}"
+}
+CP=https://claude.ai/code
+CT=2026-12-12T10
+aat $CL /work/launch "\"isSidechain\":false,\"session_id\":\"$CL\""
+{ aprompt $CT:00:00 cl-01
+  cshell $CT:01:00 cl-02 toolu_cl1 $OPUS "$UO" 'claude --cloud \"Lorem ipsum dolor.\nSit amet.\"'
+  cout $CT:01:05 cl-03 toolu_cl1 "Session ID: session_launch1\\nView: $CP/session_launch1?from=cli&m=0"
+  cshell $CT:02:00 cl-04 toolu_cl2 $OPUS "$UO" 'claude -p \"Lorem.\" --environment ccpool_lorem1 --output-format json'
+  cout $CT:02:05 cl-05 toolu_cl2 '{\"ok\":false,\"error\":\"lorem\"}'
+  cshell $CT:03:00 cl-06 toolu_cl3 $OPUS "$UO" 'claude -p \"Ipsum.\" --cloud session_launch1'
+  cout $CT:03:05 cl-07 toolu_cl3 "Session ID: session_launch1\\nView: $CP/session_launch1"
+  areply $CT:04:00 cl-08 req_cl-08 $OPUS "$UO" "$(ktool toolu_cl4 Agent '{"subagent_type":"implementer","description":"Lorem","prompt":"Lorem ipsum."}')"
+  aresult $CT:06:00 cl-09 toolu_cl4
+} > "$CLD/$CL.jsonl"
+aat $CL /work/launch "\"isSidechain\":true,\"agentId\":\"$CW\""
+{ atask $CT:04:10 cw-01
+  cshell $CT:05:00 cw-02 toolu_cw1 $SONNET "$US" 'claude -p \"Amet elit.\" --environment ccpool_lorem1 --output-format json'
+  cout $CT:05:05 cw-03 toolu_cw1 "{\\\"ok\\\":true,\\\"session_id\\\":\\\"session_launch2\\\",\\\"title\\\":\\\"Dolor title\\\",\\\"url\\\":\\\"$CP/session_launch2\\\",\\\"pool_id\\\":\\\"ccpool_lorem1\\\"}"
+} > "$CLD/$CL/subagents/agent-$CW.jsonl"
+mmeta implementer "Lorem task" '"toolUseId":"toolu_cl4"' > "$CLD/$CL/subagents/agent-$CW.meta.json"
+
 # The cloud roster (#178; cloud/): issue comments as `gh api
 # repos/{o}/{r}/issues/{n}/comments?per_page=100&page=N` returns them.
 # page1.json is a full page of 100: 97 plain comments, an older roster, a

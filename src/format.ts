@@ -1,5 +1,6 @@
 // Display formatting for the shell, following the mockup's copy.
 import type { AgentNodeState } from '@crawfordyoung/ui'
+import { localDay } from './audit'
 import type { AgentState, CloudRoster, CloudStatus, Lane, LiveGraph, Workstream } from './api'
 
 /** Dollars to the cent; a dash when nothing is priced. */
@@ -38,6 +39,13 @@ export function clockTime(iso: string): string {
   return `${pad(t.getHours())}:${pad(t.getMinutes())}:${pad(t.getSeconds())}`
 }
 
+/** The local days a span of ms times covers, `2026-10-12` or `2026-10-12 to 2026-10-14`. */
+export function daySpan(firstMs: number | null, lastMs: number | null): string | null {
+  if (firstMs === null || lastMs === null) return null
+  const [first, last] = [localDay(new Date(firstMs)), localDay(new Date(lastMs))]
+  return first === last ? first : `${first} to ${last}`
+}
+
 /** Each state in words. */
 export const STATE_LABEL = {
   working: 'working',
@@ -54,6 +62,11 @@ export const CLOUD_STATUS_LABEL = {
   completed: 'completed',
   failed: 'failed',
 } as const satisfies Record<CloudStatus, string>
+
+/** A cloud status in words; null (a launch the roster doesn't list) is unknown, never idle. */
+export function cloudStatusLabel(status: CloudStatus | null): string {
+  return status === null ? 'unknown' : CLOUD_STATUS_LABEL[status]
+}
 
 /** How long ago the roster was written, in whole minutes; a clock behind the writer's reads as just now. */
 export function rosterAge(writtenAtMs: number, nowMs: number): string {

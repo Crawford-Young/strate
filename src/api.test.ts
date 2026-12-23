@@ -13,6 +13,7 @@ import {
   needsYou,
   onStoreChanged,
   openCloudSession,
+  search,
   status,
   workstreamCosts,
   workstreams,
@@ -49,6 +50,12 @@ describe('commands', () => {
     invokeMock.mockResolvedValueOnce(answer)
     await expect(call()).resolves.toEqual(answer)
     expect(invokeMock).toHaveBeenCalledWith(command)
+  })
+
+  it('search passes the query and the most it wants', async () => {
+    invokeMock.mockResolvedValueOnce([])
+    await expect(search('lorem 2026-10-12', 50)).resolves.toEqual([])
+    expect(invokeMock).toHaveBeenCalledWith('search', { query: 'lorem 2026-10-12', limit: 50 })
   })
 
   it('live_graph passes the workstream id', async () => {

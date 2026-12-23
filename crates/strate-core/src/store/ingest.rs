@@ -588,6 +588,7 @@ fn record(
             .execute(params![results, status])?;
     }
     let launch = if acct.tool_uses.is_some() || acct.tool_results.is_some() {
+        super::cloud_launch::record(conn, agent, value, true)?;
         model::launch_record(conn, agent, value, true)?
     } else {
         false

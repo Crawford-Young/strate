@@ -74,14 +74,18 @@ export type Lane = 'subagent' | 'background-session' | 'interactive' | 'cloud' |
 /** A cloud session's status as claude.ai buckets it; `blocked` waits on you. */
 export type CloudStatus = 'working' | 'blocked' | 'review_ready' | 'completed' | 'failed'
 
-/** What the roster says of a cloud session beyond the graph's fields (#178). */
+/**
+ * What is known of a cloud session beyond the graph's fields: its roster entry (#178), or only its
+ * link when the roster doesn't list a session a local agent launched (#113).
+ */
 export interface CloudAgent {
-  status: CloudStatus
-  /** Its claude.ai/code page; null when the roster gives none. */
+  /** Null (unknown) for a launched session the roster doesn't list. */
+  status: CloudStatus | null
+  /** Its claude.ai/code page; null when neither the roster nor its launch gives one. */
   url: string | null
   tags: string[]
-  /** When the roster last saw it change (RFC 3339, as written). */
-  updatedAt: string
+  /** When the roster last saw it change (RFC 3339, as written); null as `status` is. */
+  updatedAt: string | null
 }
 
 /** How fresh the cloud roster is, and whether its last read failed. */
@@ -148,8 +152,9 @@ export interface GraphAgent {
   /** The git branch it works on; null when unrecorded. */
   gitBranch: string | null
   /**
-   * A cloud session's roster entry; null on a local agent. A cloud agent's cost, context and
-   * transcript are unknown (null, never 0): they stay on the server.
+   * A cloud session's roster entry, or what its launch says of it (#113); null on a local agent.
+   * A cloud agent's cost, context and transcript are unknown (null, never 0): they stay on the
+   * server. So does the state of one with a null `status`: its `state` is only a neutral dot.
    */
   cloud: CloudAgent | null
 }
@@ -178,7 +183,10 @@ export interface LiveGraph {
   pid: number | null
   /** That registry row's process start (ms since the epoch); null with no row. */
   startedAtMs: number | null
-  /** On a cloud tab's graph, the roster's freshness; null on a local one. */
+  /**
+   * The roster's freshness, on a cloud tab's graph and on a local one that draws a launched session
+   * the roster lists (#113); else null.
+   */
   roster: CloudRoster | null
 }
 
@@ -525,6 +533,24 @@ export interface Performance {
   waste: Waste
 }
 
+/** An agent the search found: a subagent, or an orchestrator's whole `/clear` chain. */
+export interface SearchResult {
+  /** The agent row to open; for a chain, its live link or else its latest. */
+  id: number
+  kind: AgentKind
+  name: string | null
+  agentType: string | null
+  description: string | null
+  cwd: string | null
+  sessionId: string
+  agentId: string | null
+  /** When its first and last records were written; both null when none carries a time. */
+  firstMs: number | null
+  lastMs: number | null
+  /** The chain's agent rows in start order; empty for a subagent. */
+  links: number[]
+}
+
 export const status = () => invoke<Status>('status')
 
 export const workstreams = () => invoke<Workstream[]>('workstreams')
@@ -532,6 +558,10 @@ export const workstreams = () => invoke<Workstream[]>('workstreams')
 export const workstreamCosts = () => invoke<WorkstreamCost[]>('workstream_costs')
 
 export const needsYou = () => invoke<NeedsYou[]>('needs_you')
+
+/** The newest `limit` agents matching every word of `query`, live or past; none for a blank one. */
+export const search = (query: string, limit: number) =>
+  invoke<SearchResult[]>('search', { query, limit })
 
 /** Null when the workstream has no session. */
 export const liveGraph = (workstream: number) =>
@@ -572,7 +602,7 @@ export const auditRefresh = (): Promise<void> => invoke('audit_refresh')
 
 /**
  * Opens a cloud session's page in the default browser. The capability lets the opener open only
- * `https://claude.ai/code/*`, the only links the roster keeps.
+ * `https://claude.ai/code/*`, the only links strate keeps from the roster or a launch's output.
  */
 export const openCloudSession = (url: string): Promise<void> => openUrl(url)
 
