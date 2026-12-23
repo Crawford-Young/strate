@@ -12,6 +12,7 @@
 mod account;
 mod audit;
 mod cloud;
+mod cloud_launch;
 mod github;
 mod ingest;
 mod live;
@@ -497,7 +498,7 @@ mod tests {
         let want = vec![time::parse_timestamp("2026-10-03T10:00:00.000Z")];
         assert_eq!((found(&s1), s1.one(SPANS)), (want.clone(), 1));
         s1.sql(
-            "ALTER TABLE agents DROP COLUMN first_ms; ALTER TABLE agents DROP COLUMN last_ms;
+            "DROP TABLE cloud_launches; ALTER TABLE agents DROP COLUMN first_ms; ALTER TABLE agents DROP COLUMN last_ms;
              PRAGMA user_version = 27;",
         );
 

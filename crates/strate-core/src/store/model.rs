@@ -70,8 +70,9 @@ use crate::discovery::launches;
 /// another version (one from before v21 too) owes a rebuild from its open
 /// on ([`super::Store::roll_up_for`], #244). Bump it when resolution
 /// changes. v2 (#108) derives the launches and dispatch
-/// results; v3 (#133) refuses a message edge from a younger chain.
-const MODEL_VERSION: &str = "3";
+/// results; v3 (#133) refuses a message edge from a younger chain; v4
+/// (#113) derives the cloud launches.
+const MODEL_VERSION: &str = "4";
 
 /// Where an agent runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -301,6 +302,7 @@ pub(super) fn rebuild(conn: &Connection) -> Result<()> {
     resolve(conn, all)?;
     dispatch_results(conn)?;
     derive_launches(conn)?;
+    super::cloud_launch::derive(conn)?;
     launch_edges(conn)?;
     messages(conn)
 }
@@ -734,19 +736,22 @@ pub(super) fn launch_record(
 /// Fills launch `id`'s result from a tool_result agent row `agent`'s
 /// transcript already holds.
 fn stored_result(conn: &Connection, agent: i64, id: &str) -> Result<()> {
-    let raw: Option<String> = conn
-        .prepare_cached(
-            "SELECT e.raw FROM agents AS a
-             JOIN events AS e ON e.session_id = a.session_id AND e.agent_id IS a.agent_id
-             WHERE a.id = ?1 AND e.tool_results IS NOT NULL AND instr(e.tool_results, ?2) > 0
-             ORDER BY e.id LIMIT 1",
-        )?
-        .query_row(params![agent, format!("\"{id}\"")], |r| r.get(0))
-        .optional()?;
-    match raw {
+    match result_event(conn, agent, id)? {
         Some(raw) => result_in(conn, id, &raw),
         None => Ok(()),
     }
+}
+
+/// The first stored record of agent row `agent` with tool_result `id`.
+pub(super) fn result_event(conn: &Connection, agent: i64, id: &str) -> Result<Option<String>> {
+    conn.prepare_cached(
+        "SELECT e.raw FROM agents AS a
+             JOIN events AS e ON e.session_id = a.session_id AND e.agent_id IS a.agent_id
+             WHERE a.id = ?1 AND e.tool_results IS NOT NULL AND instr(e.tool_results, ?2) > 0
+             ORDER BY e.id LIMIT 1",
+    )?
+    .query_row(params![agent, format!("\"{id}\"")], |r| r.get(0))
+    .optional()
 }
 
 /// Fills launch `id`'s result from its tool_result in record `raw`.
@@ -773,7 +778,7 @@ fn set_result(conn: &Connection, id: &str, text: &str) -> Result<()> {
 
 /// A tool_result's text: its content (a string, or its text parts), else
 /// the record's `toolUseResult.stdout`.
-fn result_text(value: &Value, block: &Value) -> String {
+pub(super) fn result_text(value: &Value, block: &Value) -> String {
     let content = match &block["content"] {
         Value::String(s) => s.clone(),
         Value::Array(parts) => parts

@@ -1,5 +1,7 @@
-//! `claude --bg` launch commands (#108): a Bash or PowerShell command that
-//! starts a background session, and the name and resumed session it gives.
+//! `claude` launch commands in a Bash or PowerShell command: `claude --bg`
+//! (#108), which starts a background session, with the name and resumed
+//! session it gives, and `claude --cloud` (#113), which starts a cloud one,
+//! with its name and task.
 
 /// One `claude --bg` (or `--background`) invocation in a shell command.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -8,6 +10,16 @@ pub struct Launch {
     pub name: Option<String>,
     /// `-r X` / `--resume X` / `--resume=X`: the session it continues.
     pub resume: Option<String>,
+}
+
+/// One invocation in a shell command that starts a cloud session.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CloudLaunch {
+    /// `-n X` / `--name X` / `--name=X`.
+    pub name: Option<String>,
+    /// The task it was given, as written; `None` when the command does not
+    /// hold it (none, or a shell expansion).
+    pub task: Option<String>,
 }
 
 /// `claude` subcommands: a command naming one launches no session.
@@ -45,6 +57,85 @@ pub fn launches(command: &str) -> Vec<Launch> {
         .collect()
 }
 
+/// Every cloud launch in `command`, in order, its commands read as
+/// [`launches`] reads them: `--cloud` (or `--remote`, its older name), or
+/// `-p` with `--environment <id>`. One whose `--cloud` names a session (its
+/// id or its claude.ai/code page) reaches an existing session, so it is no
+/// launch; nor is `-p` with a `--cloud` only the shell knows the value of.
+pub fn cloud_launches(command: &str) -> Vec<CloudLaunch> {
+    simple_commands(command)
+        .iter()
+        .filter_map(|words| cloud_launch(claude_args(words)?))
+        .collect()
+}
+
+/// The cloud launch `claude` with `args` makes, if any.
+fn cloud_launch(args: &[String]) -> Option<CloudLaunch> {
+    let mut name = None;
+    let (mut cloud, mut print, mut environment) = (false, false, false);
+    // The words that may be the task, by what they follow.
+    let (mut of_cloud, mut of_print, mut bare) = (None, None, None);
+    let mut at = args
+        .iter()
+        .map(String::as_str)
+        .take_while(|w| !is_redirect(w))
+        .peekable();
+    while let Some(arg) = at.next() {
+        let (flag, joined) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
+            _ => (arg, None),
+        };
+        if flag == "--" {
+            bare = bare.or(at.next());
+            break;
+        }
+        if !flag.starts_with('-') {
+            bare = bare.or(Some(arg));
+            continue;
+        }
+        let value = joined.or_else(|| at.next_if(|w| !w.starts_with('-')));
+        match flag {
+            "--cloud" | "--remote" => (cloud, of_cloud) = (true, value),
+            "-p" | "--print" => (print, of_print) = (true, value),
+            "--environment" => environment = value.is_some(),
+            "-n" | "--name" => name = value,
+            _ => {}
+        }
+    }
+    let task = of_cloud.or(of_print).or(bare);
+    let existing =
+        cloud && (task.is_some_and(names_session) || print && of_cloud.is_some_and(is_expansion));
+    if existing || !(cloud || print && environment) {
+        return None;
+    }
+    let given = |word: Option<&str>| {
+        word.filter(|w| !w.trim().is_empty() && !is_expansion(w))
+            .map(str::to_string)
+    };
+    Some(CloudLaunch {
+        name: given(name),
+        task: given(task),
+    })
+}
+
+/// Whether `word` is a cloud session's id or its claude.ai/code page.
+fn names_session(word: &str) -> bool {
+    let page = word.strip_prefix("https://").unwrap_or(word);
+    let id = page.strip_prefix("claude.ai/code/").unwrap_or(page);
+    id.starts_with("session_") && !id.contains(char::is_whitespace)
+}
+
+/// Whether `word` starts with a value only the shell knows.
+fn is_expansion(word: &str) -> bool {
+    word.starts_with(['$', '`'])
+}
+
+/// `>`, `2>`, `<`: what follows is a file, not an argument.
+fn is_redirect(word: &str) -> bool {
+    word.trim_start_matches(|c: char| c.is_ascii_digit())
+        .starts_with(['>', '<'])
+}
+
 /// Where the program of simple command `words` sits, past its prefixes.
 fn program_at(words: &[String]) -> Option<usize> {
     let mut at = 0;
@@ -69,8 +160,9 @@ fn program_at(words: &[String]) -> Option<usize> {
     }
 }
 
-/// The launch `words` (one simple command) make, if any.
-fn launch(words: &[String]) -> Option<Launch> {
+/// The arguments of `words` (one simple command) when it runs `claude`
+/// itself, not a subcommand.
+fn claude_args(words: &[String]) -> Option<&[String]> {
     let start = program_at(words)?;
     let program = words[start]
         .rsplit(['/', '\\'])
@@ -86,6 +178,12 @@ fn launch(words: &[String]) -> Option<Launch> {
     {
         return None;
     }
+    Some(args)
+}
+
+/// The background launch `words` (one simple command) make, if any.
+fn launch(words: &[String]) -> Option<Launch> {
+    let args = claude_args(words)?;
     let mut out = Launch::default();
     let mut background = false;
     let mut at = args.iter();
@@ -363,6 +461,123 @@ mod tests {
             launches("<# lorem\nipsum #> claude --bg -n b"),
             [named("b")],
             "the command after a block comment still counts"
+        );
+    }
+
+    fn task(task: &str) -> CloudLaunch {
+        CloudLaunch {
+            name: None,
+            task: Some(task.into()),
+        }
+    }
+
+    #[test]
+    fn a_claude_cloud_command_launches_with_its_task_and_name() {
+        for command in [
+            "claude --cloud 'Lorem ipsum'",
+            "claude --remote \"Lorem ipsum\"",
+            "claude --cloud='Lorem ipsum'",
+            "claude --remote=\"Lorem ipsum\" --output-format json",
+            "claude --model opus --cloud 'Lorem ipsum' > out.txt",
+            "claude --cloud --output-format json 'Lorem ipsum' 2>&1",
+            "claude --cloud --output-format json -- 'Lorem ipsum'",
+            "claude -p 'Lorem ipsum' --cloud",
+            "claude -p 'Lorem ipsum' --environment ccpool_lorem1 --output-format json",
+            "claude --print --environment=ccpool_lorem1 'Lorem ipsum'",
+            "claude --environment ccpool_lorem1 --allowedTools Bash Edit -p 'Lorem ipsum'",
+            "cd /work/x && FOO=1 timeout 60 claude.exe --cloud 'Lorem ipsum' | cat",
+            "out=$(claude --cloud 'Lorem ipsum')",
+        ] {
+            assert_eq!(
+                cloud_launches(command),
+                [task("Lorem ipsum")],
+                "{command:?}"
+            );
+        }
+        assert_eq!(
+            cloud_launches("claude -n lorem --cloud 'Ipsum'; claude --cloud 'Dolor' --name=sit"),
+            [
+                CloudLaunch {
+                    name: Some("lorem".into()),
+                    task: Some("Ipsum".into())
+                },
+                CloudLaunch {
+                    name: Some("sit".into()),
+                    task: Some("Dolor".into())
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_task_the_command_does_not_hold_is_unknown() {
+        for command in [
+            "claude --cloud",
+            "claude --cloud ''",
+            "claude --cloud > out.txt",
+            "claude --cloud --name=",
+            "claude --cloud \"$(cat /work/x/task.md)\"",
+            "claude --cloud \"$TASK\"",
+            "claude --cloud \"`cat task.md`\"",
+            "claude -p \"$TASK\" --environment ccpool_lorem1",
+        ] {
+            assert_eq!(
+                cloud_launches(command),
+                [CloudLaunch::default()],
+                "{command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_naming_an_existing_cloud_session_is_no_launch() {
+        for command in [
+            "claude --cloud session_lorem1",
+            "claude --cloud=session_lorem1",
+            "claude --remote session_lorem1",
+            "claude -p 'Lorem ipsum' --cloud session_lorem1",
+            "claude -p 'Lorem ipsum' --cloud session_lorem1 --environment ccpool_lorem1",
+            "claude --cloud https://claude.ai/code/session_lorem1",
+            "claude --cloud 'https://claude.ai/code/session_lorem1?from=cli&m=0'",
+            "claude --cloud claude.ai/code/session_lorem1",
+            "claude --cloud --output-format json session_lorem1",
+            // Which it is depends on what the variable holds.
+            "claude -p 'Lorem ipsum' --cloud \"$SESSION\"",
+        ] {
+            assert_eq!(cloud_launches(command), [], "{command:?}");
+        }
+        assert_eq!(
+            cloud_launches("claude --cloud 'https://claude.ai/code/session_lorem1 is stuck'"),
+            [task("https://claude.ai/code/session_lorem1 is stuck")],
+            "a task may name a session"
+        );
+    }
+
+    #[test]
+    fn cloud_in_other_words_strings_comments_and_heredocs_is_no_launch() {
+        for command in [
+            "claude --bg -n a",
+            "claude -p 'Lorem ipsum'",
+            "claude --environment ccpool_lorem1",
+            "claude --remote-control",
+            "claude --cloudy 'Lorem'",
+            "claude mcp --cloud 'Lorem'",
+            "claude -- --cloud 'Lorem'",
+            "git push --remote 'Lorem'",
+            "echo claude --cloud 'Lorem'",
+            "echo \"claude --cloud 'Lorem'\"",
+            "grep 'claude --cloud' notes.txt",
+            "# claude --cloud 'Lorem'",
+            "cat <<'EOF'\nclaude --cloud 'Lorem'\nEOF",
+            "$x = @'\nclaude --cloud Lorem\n'@",
+            "<# claude --cloud 'Lorem' #>",
+        ] {
+            assert_eq!(cloud_launches(command), [], "{command:?}");
+        }
+        assert_eq!(
+            launches("claude --cloud 'Lorem'"),
+            [],
+            "a cloud launch is no background one"
         );
     }
 }

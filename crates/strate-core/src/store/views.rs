@@ -193,8 +193,8 @@ pub struct LiveGraph {
     pub pid: Option<i64>,
     /// That row's process start; see [`Workstream::started_at_ms`].
     pub started_at_ms: Option<i64>,
-    /// On a cloud tab's graph, the roster's freshness (#178); `None` on a
-    /// local one.
+    /// The roster's freshness (#178) on a cloud tab's graph, and on a local
+    /// one that draws a session the roster lists (#113).
     pub roster: Option<CloudRoster>,
 }
 
@@ -242,7 +242,8 @@ pub struct GraphAgent {
     /// The git branch it works on (`agents.git_branch`); `None` when
     /// unrecorded or empty.
     pub git_branch: Option<String>,
-    /// A cloud session's roster entry (#178); `None` on a local agent.
+    /// A cloud session: its roster entry (#178), or what its launch says
+    /// (#113). `None` on a local agent.
     pub cloud: Option<CloudAgent>,
 }
 
@@ -1276,6 +1277,9 @@ fn graph(conn: &Connection, workstream: i64, keep_done: bool) -> Result<Option<L
         agent.links = links.remove(&agent.id).unwrap_or_default();
         agents.push(agent);
     }
+    let roster = super::cloud_launch::draw(conn, &mut agents, &mut edges, |launcher| {
+        drawn_ancestor(launcher, &parents, &drawn_ids)
+    })?;
     let process = process_of(conn, &shown.session_id)?;
     Ok(Some(LiveGraph {
         pid: process.pid,
@@ -1286,7 +1290,7 @@ fn graph(conn: &Connection, workstream: i64, keep_done: bool) -> Result<Option<L
         run_ms,
         agents,
         edges,
-        roster: None,
+        roster,
     }))
 }
 
