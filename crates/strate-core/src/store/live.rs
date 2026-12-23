@@ -2,21 +2,29 @@
 //! runs inside the caller's transaction. Rows are created the way ingest
 //! creates them (a stub session, its orchestrator, the agent), so a later
 //! discovery or tail of the same session or agent fills the same rows. A
-//! registry row is live while `gone = 0`: listed by the latest poll and not
-//! a finished background session. A row describes its process's latest
-//! `/clear` link (the `latest_links` view): `claude agents` keys a process
-//! by the session it started with, so the row names the first link while
-//! a later one runs (#68). The views read its name and state from the row.
+//! registry row is live while `gone = 0`: listed by one of the latest two
+//! good polls (or by an earlier run, until this run's baseline) and not a
+//! finished background session. A row describes its
+//! process's latest `/clear` link (the `latest_links` view): `claude agents`
+//! keys a process by the session it started with, so the row names the first
+//! link while a later one runs (#68). The views read its name and state from
+//! the row.
 //!
 //! An agent has an open permission wait exactly while its `hook_state` is
 //! `needs_you`: whatever clears that state ends the wait, at the time of
 //! the record, poll or hook that cleared it. A process the registry stops
 //! listing exited, so its orchestrator's prompt goes with it (#64).
+//!
+//! Meta `registry_polled` is the time (unix ms) the last `Polled` stored
+//! vouches for, the good poll before its own. The engine can commit part of
+//! a poll's events before the rest, and only the last of them sets it.
+//! `model.rs` `FINISHED_SQL` reads it.
 
 use std::collections::HashSet;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use super::account::set_meta;
 use super::ingest::{ensure_agent, upsert_session};
 use super::{Result, model};
 use crate::hooks::{Hook, HookEvent};
@@ -37,6 +45,10 @@ pub(super) fn registry(conn: &Connection, event: &RegistryEvent) -> Result<()> {
             relisted(conn, entry.session_id.as_deref())
         }
         RegistryEvent::Baseline { keys } => reconcile(conn, keys),
+        RegistryEvent::Polled { vouched_ms } => match vouched_ms {
+            Some(ms) => set_meta(conn, "registry_polled", &ms.to_string()),
+            None => Ok(()),
+        },
         RegistryEvent::Error { .. } => Ok(()),
     }
 }
@@ -132,9 +144,8 @@ fn upsert_entry(conn: &Connection, entry: &RegistryEntry, at_ms: i64) -> Result<
 /// Once no live registry row describes the latest link of `session_id`'s
 /// chain, its process exited: that link's orchestrator's prompt is gone,
 /// and the wait ends when the process was last seen, or at the latest
-/// request when that came after (asked between the last poll that listed
-/// it and the one that did not). Subagent waits end on their own records
-/// or SubagentStop.
+/// request when that came after. Subagent waits end on their own records or
+/// SubagentStop.
 fn exited(conn: &Connection, session_id: Option<&str>, last_seen_ms: i64) -> Result<()> {
     let Some(session_id) = session_id else {
         return Ok(());

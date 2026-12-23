@@ -4,13 +4,16 @@
 //! and registry rows go straight into a store in a temp dir; the
 //! fixture-wide cases are in tests/model.rs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use strate_core::discovery::{AgentRef, Graph, Link, SubagentMeta, SubagentNode, discover};
-use strate_core::registry::{Kind, RegistryEntry, RegistryEvent, Status};
+use strate_core::registry::{
+    Kind, PollOptions, RegistryEntry, RegistryEvent, RegistryPoller, Runner, Status,
+};
 use strate_core::store::Store;
 use strate_core::store::views::{self, Lane, ModelAgent};
 use strate_core::tail::{Batch, TailEvent};
@@ -354,6 +357,21 @@ fn gone(entry: &RegistryEntry, time: &str) -> RegistryEvent {
     }
 }
 
+/// A poll at `time` that listed `entry` with other fields.
+fn changed(entry: &RegistryEntry, time: &str) -> RegistryEvent {
+    RegistryEvent::Changed {
+        entry: entry.clone(),
+        at_ms: ms(time),
+    }
+}
+
+/// The end of a poll that vouches for what ran up to `time`.
+fn polled(time: &str) -> RegistryEvent {
+    RegistryEvent::Polled {
+        vouched_ms: Some(ms(time)),
+    }
+}
+
 /// Teammate `agent` of `session`, named `name`, of team-lorem.
 fn teammate(h: &Home, session: &str, agent: &str, name: &str) -> SubagentNode {
     SubagentNode {
@@ -394,7 +412,7 @@ impl Home {
 fn a_teammate_finishes_once_its_leads_process_is_gone_never_on_an_idle_notice() {
     let mut h = Home::new("lanes-teammate-ended");
     let lead = process("s1", 4101, "09:59:00");
-    h.registry(&[appeared(&lead, "10:00:00")]);
+    h.registry(&[appeared(&lead, "10:00:00"), polled("10:00:00")]);
     h.feed("s1", None, &[prompt("10:00:00")]);
     let mate = teammate(&h, "s1", "t1", "lorem-mate");
     h.graph(vec![mate]);
@@ -407,13 +425,10 @@ fn a_teammate_finishes_once_its_leads_process_is_gone_never_on_an_idle_notice() 
         None,
         &[idle("10:02:00", "lorem-mate"), prompt("10:03:00")],
     );
-    h.registry(&[RegistryEvent::Changed {
-        entry: lead.clone(),
-        at_ms: ms("10:04:00"),
-    }]);
+    h.registry(&[changed(&lead, "10:04:00"), polled("10:04:00")]);
     assert!(!h.finished("s1", "t1"), "an idle notice alone");
 
-    h.registry(&[gone(&lead, "10:05:00")]);
+    h.registry(&[gone(&lead, "10:05:00"), polled("10:05:02")]);
     assert!(h.finished("s1", "t1"), "its lead's registry row is gone");
 }
 
@@ -421,7 +436,7 @@ fn a_teammate_finishes_once_its_leads_process_is_gone_never_on_an_idle_notice() 
 fn a_worker_finishes_once_its_leads_process_is_gone() {
     let mut h = Home::new("lanes-worker-ended");
     let lead = process("s1", 4102, "09:59:00");
-    h.registry(&[appeared(&lead, "10:00:00")]);
+    h.registry(&[appeared(&lead, "10:00:00"), polled("10:00:00")]);
     h.feed(
         "s1",
         None,
@@ -433,10 +448,7 @@ fn a_worker_finishes_once_its_leads_process_is_gone() {
     h.graph(nodes);
     h.feed("s1", Some("w1"), &[prompt("10:01:00")]);
     h.feed("s1", Some("w2"), &[prompt("10:01:10")]);
-    h.registry(&[RegistryEvent::Changed {
-        entry: lead.clone(),
-        at_ms: ms("10:02:00"),
-    }]);
+    h.registry(&[changed(&lead, "10:02:00"), polled("10:02:00")]);
     let state = |h: &Home, w: &str| {
         let a = h.agent("s1", Some(w));
         (a.finished, a.background)
@@ -444,7 +456,7 @@ fn a_worker_finishes_once_its_leads_process_is_gone() {
     assert_eq!(state(&h, "w1"), (false, true), "a live lead's");
     assert_eq!(state(&h, "w2"), (false, false), "a live lead's");
 
-    h.registry(&[gone(&lead, "10:02:00")]);
+    h.registry(&[gone(&lead, "10:02:00"), polled("10:02:02")]);
     assert_eq!(state(&h, "w1"), (true, true), "a background worker");
     assert_eq!(state(&h, "w2"), (true, false), "nor runs a foreground one");
     assert!(!h.agent("s1", None).finished, "an orchestrator never is");
@@ -458,15 +470,12 @@ fn a_worker_of_a_session_never_listed_finishes_once_a_later_poll_omits_it() {
     h.graph(vec![mate]);
     h.feed("s1", Some("t1"), &[prompt("10:01:00")]);
     let other = process("s9", 4109, "09:00:00");
-    h.registry(&[appeared(&other, "10:00:30")]);
+    h.registry(&[appeared(&other, "10:00:30"), polled("10:00:30")]);
     assert!(
         !h.finished("s1", "t1"),
         "no poll since its last record: maybe not listed yet"
     );
-    h.registry(&[RegistryEvent::Changed {
-        entry: other,
-        at_ms: ms("10:01:00"),
-    }]);
+    h.registry(&[changed(&other, "10:01:00"), polled("10:01:00")]);
     assert!(
         h.finished("s1", "t1"),
         "a poll at its last record omitted s1"
@@ -481,24 +490,21 @@ fn a_worker_of_a_session_never_listed_finishes_once_a_later_poll_omits_it() {
 fn a_new_process_of_the_lead_neither_revives_a_finished_worker_nor_finishes_its_own() {
     let mut h = Home::new("lanes-worker-resumed");
     let first = process("s1", 4103, "09:59:00");
-    h.registry(&[appeared(&first, "10:00:00")]);
+    h.registry(&[appeared(&first, "10:00:00"), polled("10:00:00")]);
     h.feed("s1", None, &[prompt("10:00:00")]);
     h.graph(vec![
         teammate(&h, "s1", "t1", "lorem-mate"),
         teammate(&h, "s1", "t2", "ipsum-mate"),
     ]);
     h.feed("s1", Some("t1"), &[prompt("10:01:00")]);
-    h.registry(&[gone(&first, "10:02:00")]);
+    h.registry(&[gone(&first, "10:02:00"), polled("10:02:02")]);
     assert!(h.finished("s1", "t1"));
 
     // The session resumed in a new process, which spawned t2.
     let second = process("s1", 4104, "10:30:00");
-    h.registry(&[appeared(&second, "10:30:01")]);
+    h.registry(&[appeared(&second, "10:30:01"), polled("10:30:01")]);
     h.feed("s1", Some("t2"), &[prompt("10:31:00")]);
-    h.registry(&[RegistryEvent::Changed {
-        entry: second,
-        at_ms: ms("10:32:00"),
-    }]);
+    h.registry(&[changed(&second, "10:32:00"), polled("10:32:00")]);
     assert!(h.finished("s1", "t1"), "finished stays finished");
     assert!(!h.finished("s1", "t2"), "the live process runs it");
 }
@@ -507,16 +513,16 @@ fn a_new_process_of_the_lead_neither_revives_a_finished_worker_nor_finishes_its_
 fn the_live_graph_draws_no_worker_of_its_leads_earlier_process() {
     let mut h = Home::new("lanes-live-resumed");
     let first = process("s1", 4106, "09:59:00");
-    h.registry(&[appeared(&first, "10:00:00")]);
+    h.registry(&[appeared(&first, "10:00:00"), polled("10:00:00")]);
     h.feed("s1", None, &[prompt("10:00:00")]);
     h.graph(vec![
         teammate(&h, "s1", "t1", "lorem-mate"),
         teammate(&h, "s1", "t2", "ipsum-mate"),
     ]);
     h.feed("s1", Some("t1"), &[prompt("10:01:00")]);
-    h.registry(&[gone(&first, "10:02:00")]);
+    h.registry(&[gone(&first, "10:02:00"), polled("10:02:02")]);
     let second = process("s1", 4107, "10:30:00");
-    h.registry(&[appeared(&second, "10:30:01")]);
+    h.registry(&[appeared(&second, "10:30:01"), polled("10:30:01")]);
     h.feed("s1", None, &[prompt("10:30:30")]);
     h.feed("s1", Some("t2"), &[prompt("10:31:00")]);
     let reader = Store::open_reader(h.t.db()).expect("reader");
@@ -533,18 +539,300 @@ fn a_worker_of_a_clear_chain_runs_while_any_link_is_listed() {
     // s1 /cleared into s2: one process, whose registry row names s1.
     let mut h = Home::new("lanes-worker-chain");
     let lead = process("s1", 4105, "09:59:00");
-    h.registry(&[appeared(&lead, "10:00:00")]);
+    h.registry(&[appeared(&lead, "10:00:00"), polled("10:00:00")]);
     h.feed("s1", None, &[prompt("10:00:00")]);
     h.feed("s2", None, &[linked("s1", "10:20:00")]);
     h.graph(vec![h.dispatched("s2", "w1", orchestrator("s2"), None)]);
     h.feed("s2", Some("w1"), &[prompt("10:21:00")]);
-    h.registry(&[RegistryEvent::Changed {
-        entry: lead.clone(),
-        at_ms: ms("10:22:00"),
-    }]);
+    h.registry(&[changed(&lead, "10:22:00"), polled("10:22:00")]);
     assert!(!h.finished("s2", "w1"), "its chain's process is listed");
-    h.registry(&[gone(&lead, "10:22:00")]);
+    h.registry(&[gone(&lead, "10:22:00"), polled("10:22:02")]);
     assert!(h.finished("s2", "w1"));
+}
+
+/// The engine can store part of a poll's events before the rest.
+#[test]
+fn a_poll_stored_in_part_finishes_no_worker() {
+    let mut h = Home::new("lanes-worker-part-poll");
+    let other = process("s9", 4109, "09:00:00");
+    h.registry(&[appeared(&other, "10:00:00"), polled("10:00:00")]);
+    // s1 started since, and its worker rests after its last record.
+    let lead = process("s1", 4110, "10:00:10");
+    h.feed("s1", None, &[prompt("10:00:20")]);
+    h.graph(vec![h.dispatched("s1", "w1", orchestrator("s1"), None)]);
+    h.feed("s1", Some("w1"), &[prompt("10:01:00")]);
+
+    h.registry(&[changed(&other, "10:02:00")]);
+    assert!(!h.finished("s1", "w1"), "its lead's row may still come");
+    h.registry(&[appeared(&lead, "10:02:00")]);
+    assert!(!h.finished("s1", "w1"), "its lead runs");
+    h.registry(&[polled("10:02:00")]);
+    assert!(!h.finished("s1", "w1"), "its lead runs");
+}
+
+#[test]
+fn a_worker_whose_last_record_is_after_its_leads_last_poll_finishes_when_the_lead_is_gone() {
+    let mut h = Home::new("lanes-worker-late-record");
+    let lead = process("s1", 4111, "09:59:00");
+    h.registry(&[appeared(&lead, "10:00:00"), polled("10:00:00")]);
+    h.feed("s1", None, &[prompt("10:00:00")]);
+    h.graph(vec![h.dispatched("s1", "w1", orchestrator("s1"), None)]);
+    // Listed for the last time at 10:01:00, the lead ran a little longer.
+    h.feed("s1", Some("w1"), &[prompt("10:01:01")]);
+    h.registry(&[gone(&lead, "10:01:00")]);
+    assert!(!h.finished("s1", "w1"), "the poll is not all in");
+    h.registry(&[polled("10:01:03")]);
+    assert!(h.finished("s1", "w1"), "no other row had to change");
+}
+
+/// One poll's output: each entry's session, pid and status, or a background
+/// session's state (`running`, `done`); `None` fails.
+type Poll<'a> = Option<&'a [(&'a str, u32, &'a str)]>;
+
+/// Every event of a poller over `polls` (the last repeats, a few times),
+/// and when each poll ran: after its own stamp, before the next one's.
+fn poll_events(polls: &[Poll]) -> (Vec<RegistryEvent>, Vec<i64>) {
+    let mut outputs: VecDeque<Option<Vec<u8>>> = polls
+        .iter()
+        .map(|poll| {
+            let entries = poll.as_ref()?.iter().map(|(session, pid, status)| {
+                if matches!(*status, "running" | "done") {
+                    return json!({"id": format!("bg-{pid}"), "cwd": "/work/x",
+                        "kind": "background", "startedAt": ms("09:59:00"),
+                        "sessionId": session, "state": status});
+                }
+                json!({"pid": pid, "cwd": "/work/x", "kind": "interactive",
+                    "startedAt": ms("09:59:00"), "sessionId": session, "status": status})
+            });
+            Some(Value::from_iter(entries).to_string().into_bytes())
+        })
+        .collect();
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let runs = ran.clone();
+    let runner: Runner = Box::new(move || {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("now");
+        let now = i64::try_from(now.as_millis()).expect("ms");
+        runs.lock().expect("runs").push(now);
+        std::thread::sleep(Duration::from_millis(3));
+        let output = match outputs.len() {
+            1 => outputs[0].clone(),
+            _ => outputs.pop_front().expect("a poll"),
+        };
+        output.ok_or_else(|| std::io::Error::other("spawn failed"))
+    });
+    let options = PollOptions {
+        every: Duration::from_millis(5),
+        ..PollOptions::default()
+    };
+    let (poller, events) = RegistryPoller::start(runner, options).expect("start");
+    let started = Instant::now();
+    while ran.lock().expect("runs").len() < polls.len() + 5 {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "polled in time"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    poller.stop();
+    let ran = ran.lock().expect("runs").clone();
+    (events.try_iter().collect(), ran)
+}
+
+/// Every event stored on its own, as finely as the engine can split them:
+/// the worker reads finished from its lead's `Gone` on, never before.
+#[test]
+fn a_worker_of_a_live_chain_stays_unfinished_across_omissions_until_its_lead_is_gone() {
+    let mut h = Home::new("lanes-worker-omitted");
+    h.feed("s1", None, &[prompt("10:00:00")]);
+    h.feed("s2", None, &[linked("s1", "10:20:00")]);
+    h.graph(vec![h.dispatched("s2", "w1", orchestrator("s2"), None)]);
+    h.feed("s2", Some("w1"), &[prompt("10:21:00")]);
+
+    let (events, _) = poll_events(&[
+        Some(&[S9_BUSY, LEAD]),
+        Some(&[S9_BUSY, LEAD]),
+        // Omitted while another row changes, then alone, then with all.
+        Some(&[S9_IDLE]),
+        Some(&[S9_BUSY, LEAD]),
+        Some(&[S9_BUSY]),
+        Some(&[S9_IDLE, LEAD]),
+        Some(&[]),
+        Some(&[S9_BUSY, LEAD]),
+        // It exits.
+        Some(&[S9_BUSY]),
+        Some(&[S9_IDLE]),
+    ]);
+    let mut exited = false;
+    for event in &events {
+        exited |= lead_gone(event);
+        h.registry(std::slice::from_ref(event));
+        assert_eq!(h.finished("s2", "w1"), exited, "{event:?}");
+    }
+    let changes = |e: &&RegistryEvent| matches!(e, RegistryEvent::Changed { .. });
+    let changed = events.iter().filter(changes).count();
+    assert_eq!((changed, exited), (5, true), "the whole script ran");
+}
+
+/// The lead of the poller cases, s1's process, sorts after s9's, so s9's
+/// events come first.
+const LEAD: (&str, u32, &str) = ("s1", 4202, "busy");
+const S9_BUSY: (&str, u32, &str) = ("s9", 4201, "busy");
+const S9_IDLE: (&str, u32, &str) = ("s9", 4201, "idle");
+
+fn lead_gone(event: &RegistryEvent) -> bool {
+    matches!(event, RegistryEvent::Gone { entry, .. } if entry.pid == Some(LEAD.1))
+}
+
+/// A restart whose first poll omits a running process an earlier run
+/// stored: the row stays live, so its worker runs on.
+#[test]
+fn a_stored_lead_the_first_poll_omits_is_not_reconciled_away() {
+    let mut h = Home::new("lanes-worker-omitted-first");
+    let lead = process("s1", LEAD.1, "09:59:00");
+    h.registry(&[appeared(&lead, "10:00:00"), polled("10:02:00")]);
+    h.feed("s1", None, &[prompt("10:00:00")]);
+    h.graph(vec![h.dispatched("s1", "w1", orchestrator("s1"), None)]);
+    h.feed("s1", Some("w1"), &[prompt("10:01:00")]);
+
+    let (events, _) = poll_events(&[Some(&[S9_BUSY]), Some(&[S9_IDLE, LEAD])]);
+    for event in &events {
+        h.registry(std::slice::from_ref(event));
+        assert!(!h.finished("s1", "w1"), "{event:?}");
+    }
+}
+
+/// The events of a poller over `polls`, each stored on its own, and whether
+/// s1's worker reads finished after it. `last_record` gives the worker's
+/// last record's time from when each poll ran. The store has never heard of
+/// s1's process before.
+fn finished_after_each(
+    name: &str,
+    polls: &[Poll],
+    last_record: impl Fn(&[i64]) -> i64,
+) -> Vec<(RegistryEvent, bool)> {
+    let (events, ran) = poll_events(polls);
+    let mut h = Home::new(name);
+    h.feed("s1", None, &[prompt("10:00:00")]);
+    h.graph(vec![h.dispatched("s1", "w1", orchestrator("s1"), None)]);
+    let last = jiff::Timestamp::from_millisecond(last_record(&ran)).expect("a time");
+    let mut record = prompt("10:01:00");
+    record["timestamp"] = json!(last.to_string());
+    h.feed("s1", Some("w1"), &[record]);
+    let mut after = Vec::new();
+    for event in events {
+        h.registry(std::slice::from_ref(&event));
+        after.push((event, h.finished("s1", "w1")));
+    }
+    after
+}
+
+/// One good poll can omit a process the store has never heard of, so the
+/// poll that omits it vouches only for what ran by the good poll before.
+#[test]
+fn a_live_lead_no_poll_listed_yet_keeps_its_worker_when_one_poll_omits_it() {
+    let first = finished_after_each(
+        "lanes-worker-new-first",
+        &[Some(&[S9_BUSY]), Some(&[S9_BUSY, LEAD])],
+        |_| ms("10:01:00"),
+    );
+    // It starts, and its worker rests, after the third poll.
+    let between = finished_after_each(
+        "lanes-worker-new-between",
+        &[
+            Some(&[S9_BUSY]),
+            Some(&[S9_BUSY]),
+            Some(&[S9_BUSY]),
+            Some(&[S9_IDLE]),
+            Some(&[S9_IDLE, LEAD]),
+        ],
+        |ran| ran[2] + 1,
+    );
+    // The same, while polls fail.
+    let failing = finished_after_each(
+        "lanes-worker-new-failing",
+        &[
+            Some(&[S9_BUSY]),
+            Some(&[S9_BUSY]),
+            None,
+            None,
+            Some(&[S9_IDLE]),
+            Some(&[S9_IDLE, LEAD]),
+        ],
+        |ran| ran[2] + 1,
+    );
+    let mut finished = Vec::new();
+    for (case, after) in [("first", first), ("between", between), ("failing", failing)] {
+        let listed = |(e, _): &(RegistryEvent, bool)| matches!(e, RegistryEvent::Appeared { entry, .. } if entry.pid == Some(LEAD.1));
+        assert!(after.iter().any(listed), "{case}: listed in the end");
+        if after.iter().any(|(_, finished)| *finished) {
+            finished.push(case);
+        }
+    }
+    assert!(finished.is_empty(), "{finished:?}");
+}
+
+/// Whether the worker reads finished after each event that follows the one
+/// `ended` picks, all of them polls' ends. Up to that one it never does.
+fn finished_since(
+    after: &[(RegistryEvent, bool)],
+    ended: impl Fn(&RegistryEvent) -> bool,
+) -> Vec<bool> {
+    let at = after.iter().position(|(e, _)| ended(e)).expect("it ended");
+    let (before, since) = after.split_at(at + 1);
+    assert!(before.iter().all(|(_, finished)| !finished), "{before:?}");
+    let end = |(e, _): &(RegistryEvent, bool)| matches!(e, RegistryEvent::Polled { .. });
+    assert!(since.iter().all(end), "{since:?}");
+    since.iter().map(|(_, finished)| *finished).collect()
+}
+
+/// A torn record hides the lead from one poll; it runs on, its worker
+/// writes, and it exits before the next poll lists. That poll finds it gone
+/// but vouches only up to the omission; the quiet ones after vouch further.
+#[test]
+fn a_worker_that_wrote_after_its_leads_first_omission_finishes_with_no_other_change() {
+    let polls: [Poll; 4] = [
+        Some(&[S9_BUSY, LEAD]),
+        Some(&[S9_BUSY, LEAD]),
+        Some(&[S9_BUSY, LEAD]),
+        Some(&[S9_BUSY]),
+    ];
+    let between = finished_after_each("lanes-worker-omitted-then-exits", &polls, |ran| ran[3] + 1);
+    assert_eq!(finished_since(&between, lead_gone), [false, true, true]);
+    // While the next poll's command runs.
+    let during = finished_after_each("lanes-worker-omitted-exits-late", &polls, |ran| ran[4] + 1);
+    assert_eq!(finished_since(&during, lead_gone), [false, false, true]);
+}
+
+/// A background lead's worker writes while a poll's command runs, and the
+/// lead is done by the time that poll lists it.
+#[test]
+fn a_worker_that_wrote_during_the_poll_that_lists_its_lead_done_finishes_with_no_other_change() {
+    let after = finished_after_each(
+        "lanes-worker-lead-done",
+        &[
+            Some(&[S9_BUSY, ("s1", 4202, "running")]),
+            Some(&[S9_BUSY, ("s1", 4202, "running")]),
+            Some(&[S9_BUSY, ("s1", 4202, "running")]),
+            Some(&[S9_BUSY, ("s1", 4202, "done")]),
+        ],
+        |ran| ran[3] + 1,
+    );
+    let done =
+        |e: &RegistryEvent| matches!(e, RegistryEvent::Changed { entry, .. } if entry.finished());
+    assert_eq!(finished_since(&after, done), [false, false, true]);
+}
+
+/// A run's first good poll vouches for nothing, and takes nothing back.
+#[test]
+fn a_restarts_first_poll_keeps_a_finished_worker_finished() {
+    let mut h = Home::new("lanes-worker-restart");
+    h.feed("s1", None, &[prompt("10:00:00")]);
+    h.graph(vec![h.dispatched("s1", "w1", orchestrator("s1"), None)]);
+    h.feed("s1", Some("w1"), &[prompt("10:01:00")]);
+    h.registry(&[polled("10:02:00")]);
+    assert!(h.finished("s1", "w1"));
+    h.registry(&[RegistryEvent::Polled { vouched_ms: None }]);
+    assert!(h.finished("s1", "w1"));
 }
 
 // ---- a worker's edge before discovery ----------------------------------------------
@@ -1019,6 +1307,7 @@ fn registry() -> Vec<RegistryEvent> {
         appeared(&process(L1, 4201, "09:59:00"), "10:00:00"),
         appeared(&l5, "10:50:00"),
         gone(&l5, "10:53:00"),
+        polled("10:53:02"),
     ]
 }
 
