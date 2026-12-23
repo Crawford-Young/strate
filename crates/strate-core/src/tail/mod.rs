@@ -26,6 +26,7 @@ use std::time::Duration;
 use crossbeam_channel::{Sender, bounded, unbounded};
 use serde_json::Value;
 
+use crate::history::History;
 use reader::Limits;
 use worker::Worker;
 
@@ -128,6 +129,16 @@ impl Tailer {
         offsets: Offsets,
         options: TailOptions,
     ) -> io::Result<(Self, Receiver<Batch>)> {
+        Self::start_within(root, offsets, options, None)
+    }
+
+    /// [`Tailer::start`], reading only the transcripts `history` keeps.
+    pub(crate) fn start_within(
+        root: impl Into<PathBuf>,
+        offsets: Offsets,
+        options: TailOptions,
+        history: Option<Arc<History>>,
+    ) -> io::Result<(Self, Receiver<Batch>)> {
         // notify reports absolute paths; match them.
         let root = std::path::absolute(root.into())?;
         let (fs_tx, fs_events) = unbounded();
@@ -143,6 +154,7 @@ impl Tailer {
             .filter(|real| *real != root);
         let worker = Worker {
             root,
+            history,
             real_root,
             offsets,
             limits: Limits {
