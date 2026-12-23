@@ -6,6 +6,7 @@ import { fitView, resetFlow, setViewport } from '../tests/xyflow-mock'
 import {
   agentTranscript,
   auditRollup,
+  listing,
   liveGraph,
   needsYou,
   notices,
@@ -25,6 +26,7 @@ import { scrollBoxes, unpositioned } from '../tests/scroll-boxes'
 
 vi.mock('./api', () => ({
   agentTranscript: vi.fn(),
+  listing: vi.fn(() => Promise.resolve('read')),
   status: vi.fn(),
   tabs: vi.fn(),
   liveGraph: vi.fn(),
@@ -52,6 +54,7 @@ vi.mock('@crawfordyoung/ui', async (importOriginal) => ({
 }))
 
 const statusMock = vi.mocked(status)
+const listingMock = vi.mocked(listing)
 const tabsMock = vi.mocked(tabs)
 const liveGraphMock = vi.mocked(liveGraph)
 const needsYouMock = vi.mocked(needsYou)
@@ -198,6 +201,7 @@ beforeEach(() => {
   resetGroups()
   unlisten.mockReset()
   statusMock.mockReset().mockResolvedValue('live')
+  listingMock.mockReset().mockResolvedValue('read')
   tabsMock.mockReset().mockResolvedValue([finished, shell, unnamed])
   liveGraphMock
     .mockReset()
@@ -258,6 +262,43 @@ describe('loading states', () => {
     render(<App />)
     expect(await screen.findByText('No live sessions.')).toBeInTheDocument()
     expect(screen.queryByRole('tab')).not.toBeInTheDocument()
+  })
+
+  it('says it waits, not that nothing runs, until the sessions were listed', async () => {
+    listingMock.mockResolvedValue('waiting')
+    tabsMock.mockResolvedValue([])
+    render(<App />)
+    const line = await screen.findByText('Waiting for the list of running sessions…')
+    expect(line).toHaveRole('status')
+    expect(screen.queryByText('No live sessions.')).not.toBeInTheDocument()
+  })
+
+  it("claims nothing while the sessions can't be listed, and says none once they are", async () => {
+    listingMock.mockResolvedValue('failing')
+    tabsMock.mockResolvedValue([])
+    render(<App />)
+    expect(await screen.findByText("Can't tell which sessions are live.")).toBeInTheDocument()
+    expect(screen.queryByText('No live sessions.')).not.toBeInTheDocument()
+    listingMock.mockResolvedValue('read')
+    act(() => storeChanged())
+    expect(await screen.findByText('No live sessions.')).toBeInTheDocument()
+    expect(screen.queryByText("Can't tell which sessions are live.")).not.toBeInTheDocument()
+  })
+
+  it("keeps the last known sessions while they can't be listed", async () => {
+    listingMock.mockResolvedValue('failing')
+    render(<App />)
+    expect(await screen.findAllByRole('tab')).not.toHaveLength(0)
+    expect(screen.queryByText("Can't tell which sessions are live.")).not.toBeInTheDocument()
+  })
+
+  it('reads the listing before the tabs, so none is never said of older ones', async () => {
+    let answer: (state: 'read') => void = () => {}
+    listingMock.mockReturnValue(new Promise((resolve) => (answer = resolve)))
+    render(<App />)
+    expect(tabsMock).not.toHaveBeenCalled()
+    await act(async () => answer('read'))
+    expect(tabsMock).toHaveBeenCalled()
   })
 
   it('shows the same empty state when every session has stopped', async () => {

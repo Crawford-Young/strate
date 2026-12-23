@@ -101,6 +101,24 @@ describe('Notices', () => {
     expect(screen.getByRole('status')).toBeEmptyDOMElement()
   })
 
+  it('takes the trouble that ended away and leaves the one that stands', async () => {
+    const registry: Notice = {
+      id: 'registry',
+      title: 'Lorem ipsum.',
+      place: null,
+      detail: 'Dolor.',
+    }
+    const write: Notice = { id: 'write', title: 'Sit amet.', place: '/work/db', detail: 'Elit.' }
+    await show([registry, write])
+    expect(screen.getAllByRole('listitem')).toHaveLength(2)
+    noticesMock.mockResolvedValue([write])
+    await act(async () => storeChanged())
+    expect(screen.getByRole('listitem')).toHaveTextContent(write.title)
+    noticesMock.mockResolvedValue([])
+    await act(async () => storeChanged())
+    expect(screen.queryByRole('listitem')).not.toBeInTheDocument()
+  })
+
   it('shows nothing when the list cannot be read', async () => {
     noticesMock.mockRejectedValue(new Error('lorem'))
     render(<Notices />)

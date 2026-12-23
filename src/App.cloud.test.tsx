@@ -21,6 +21,7 @@ import { App } from './App'
 
 vi.mock('./api', () => ({
   agentTranscript: vi.fn(),
+  listing: vi.fn(() => Promise.resolve('read')),
   status: vi.fn(),
   tabs: vi.fn(),
   liveGraph: vi.fn(),

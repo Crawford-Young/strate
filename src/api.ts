@@ -13,6 +13,12 @@ export const STORE_CHANGED = 'store-changed'
  */
 export type Status = 'indexing' | 'live'
 
+/**
+ * Whether the live sessions are what `claude agents` lists: not `waiting` for its first answer,
+ * nor `failing`, when no tab doesn't mean no live session.
+ */
+export type Listing = 'waiting' | 'read' | 'failing'
+
 export type AgentState = 'working' | 'needs_you' | 'idle' | 'done'
 
 export type AgentKind = 'orchestrator' | 'subagent' | 'teammate'
@@ -565,6 +571,8 @@ export interface SearchResult {
 }
 
 export const status = () => invoke<Status>('status')
+
+export const listing = () => invoke<Listing>('listing')
 
 export const tabs = () => invoke<Tab[]>('tabs')
 

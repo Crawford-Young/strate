@@ -23,7 +23,7 @@ import {
   type NodeProps,
 } from '@xyflow/react'
 import '@xyflow/react/dist/base.css'
-import { Inbox, Minus, Plus, Workflow } from 'lucide-react'
+import { CircleHelp, Inbox, Minus, Plus, Workflow } from 'lucide-react'
 import {
   useCallback,
   useEffect,
@@ -32,7 +32,7 @@ import {
   useState,
   type CSSProperties,
 } from 'react'
-import type { GraphAgent, GraphEdge, LiveGraph, Status, Tab } from './api'
+import type { GraphAgent, GraphEdge, Listing, LiveGraph, Status, Tab } from './api'
 import { AgentCard } from './AgentCard'
 import { cloudLine, sessionLine } from './format'
 import {
@@ -56,6 +56,7 @@ export { agentName } from './AgentCard'
 interface CanvasProps {
   error: string | null
   status: Status | null
+  listing: Listing
   active: Tab | null
   /** Undefined while the active tab's graph loads; null when it has no session. */
   graph: LiveGraph | null | undefined
@@ -68,6 +69,7 @@ interface CanvasProps {
 export function Canvas({
   error,
   status,
+  listing,
   active,
   graph,
   selected,
@@ -86,7 +88,15 @@ export function Canvas({
     )
   }
   if (status !== 'live') return <LoadingState message="Indexing…" />
-  if (active === null) return <IconEmptyState icon={Inbox} message="No live sessions." />
+  if (active === null) {
+    if (listing === 'waiting') {
+      return <LoadingState message="Waiting for the list of running sessions…" />
+    }
+    if (listing === 'failing') {
+      return <IconEmptyState icon={CircleHelp} message="Can't tell which sessions are live." />
+    }
+    return <IconEmptyState icon={Inbox} message="No live sessions." />
+  }
   return (
     <TabsContent
       value={String(active.id)}

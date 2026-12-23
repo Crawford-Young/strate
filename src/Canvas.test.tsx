@@ -133,6 +133,7 @@ function view({
       <Canvas
         error={null}
         status="live"
+        listing="read"
         active={active}
         graph={graph}
         selected={selected}
