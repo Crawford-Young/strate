@@ -7,6 +7,8 @@ import { axe } from 'jest-axe'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { audit, headline, node, slice } from '../tests/audit-fixtures'
 import { agentRow, performance } from '../tests/performance-fixtures'
+import { resetGroups } from '../tests/resizable-mock'
+import { resetFlow } from '../tests/xyflow-mock'
 import {
   agentTranscript,
   auditPerformance,
@@ -197,8 +199,15 @@ const tree = audit(
   },
 )
 
+// The browser's own rule, which happy-dom lacks: without it axe reads a hidden tab as shown.
+const hiddenRule = document.createElement('style')
+hiddenRule.textContent = '[hidden]{display:none}'
+
 beforeEach(() => {
+  document.head.append(hiddenRule)
   localStorage.clear()
+  resetGroups()
+  resetFlow()
   vi.mocked(onStoreChanged).mockResolvedValue(() => {})
   vi.mocked(status).mockResolvedValue('live')
   vi.mocked(workstreams).mockResolvedValue([
@@ -278,17 +287,17 @@ describe('Canvas', () => {
 describe('Console', () => {
   it('has no violations with a transcript of every entry kind', async () => {
     await showLive()
-    const console = await openNode(/lead/)
-    await within(console).findByRole('list', { name: 'Agent transcript' })
-    expect(within(console).getByRole('combobox', { name: 'Chain link' })).toBeInTheDocument()
-    expect(await violations(console)).toEqual([])
+    const panel = await openNode(/lead/)
+    await within(panel).findByRole('list', { name: 'Agent transcript' })
+    expect(within(panel).getByRole('combobox', { name: 'Chain link' })).toBeInTheDocument()
+    expect(await violations(panel)).toEqual([])
   })
 
   it('has no violations on a cloud session', async () => {
     await showLive()
-    const console = await openNode(/remote/)
-    within(console).getByRole('button', { name: 'Open in claude.ai' })
-    expect(await violations(console)).toEqual([])
+    const panel = await openNode(/remote/)
+    within(panel).getByRole('button', { name: 'Open in claude.ai' })
+    expect(await violations(panel)).toEqual([])
   })
 
   it('has no violations with no records yet, or a failed read', async () => {
@@ -321,13 +330,20 @@ describe('AuditView', () => {
     fireEvent.click(within(breakdown).getByRole('button', { name: 'acme/web' }))
     await screen.findByRole('button', { name: /close/i })
     await act(() => new Promise<void>((r) => setTimeout(r, 0)))
+    expect(screen.getByRole('region', { name: 'Per day' })).toBeVisible()
+    expect(within(breakdown).getByRole('row', { name: /acme\/web/ })).toBeVisible()
     expect(await violations(document.body)).toEqual([])
   })
 
   it('has no violations on Performance', async () => {
-    await showAudit()
+    const breakdown = await showAudit()
     fireEvent.mouseDown(screen.getByRole('tab', { name: 'Performance' }), { button: 0 })
-    expect(screen.getByRole('tab', { selected: true })).toHaveTextContent('Performance')
+    const tab = within(screen.getByRole('tabpanel', { name: 'Performance' }))
+    expect(tab.getByRole('heading', { name: 'Outcome' })).toBeVisible()
+    expect(tab.getByRole('heading', { name: 'Waste & rework' })).toBeVisible()
+    // The Spend tab stays mounted; the rule above is what keeps it out of the run.
+    const spend = breakdown.closest('[role="tabpanel"]') as HTMLElement
+    expect(getComputedStyle(spend).display).toBe('none')
     expect(await violations(document.body)).toEqual([])
   })
 
@@ -335,8 +351,9 @@ describe('AuditView', () => {
     await showAudit()
     fireEvent.click(screen.getByRole('radio', { name: 'Custom' }))
     fireEvent.click(screen.getByRole('button', { name: /^Repos/ }))
-    await screen.findByRole('group', { name: 'Repos' })
+    const repos = await screen.findByRole('group', { name: 'Repos' })
     await act(() => new Promise<void>((r) => setTimeout(r, 0)))
+    expect(within(repos).getByRole('button', { name: 'acme/web' })).toBeVisible()
     expect(await violations(document.body)).toEqual([])
   })
 })
