@@ -270,15 +270,16 @@ fn charge_at(r: &Row, at: usize) -> Result<Option<Charge>> {
     }))
 }
 
-/// Rebuilds the model unless meta `model` says this build made it.
-pub(super) fn refresh(conn: &Connection) -> Result<()> {
+/// Rebuilds the model unless meta `model` says this build made it; returns
+/// whether it did.
+pub(super) fn refresh(conn: &Connection) -> Result<bool> {
     let built: Option<String> = conn
         .query_row("SELECT value FROM meta WHERE key = 'model'", [], |r| {
             r.get(0)
         })
         .optional()?;
     if built.as_deref() == Some(MODEL_VERSION) {
-        return Ok(());
+        return Ok(false);
     }
     rebuild(conn)?;
     conn.execute(
@@ -286,7 +287,7 @@ pub(super) fn refresh(conn: &Connection) -> Result<()> {
          ON CONFLICT (key) DO UPDATE SET value = excluded.value",
         [MODEL_VERSION],
     )?;
-    Ok(())
+    Ok(true)
 }
 
 /// Rebuilds every agent's role, own charge and dispatch result, the
