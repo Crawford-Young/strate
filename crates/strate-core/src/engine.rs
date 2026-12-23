@@ -187,6 +187,18 @@ impl Progress {
     }
 }
 
+/// The hook receiver could not listen; the store and the rest were fine.
+#[derive(Debug)]
+pub struct HooksFailed(io::Error);
+
+impl std::fmt::Display for HooksFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for HooksFailed {}
+
 /// A running engine. Dropping it stops it as [`Engine::stop`] does, which
 /// leaves a discovery pass still reading to end on its own.
 pub struct Engine {
@@ -239,6 +251,8 @@ impl Engine {
     /// them, as one slice (#244). What it does wait for is the migrations.
     /// `on_change` runs on the engine thread after the store changed, at
     /// most once per `config.debounce`.
+    /// The error of a hook port that cannot be listened on holds
+    /// [`HooksFailed`]: a start without `config.hooks` gets past it.
     pub fn start(config: Config, on_change: impl FnMut() + Send + 'static) -> io::Result<Self> {
         let root = std::path::absolute(&config.root)?;
         let mut store = Store::open_pending(&config.db).map_err(io::Error::other)?;
@@ -249,6 +263,14 @@ impl Engine {
         let offsets = store.offsets().map_err(io::Error::other)?;
         let history = config.history_since.map(|t| Arc::new(History::new(t)));
         let (tailer, batches) = Tailer::start_within(&root, offsets, config.tail, history.clone())?;
+        let (receiver, hooks) = match config.hooks {
+            Some(options) => {
+                let (receiver, hooks) = HookReceiver::start(options)
+                    .map_err(|e| io::Error::new(e.kind(), HooksFailed(e)))?;
+                (Some(receiver), hooks)
+            }
+            None => (None, never()),
+        };
         let (poller, registry) = match config.registry {
             Some(runner) => {
                 let (poller, events) = RegistryPoller::start(runner, config.poll)?;
@@ -260,13 +282,6 @@ impl Engine {
                 }
                 (None, never())
             }
-        };
-        let (receiver, hooks) = match config.hooks {
-            Some(options) => {
-                let (receiver, hooks) = HookReceiver::start(options)?;
-                (Some(receiver), hooks)
-            }
-            None => (None, never()),
         };
         let (fetcher, fetched) = match config.github {
             Some(runner) => {
@@ -282,6 +297,8 @@ impl Engine {
             }
             None => (None, never()),
         };
+        // Last of what can fail, but for the thread: see `Store::merge_wal`.
+        store.merge_wal().map_err(io::Error::other)?;
         let (request, refresh) = unbounded();
         let hook_addr = receiver.as_ref().map(HookReceiver::local_addr);
         let progress = Arc::new(Progress::default());

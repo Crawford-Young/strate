@@ -19,6 +19,7 @@ mod live;
 mod migrate;
 mod model;
 mod names;
+pub mod startup;
 mod transcript;
 pub mod views;
 
@@ -28,6 +29,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use rusqlite::config::DbConfig;
 use rusqlite::types::Type;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
@@ -54,6 +56,14 @@ pub struct Store {
 pub struct Ingest<'a> {
     tx: Transaction<'a>,
     retries: &'a RefCell<account::Retries>,
+}
+
+/// SQLite's own default.
+const CHECKPOINT_PAGES: i64 = 1000;
+
+/// Merges the -wal at a commit that leaves it `pages` long; never at 0.
+fn checkpoint_every(conn: &Connection, pages: i64) -> Result<()> {
+    conn.pragma_update_and_check(None, "wal_autocheckpoint", pages, |_| Ok(()))
 }
 
 impl Store {
@@ -85,6 +95,7 @@ impl Store {
     /// rollup recomputed. Fails, opening nothing, on a zone jiff cannot load.
     pub fn open_in(path: impl AsRef<Path>, zone: &str) -> Result<Self> {
         let mut store = Self::open_pending_in(path, zone)?;
+        store.merge_wal()?;
         store.settle_all(OPEN_SLICE)?;
         Ok(store)
     }
@@ -93,7 +104,8 @@ impl Store {
     /// rollups: the store owes them, on disk, until [`Store::roll_up_for`]
     /// returns false. Until then its rollups and agent model are those of
     /// the last run, or of another build, and only
-    /// [`Store::ingest_deferred`] may store batches.
+    /// [`Store::ingest_deferred`] may store batches. It leaves the -wal
+    /// unmerged until [`Store::merge_wal`].
     pub(crate) fn open_pending(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_pending_in(path, &account::system_zone())
     }
@@ -106,6 +118,10 @@ impl Store {
             )
         })?;
         let mut conn = Connection::open(path)?;
+        // A start that fails leaves the database file as it was, and a -wal
+        // beside it with all it held: `startup` may set them aside.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        checkpoint_every(&conn, 0)?;
         conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
@@ -125,6 +141,14 @@ impl Store {
         account::owe(&tx.tx, zone)?;
         tx.commit()?;
         Ok(store)
+    }
+
+    /// Lets SQLite merge the -wal into the database, as it goes and on close:
+    /// for once the start has read all it reads, and nothing is damaged.
+    pub(crate) fn merge_wal(&self) -> Result<()> {
+        let keep_wal = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+        self.conn.set_db_config(keep_wal, false)?;
+        checkpoint_every(&self.conn, CHECKPOINT_PAGES)
     }
 
     /// A read-only connection to the db at `path`. Under WAL it queries
@@ -372,6 +396,28 @@ mod tests {
     use crate::tail::{TailEvent, test_dir};
     use crate::time;
     use std::sync::Arc;
+
+    /// The start holds merging back (#272): once open, the -wal is merged as
+    /// it goes instead of growing until the app stops.
+    #[test]
+    fn an_open_store_keeps_its_wal_small() {
+        const BLOB: u32 = 1 << 20;
+        let dir = test_dir("store-wal-size");
+        let db = dir.join("strate.db");
+        let store = Store::open(&db).expect("opens");
+        store
+            .conn
+            .execute_batch("CREATE TABLE lorem (ipsum BLOB)")
+            .expect("table");
+        for _ in 0..24 {
+            store
+                .conn
+                .execute("INSERT INTO lorem VALUES (zeroblob(?1))", [BLOB])
+                .expect("insert");
+        }
+        let wal = std::fs::metadata(dir.join("strate.db-wal")).expect("wal");
+        assert!(wal.len() < 8 * u64::from(BLOB), "{} bytes", wal.len());
+    }
 
     /// The first wait in the retry tests: long enough that only a roll-up
     /// at a chosen `now` can outwait it.

@@ -38,6 +38,7 @@ vi.mock('./api', () => ({
   auditTimeline: vi.fn(),
   liveGraph: vi.fn(),
   needsYou: vi.fn(),
+  notices: vi.fn(() => Promise.resolve([])),
   onStoreChanged: vi.fn(),
   openCloudSession: vi.fn(),
   search: vi.fn(),

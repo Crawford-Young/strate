@@ -5,6 +5,7 @@ import { useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { AuditView } from './AuditView'
 import { LiveShell, type LiveShellHandle } from './LiveShell'
+import { Notices } from './Notices'
 import { SearchPalette } from './SearchPalette'
 
 type View = 'live' | 'audit'
@@ -20,7 +21,8 @@ export function App() {
     ;(auditButtonRef.current as HTMLButtonElement).focus()
   }
   return (
-    <>
+    <div className="flex h-screen flex-col bg-background">
+      <Notices />
       <LiveShell
         ref={shellRef}
         hidden={view !== 'live'}
@@ -36,6 +38,6 @@ export function App() {
         }}
         onPicked={() => shell().focusConsole()}
       />
-    </>
+    </div>
   )
 }
