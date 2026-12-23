@@ -383,7 +383,7 @@ function BottleneckSection({ bottleneck }: { bottleneck: Bottleneck }) {
         <PermissionTile sums={t} waits={bottleneck.permissionWaits} />
       </Tiles>
       <div className="grid gap-3 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
-        <Panel title="Per day, hours">
+        <Panel title="Time per day">
           <StackedBarChart
             data={chart.data}
             series={chart.series}

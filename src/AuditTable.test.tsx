@@ -298,7 +298,7 @@ describe('breakdown columns', () => {
     render(table([busy], { root: tree, measure: 'hours' }))
     const r = within(row('acme/web'))
     expect(r.getByRole('img', { name: /^By day/ })).toHaveAccessibleName(
-      `By day: ${d5} 1h, ${d6} 0h, ${d7} 1h`,
+      `By day: ${d5} 1h, ${d6} 0m, ${d7} 1h`,
     )
     expect(r.getByRole('img', { name: /^By role/ })).toHaveAccessibleName(
       'By role: implementer 2h (100%)',

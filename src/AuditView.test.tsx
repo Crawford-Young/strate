@@ -744,7 +744,7 @@ describe('daily chart', () => {
     expect(within(region('Per day')).getByRole('heading')).toHaveTextContent(
       'Agent-hours per day, stacked by repo',
     )
-    expect(chartRows().at(-2)?.slice(1)).toEqual(['3h', '0.5h', '—'])
+    expect(chartRows().at(-2)?.slice(1)).toEqual(['3h', '30m', '—'])
   })
 
   it('charts the rows of the filtered tree, so a repo picked charts what its tree shows', async () => {

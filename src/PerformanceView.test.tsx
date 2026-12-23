@@ -461,18 +461,18 @@ describe('bottleneck', () => {
     expect(tile('Answering questions', region('Bottleneck'))[1]).toBe('— of 0.0 h active')
   })
 
-  it('stacks questions, prompt wait, blocked and permission prompts per day, in hours', () => {
+  it('stacks questions, prompt wait, blocked and permission prompts per day', () => {
     show({ days, permissionWaits: recorded })
-    expect(headers('Per day, hours')).toEqual([
+    expect(headers('Time per day')).toEqual([
       'Day',
       'Answering questions',
       'Waiting for prompt',
       'Blocked (proxy)',
       'Permission prompts',
     ])
-    expect(rows('Per day, hours')).toEqual([
-      ['Oct 12', '2h', '1h', '0h', '0.5h'],
-      ['Oct 13', '0h', '0h', '0.5h', '0h'],
+    expect(rows('Time per day')).toEqual([
+      ['Oct 12', '2h', '1h', '0m', '30m'],
+      ['Oct 13', '0m', '0m', '30m', '0m'],
     ])
   })
 
@@ -524,7 +524,7 @@ describe('bottleneck', () => {
   it('dashes permission per repo and charts no permission series until a prompt is recorded', () => {
     show({ days })
     expect(rows('Per repo').map((r) => r[4])).toEqual(['—', '—'])
-    expect(headers('Per day, hours')).not.toContain('Permission prompts')
+    expect(headers('Time per day')).not.toContain('Permission prompts')
   })
 
   it('notes that waits at the same time count once and the wait share can pass 100%', () => {
