@@ -29,7 +29,16 @@ import {
   type AuditPath,
   type GithubError,
 } from './api'
-import { dailyChart, dayRange, hasPath, hoursLabel, lastDays, repoChips, shortDay } from './audit'
+import {
+  dailyChart,
+  dayRange,
+  groupGithubErrors,
+  hasPath,
+  hoursLabel,
+  lastDays,
+  repoChips,
+  shortDay,
+} from './audit'
 import { AuditControls, PRESET_DAYS, type Controls } from './AuditControls'
 import { AuditDetail } from './AuditDetail'
 import { AuditTable } from './AuditTable'
@@ -317,12 +326,26 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
   )
 }
 
-/** The repos whose GitHub data is missing or stale; the control bar's Refresh GitHub asks again. */
+/**
+ * The repos whose GitHub data is missing or stale, each message once; the control bar's Refresh
+ * GitHub asks again. The list is capped and scrolls, so long or many messages keep the banner small.
+ */
 function GithubBanner({ errors }: { errors: GithubError[] }) {
   return (
     <Alert variant="warning">
       <AlertDescription>
-        GitHub data is missing or stale for {errors.map((e) => `${e.repo}: ${e.error}`).join('; ')}.
+        <p>GitHub data is missing or stale.</p>
+        <ul
+          aria-label="GitHub errors"
+          tabIndex={0}
+          className="-mx-1 max-h-24 overflow-y-auto rounded px-1 whitespace-pre-wrap outline-none [overflow-wrap:anywhere] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        >
+          {groupGithubErrors(errors).map((group) => (
+            <li key={group.who}>
+              {group.who}: {group.error}
+            </li>
+          ))}
+        </ul>
       </AlertDescription>
     </Alert>
   )

@@ -571,6 +571,28 @@ describe('performance', () => {
     render(<AuditView hidden={false} onBack={() => {}} />)
     expect(await screen.findByRole('alert')).toHaveTextContent('acme/web: gh: not logged in')
   })
+
+  it('says each GitHub error once, in a list the keyboard can reach and scroll', async () => {
+    const long = `bad gh response:\n${'lorem '.repeat(200)}end`
+    rollupMock.mockResolvedValue({
+      ...tree,
+      githubErrors: [
+        { repo: 'api', error: long },
+        ...['a', 'b', 'c', 'd', 'e'].map((repo) => ({ repo, error: 'gh: not logged in' })),
+      ],
+    })
+    render(<AuditView hidden={false} onBack={() => {}} />)
+    const alert = await screen.findByRole('alert')
+    const list = within(alert).getByRole('list', { name: 'GitHub errors' })
+    const items = within(list).getAllByRole('listitem')
+    expect(items.map((i) => i.textContent)).toEqual([
+      '5 repos (a, b, c and 2 more): gh: not logged in',
+      `api: ${long}`,
+    ])
+    // Capped, so it cannot fill the window; scrolled, so nothing of it is lost.
+    expect(list).toHaveClass('max-h-24', 'overflow-y-auto')
+    expect(list).toHaveAttribute('tabindex', '0')
+  })
 })
 
 describe('tabs', () => {

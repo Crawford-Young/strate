@@ -6,9 +6,11 @@ import type {
   StackedBarDatum,
   StackedBarSeries,
 } from '@crawfordyoung/ui'
-import type { Audit, AuditNode, AuditPath, Slice } from './api'
+import type { Audit, AuditNode, AuditPath, GithubError, Slice } from './api'
 
 const HOUR = 3_600_000
+/** How many repos a group of GitHub errors names before it only counts the rest. */
+const NAMED_REPOS = 3
 
 /** What the chart and breakdown columns measure: $, or agent-hours (subagent wall time, as the table's column). */
 export type Measure = 'usd' | 'hours'
@@ -169,4 +171,47 @@ export function segments(
   const other = slices.filter((s) => !palette.named.has(s.key))
   const total = other.reduce((sum, s) => sum + measured(s, measure), 0)
   return [...named, { key: 'other', label: 'Other', value: total, color: palette.other }]
+}
+
+/** One GitHub error message, and the repo or repos it happened to. */
+export interface ErrorGroup {
+  readonly who: string
+  readonly error: string
+}
+
+/** `error` with the `owner/repo` it names, under any owner, replaced by `<repo>`. */
+function withoutRepo(error: string, repo: string): string {
+  const name = repo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  // The whole name only, after an owner: `gh` or `api` alone is also a word of gh's own text.
+  return error.replace(new RegExp(`(?<![\\w.-])[\\w-]+/${name}(?![\\w-]|\\.\\w)`, 'g'), '<repo>')
+}
+
+function repoNames(repos: readonly string[]): string {
+  const [first] = repos as [string]
+  if (repos.length === 1) return first
+  const more = repos.length - NAMED_REPOS
+  const named = repos.slice(0, NAMED_REPOS).join(', ')
+  return `${repos.length} repos (${named}${more > 0 ? ` and ${more} more` : ''})`
+}
+
+/**
+ * GitHub errors grouped by message, so a failing `gh` reads once and not once per repo. Messages
+ * that differ only by the repo they name are one. The largest group is first; ties keep the order
+ * they came in.
+ */
+export function groupGithubErrors(errors: readonly GithubError[]): ErrorGroup[] {
+  const groups = new Map<string, [GithubError, ...GithubError[]]>()
+  for (const failure of errors) {
+    const key = withoutRepo(failure.error, failure.repo)
+    const group = groups.get(key)
+    if (group) group.push(failure)
+    else groups.set(key, [failure])
+  }
+  return [...groups]
+    .sort(([, a], [, b]) => b.length - a.length)
+    .map(([key, group]) => ({
+      who: repoNames(group.map((f) => f.repo)),
+      // One repo keeps its message as it came.
+      error: group.length === 1 ? group[0].error : key,
+    }))
 }
