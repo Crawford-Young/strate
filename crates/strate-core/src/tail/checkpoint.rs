@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -104,7 +105,20 @@ impl CheckWindow {
     /// The hash of the last [`CHECK`] bytes (all of them when there are
     /// fewer).
     pub fn hash(&self) -> u64 {
-        check_hash(&self.bytes[self.bytes.len().saturating_sub(CHECK)..])
+        check_hash(self.last())
+    }
+
+    /// Like [`Self::hash`] for a check held only in memory, never stored, so
+    /// std may change it between toolchains: a cold discovery pass takes one
+    /// per transcript, and FNV-1a's byte at a time showed there (#211).
+    pub fn memory_hash(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        hasher.write(self.last());
+        hasher.finish()
+    }
+
+    fn last(&self) -> &[u8] {
+        &self.bytes[self.bytes.len().saturating_sub(CHECK)..]
     }
 }
 
@@ -176,8 +190,71 @@ mod tests {
             let read = CheckWindow::read_before(&mut file, offset).expect("read");
             assert_eq!(read.len(), last.len() as u64);
             assert_eq!(read.hash(), pushed.hash());
+            assert_eq!(read.memory_hash(), pushed.memory_hash());
             assert_eq!(file.position(), offset, "left at the offset");
         }
+    }
+
+    fn memory_hash_of(bytes: &[u8]) -> u64 {
+        let mut window = CheckWindow::default();
+        window.push(bytes);
+        window.memory_hash()
+    }
+
+    /// Two edits a word apart must not cancel out: a rotate-and-multiply
+    /// hash carries the top bit of one word into bit 4 of the next, so
+    /// flipping both left it unchanged whatever the content.
+    #[test]
+    fn the_in_memory_hash_sees_a_flip_in_a_word_and_the_next() {
+        let bytes: Vec<u8> = (0..CHECK).map(|i| (i * 31 % 251) as u8).collect();
+        let same = memory_hash_of(&bytes);
+        for word in (0..CHECK - 8).step_by(8) {
+            let mut edited = bytes.clone();
+            edited[word + 7] ^= 1 << 7;
+            edited[word + 8] ^= 1 << 4;
+            assert_ne!(memory_hash_of(&edited), same, "word at {word}");
+        }
+    }
+
+    #[test]
+    fn the_in_memory_hash_sees_words_swapped() {
+        let bytes: Vec<u8> = (0..CHECK).map(|i| (i / 8 % 251) as u8).collect();
+        let same = memory_hash_of(&bytes);
+        for word in (0..CHECK - 8).step_by(8) {
+            let mut edited = bytes.clone();
+            edited[word..word + 16].rotate_left(8);
+            assert_ne!(memory_hash_of(&edited), same, "words at {word}");
+        }
+    }
+
+    #[test]
+    fn the_in_memory_hash_sees_a_run_of_nuls_change_length() {
+        let hashes: std::collections::HashSet<u64> =
+            (0..=64).map(|len| memory_hash_of(&vec![0; len])).collect();
+        assert_eq!(hashes.len(), 65);
+    }
+
+    /// Any one byte changed, wherever it sits in the window, and any length
+    /// (whole words or not) gives another in-memory hash; a byte before the
+    /// window gives the same.
+    #[test]
+    fn the_in_memory_hash_tells_every_byte_of_the_window_apart() {
+        let hash = memory_hash_of;
+        for len in [1, 7, 8, 9, 700, CHECK] {
+            let mut bytes = vec![b'a'; len];
+            let same = hash(&bytes);
+            for i in 0..len {
+                bytes[i] = b'b';
+                assert_ne!(hash(&bytes), same, "byte {i} of {len}");
+                bytes[i] = b'a';
+            }
+            assert_ne!(hash(&bytes[1..]), same, "one byte fewer than {len}");
+        }
+
+        let mut window = CheckWindow::default();
+        window.push(b"before");
+        window.push(&[b'a'; CHECK]);
+        assert_eq!(window.memory_hash(), hash(&[b'a'; CHECK]));
     }
 
     #[test]

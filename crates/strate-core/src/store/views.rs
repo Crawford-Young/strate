@@ -70,6 +70,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
 use super::Result;
+use super::account::{any_stale, stale_key};
 pub use super::audit::{
     AgentRow, Audit, AuditFilter, AuditNode, Bottleneck, BottleneckDay, GithubError, Headline,
     LaneCount, Metrics, NodeKind, Outcome, OutcomeDay, Peak, Performance, PermissionWaits,
@@ -689,17 +690,31 @@ fn fold_nested(rows: &mut [Workstream], nest: &Nest) {
     }
 }
 
-/// [`chain_costs`]' query: $ per process root (else session id), from the
-/// request index.
+/// [`chain_costs`]' query: $ per process root (else session id) with any
+/// request, from the sessions' rollups. An unpriced request counts, so only
+/// a session with no request has neither figure.
 const CHAIN_COSTS_SQL: &str =
+    "SELECT ifnull(process_root, session_id), sum(cost_usd), sum(unpriced)
+     FROM sessions WHERE cost_usd IS NOT NULL OR unpriced > 0
+     GROUP BY 1";
+
+/// [`CHAIN_COSTS_SQL`]'s figures from the request index: it reads every
+/// request stored, most of a poll's time on a large store (#143).
+const CHAIN_REQUEST_COSTS_SQL: &str =
     "SELECT ifnull(s.process_root, s.session_id), sum(r.cost_usd), count(*) - count(r.cost_usd)
      FROM requests AS r JOIN sessions AS s ON s.session_id = r.session_id
      GROUP BY 1";
 
-/// $ and unpriced requests per tab id.
+/// $ and unpriced requests per tab id: the sessions' rollups, or a sum over
+/// every request while any session is stale (indexing, a live burst, a
+/// failed rollup), so a tab's $ is current either way.
 fn chain_costs(conn: &Connection, tabs: &Tabs) -> Result<HashMap<i64, (Option<f64>, i64)>> {
     let mut out = HashMap::new();
-    let mut stmt = conn.prepare_cached(CHAIN_COSTS_SQL)?;
+    let mut stmt = conn.prepare_cached(if any_stale(conn)? {
+        CHAIN_REQUEST_COSTS_SQL
+    } else {
+        CHAIN_COSTS_SQL
+    })?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?))))?;
     for row in rows {
         let (root, cost) = row?;
@@ -1107,7 +1122,8 @@ fn orchestrator(rows: &[Row]) -> Option<i64> {
 }
 
 /// The $ of every request of the sessions `links`, and the sum of their
-/// run times (#65: the header covers the links the canvas draws).
+/// run times (#65: the header covers the links the canvas draws). A link's
+/// $ is its rollup, summed over its requests only while it is stale (#143).
 fn session_totals(conn: &Connection, links: &[&Link]) -> Result<(Option<f64>, Option<i64>)> {
     fn add<T: std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
         match (a, b) {
@@ -1116,13 +1132,18 @@ fn session_totals(conn: &Connection, links: &[&Link]) -> Result<(Option<f64>, Op
         }
     }
     let mut stmt = conn.prepare_cached(
-        "SELECT (SELECT sum(r.cost_usd) FROM requests AS r WHERE r.session_id = ?1),
-             (SELECT run_ms FROM sessions WHERE session_id = ?1)",
+        "SELECT CASE WHEN EXISTS (SELECT 1 FROM meta WHERE key = ?2)
+                 THEN (SELECT sum(r.cost_usd) FROM requests AS r WHERE r.session_id = ?1)
+                 ELSE cost_usd END,
+             run_ms
+         FROM sessions WHERE session_id = ?1",
     )?;
     let mut totals = (None, None);
     for link in links {
-        let (usd, run): (Option<f64>, Option<i64>) =
-            stmt.query_row([&link.session_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (usd, run): (Option<f64>, Option<i64>) = stmt
+            .query_row([&link.session_id, &stale_key(&link.session_id)], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
         totals = (add(totals.0, usd), add(totals.1, run));
     }
     Ok(totals)
@@ -1421,16 +1442,17 @@ mod tests {
         assert!(!up.contains_key(&1));
     }
 
-    /// `workstreams()` sums every request on each call, so its cost lookup
-    /// reads events from `events_requests` alone: one pass over the index,
-    /// one search per request for a fuller copy, and no row read (#79).
+    /// While a session is stale `workstreams()` sums every request on each
+    /// call, so that cost lookup reads events from `events_requests` alone:
+    /// one pass over the index, one search per request for a fuller copy,
+    /// and no row read (#79).
     #[test]
     fn a_tabs_cost_is_read_from_the_request_index() {
         let dir = crate::tail::test_dir("tab-costs-plan");
         let db = dir.join("strate.db");
         drop(super::super::Store::open(&db).expect("open"));
         let conn = super::super::Store::open_reader(&db).expect("reader");
-        let plan = super::super::query_plan(&conn, CHAIN_COSTS_SQL);
+        let plan = super::super::query_plan(&conn, CHAIN_REQUEST_COSTS_SQL);
         let events: Vec<&str> = plan
             .iter()
             .map(String::as_str)
@@ -1444,6 +1466,20 @@ mod tests {
             ],
             "{plan:?}"
         );
+        drop(conn);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// With every rollup current, a poll's cost lookup is one pass over the
+    /// sessions and reads no event (#143).
+    #[test]
+    fn a_rolled_up_tabs_cost_is_read_from_the_sessions_alone() {
+        let dir = crate::tail::test_dir("tab-costs-rollup-plan");
+        let db = dir.join("strate.db");
+        drop(super::super::Store::open(&db).expect("open"));
+        let conn = super::super::Store::open_reader(&db).expect("reader");
+        let plan = super::super::query_plan(&conn, CHAIN_COSTS_SQL);
+        assert_eq!(plan, ["SCAN sessions", "USE TEMP B-TREE FOR GROUP BY"]);
         drop(conn);
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
@@ -1473,7 +1509,7 @@ mod tests {
     /// `p1` then `p2` are one process (root p1); `q` is its own. Each
     /// request record is (offset, output tokens, $): `k3` streamed twice,
     /// `k4` is unpriced, and `k8` is a subagent-only stub session's, which
-    /// has no tab.
+    /// has no tab. Every session is stale, as a deferred batch leaves it.
     const CHAIN_COSTS: &str = "
         INSERT INTO sessions (session_id, process_root, started_at) VALUES
             ('p1', 'p1', '2026-10-07T10:00:00.000Z'), ('p2', 'p1', '2026-10-07T11:00:00.000Z'),
@@ -1491,16 +1527,20 @@ mod tests {
             ('p2', NULL, 'p2', 600, '{}', 'k4', 'm', '{}', 1, NULL),
             ('p2', 'sub', 'p2-sub', 0, '{}', 'k5', 'm', '{}', 1, 16.0),
             ('q', NULL, 'q', 10, '{}', 'k7', 'm', '{}', 1, 64.0),
-            ('stub', 'w', 'stub-w', 0, '{}', 'k8', 'm', '{}', 1, 128.0);";
+            ('stub', 'w', 'stub-w', 0, '{}', 'k8', 'm', '{}', 1, 128.0);
+        INSERT INTO meta SELECT 'rollup_stale:' || session_id, '' FROM sessions;";
 
     #[test]
     fn a_chains_tab_costs_every_request_of_its_links() {
-        let (dir, store) = seeded("views-chain-costs", CHAIN_COSTS);
-        let costs: Vec<(i64, Option<f64>, i64)> = workstream_costs(&store.conn)
-            .expect("costs")
-            .into_iter()
-            .map(|c| (c.workstream, c.cost_usd, c.unpriced))
-            .collect();
+        let (dir, mut store) = seeded("views-chain-costs", CHAIN_COSTS);
+        let read = |conn: &Connection| -> Vec<(i64, Option<f64>, i64)> {
+            workstream_costs(conn)
+                .expect("costs")
+                .into_iter()
+                .map(|c| (c.workstream, c.cost_usd, c.unpriced))
+                .collect()
+        };
+        let costs = read(&store.conn);
         // The p1 chain's tab is p1's orchestrator: k1, k2, k3's fuller
         // record and sub's k5; q's is k7.
         assert_eq!(costs, [(1, Some(27.0), 1), (4, Some(64.0), 0)]);
@@ -1511,6 +1551,8 @@ mod tests {
             .collect();
         tabs.sort_by_key(|t| t.0);
         assert_eq!(tabs, costs, "the stub has no tab");
+        assert_eq!(store.roll_up().expect("roll up"), 4);
+        assert_eq!(read(&store.conn), costs, "from the rollups");
         assert_eq!(live_graph(&store.conn, 5).expect("query"), None);
         drop(store);
         std::fs::remove_dir_all(dir).expect("cleanup");
