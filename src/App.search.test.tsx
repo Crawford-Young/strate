@@ -202,6 +202,60 @@ describe('history console', () => {
     expect(await node()).toHaveAttribute('aria-pressed', 'false')
   })
 
+  describe("an agent of another live session than the tab's", () => {
+    const elsewhere = searchResult({ id: 21, name: 'far-builder', sessionId: 's-2' })
+    const graphOf = (id: number, agents: api.GraphAgent[]): api.LiveGraph => ({
+      sessionId: `s-${id}`,
+      live: true,
+      sessionCostUsd: null,
+      runMs: null,
+      pid: null,
+      startedAtMs: null,
+      roster: null,
+      agents,
+      edges: [],
+    })
+    beforeEach(() => {
+      vi.mocked(api.search).mockResolvedValue([elsewhere])
+    })
+
+    it('has its calls running while it works, and waiting once it is done', async () => {
+      const working = { ...agent(21, 'far-builder'), kind: 'subagent' as const, sessionId: 's-2' }
+      let agents = [working]
+      vi.mocked(api.liveGraph).mockImplementation((id) =>
+        Promise.resolve(graphOf(id, id === 2 ? agents : [agent(10, 'live-lead')])),
+      )
+      render(<App />)
+      await node()
+      await pick(/far-builder/)
+      expect(await within(panel()).findByText('Running:')).toBeInTheDocument()
+      agents = []
+      act(() => listeners.forEach((l) => l()))
+      expect(await within(panel()).findByText('Pending:')).toBeInTheDocument()
+    })
+
+    it("has them waiting when its session's graph can't be read", async () => {
+      vi.mocked(api.liveGraph).mockImplementation((id) =>
+        id === 2 ? Promise.reject('lorem') : Promise.resolve(graphOf(id, [agent(10, 'live-lead')])),
+      )
+      render(<App />)
+      await node()
+      await pick(/far-builder/)
+      expect(await within(panel()).findByText('Pending:')).toBeInTheDocument()
+      expect(api.liveGraph).toHaveBeenCalledWith(2)
+    })
+  })
+
+  it('reads no other graph for a past agent', async () => {
+    vi.mocked(api.liveGraph).mockClear()
+    vi.mocked(api.search).mockResolvedValue([{ ...past, sessionId: 's-gone' }])
+    render(<App />)
+    await node()
+    await pick(/past-builder/)
+    await within(panel()).findByText('Pending:')
+    expect(vi.mocked(api.liveGraph).mock.calls).toEqual([[1]])
+  })
+
   it('closes back to the canvas, an ordinary console next time', async () => {
     render(<App />)
     await node()

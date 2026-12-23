@@ -204,6 +204,19 @@ export function LiveShell({ ref, hidden, auditButtonRef, onOpenAudit }: LiveShel
     },
     focusConsole: () => (headingRef.current as HTMLHeadingElement).focus(),
   }))
+  // A search result can be at work in another live session than the tab's, which that session's own
+  // graph tells. A past one has no live session, so nothing more is read for it.
+  const historySession =
+    history && sessions.find((w) => w.live && w.sessionId === history.result.sessionId)
+  const historyKey =
+    historySession && historySession.id !== active?.id ? String(historySession.id) : null
+  const historyLoad = useLoad(historyKey, version, () => liveGraph(Number(historyKey)))
+  const historyGraph =
+    historyLoad?.target === historyKey && 'value' in historyLoad ? historyLoad.value : null
+  const working = [graph, historyGraph].some((g) =>
+    g?.agents.some((a) => a.id === viewed && a.state === 'working'),
+  )
+
   const selectAgent = (id: number) => {
     setHistory(null)
     setAgent(id)
@@ -332,13 +345,11 @@ export function LiveShell({ ref, hidden, auditButtonRef, onOpenAudit }: LiveShel
               ) : (
                 // Its own instance per agent, so each starts at its own newest entry; and gone
                 // while the console is closed, so a reopen reads afresh.
-                // A finished agent is not drawn, so it reads as not working.
+                // A finished agent is on no graph, so it reads as not working.
                 <AgentTranscript
                   key={viewed}
                   agent={viewed}
-                  working={
-                    graph?.agents.some((a) => a.id === viewed && a.state === 'working') ?? false
-                  }
+                  working={working}
                   version={version}
                   labelledBy={HEADING_ID}
                 />

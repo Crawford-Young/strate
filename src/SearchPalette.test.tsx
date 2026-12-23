@@ -73,6 +73,55 @@ describe('opening and closing', () => {
     expect(onPicked).not.toHaveBeenCalled()
   })
 
+  describe('reopened while it still animates out', () => {
+    // happy-dom runs no animation, so each state names one and the test ends it.
+    beforeEach(() => {
+      const real = window.getComputedStyle.bind(window)
+      vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+        const { dataset } = el as HTMLElement
+        return new Proxy(real(el, pseudo), {
+          get: (style, key) =>
+            key === 'animationName' && dataset.state
+              ? `lorem-${dataset.state}`
+              : Reflect.get(style, key),
+        })
+      })
+      return () => vi.restoreAllMocks()
+    })
+    const endAnimation = () => {
+      for (const el of document.querySelectorAll('[data-state="closed"]'))
+        fireEvent(
+          el,
+          Object.assign(new Event('animationend', { bubbles: true }), {
+            animationName: 'lorem-closed',
+          }),
+        )
+    }
+
+    it('returns focus on Esc to where it was before the first opening', async () => {
+      const dialog = await open()
+      fireEvent.keyDown(input(), { key: 'Escape' })
+      expect(dialog).toHaveAttribute('data-state', 'closed')
+      ctrlK()
+      expect(dialog).toHaveAttribute('data-state', 'open')
+      fireEvent.keyDown(input(), { key: 'Escape' })
+      endAnimation()
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Before' })).toHaveFocus())
+    })
+
+    it('leaves focus to the picked result on Esc after a pick', async () => {
+      const dialog = await open()
+      type('lorem')
+      await screen.findByText('2 matches')
+      fireEvent.keyDown(input(), { key: 'Enter' })
+      expect(dialog).toHaveAttribute('data-state', 'closed')
+      ctrlK()
+      fireEvent.keyDown(input(), { key: 'Escape' })
+      endAnimation()
+      await waitFor(() => expect(onPicked).toHaveBeenCalledOnce())
+    })
+  })
+
   it('opens blank each time and reads afresh', async () => {
     await open()
     type('lorem')
@@ -174,6 +223,21 @@ describe('picking', () => {
     expect(input()).toHaveAttribute('aria-activedescendant', chosen().id)
     type('')
     expect(input()).not.toHaveAttribute('aria-activedescendant')
+  })
+
+  it('selects the first match again when the same text is typed again', async () => {
+    await open()
+    type('l')
+    await screen.findByText('2 matches')
+    type('')
+    searchMock.mockResolvedValue([{ ...lead }, { ...builder }])
+    type('l')
+    await act(async () => {})
+    expect(searchMock).toHaveBeenCalledTimes(2)
+    expect(chosen()).toHaveTextContent('lorem-lead')
+    expect(input()).toHaveAttribute('aria-activedescendant', chosen().id)
+    fireEvent.keyDown(input(), { key: 'Enter' })
+    expect(onPick).toHaveBeenCalledExactlyOnceWith(lead)
   })
 
   it('keeps the last matches while a search runs, but opens none of them', async () => {

@@ -56,10 +56,11 @@ function Search({ onPick }: { onPick: (result: SearchResult) => void }) {
   // The last search's results stay until the next one's land, so the list doesn't blink.
   const shown = query === '' ? null : loaded
   const results = shown && 'value' in shown ? shown.value : []
-  // cmdk selects the first item to mount while none is selected, so a new search's results land with
-  // the selection cleared and, by their keys, as new items.
-  const [selected, setSelected] = useState({ search: shown, value: '' })
-  if (selected.search !== shown) setSelected({ search: shown, value: '' })
+  // cmdk selects the first item to mount while none is selected, so each read's results land with
+  // the selection cleared and, by the read in their keys, as new items: also a second read of the
+  // same text.
+  const [selected, setSelected] = useState({ search: shown, read: 0, value: '' })
+  if (selected.search !== shown) setSelected({ search: shown, read: selected.read + 1, value: '' })
   // cmdk 1.1.1 tells a screen reader of the arrows' moves but not of a first match it selected.
   const inputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
@@ -79,7 +80,7 @@ function Search({ onPick }: { onPick: (result: SearchResult) => void }) {
       shouldFilter={false}
       vimBindings={false}
       value={selected.value}
-      onValueChange={(value) => setSelected({ search: shown, value })}
+      onValueChange={(value) => setSelected((s) => ({ ...s, value }))}
     >
       <CommandInput
         ref={inputRef}
@@ -91,7 +92,7 @@ function Search({ onPick }: { onPick: (result: SearchResult) => void }) {
       <div className="relative h-[360px] max-h-[50vh]">
         <CommandList ref={listRef} label="Matches" className="relative max-h-full">
           {results.map((r) => (
-            <Result key={`${shown?.target}:${r.id}`} result={r} onSelect={() => pick(r)} />
+            <Result key={`${selected.read}:${r.id}`} result={r} onSelect={() => pick(r)} />
           ))}
         </CommandList>
         {/* Beside the list, not in it: a listbox holds only options. */}
@@ -146,6 +147,7 @@ export function SearchPalette({ onPick, onPicked }: SearchPaletteProps) {
   // Where focus was at Ctrl K. With no trigger to return to, the dialog would drop it.
   const cameFrom = useRef<HTMLElement | null>(null)
   const picked = useRef(false)
+  const contentRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key.toLowerCase() !== 'k' || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return
@@ -153,9 +155,12 @@ export function SearchPalette({ onPick, onPicked }: SearchPaletteProps) {
       // Not over an open select: it and the dialog each turn the page's pointer events off and back
       // on, and closing in this order would leave them off.
       if (open || document.activeElement?.closest('[role="listbox"]')) return
+      setOpen(true)
+      // Reopened while it still animates out, it never gave focus back, so that is still owed to
+      // the same place.
+      if (contentRef.current) return
       cameFrom.current = focusedNow()
       picked.current = false
-      setOpen(true)
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
@@ -163,6 +168,7 @@ export function SearchPalette({ onPick, onPicked }: SearchPaletteProps) {
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogContent
+        ref={contentRef}
         size="lg"
         className="overflow-hidden p-0"
         onCloseAutoFocus={(e) => {
