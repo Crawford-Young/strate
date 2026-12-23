@@ -229,8 +229,13 @@ const LABEL: &str = "session id:";
 /// punctuation may come before it on its line.
 fn labelled(text: &str, at: usize) -> Option<&str> {
     let (label, value) = text[at..].split_at_checked(LABEL.len())?;
+    // The label first: reading the line back at every `s` would take quadratic
+    // time on one long line.
+    if !label.eq_ignore_ascii_case(LABEL) {
+        return None;
+    }
     let line = text[..at].rsplit(['\n', '\r']).next()?;
-    if !label.eq_ignore_ascii_case(LABEL) || line.contains(char::is_alphanumeric) {
+    if line.contains(char::is_alphanumeric) {
         return None;
     }
     id_at(value.trim_start_matches(|c: char| c.is_whitespace() || "*_`\"".contains(c)))

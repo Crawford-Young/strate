@@ -383,13 +383,22 @@ fn a_link_another_command_may_have_printed_is_never_the_launch() {
 }
 
 #[test]
+fn one_huge_line_of_output_is_read_quickly() {
+    let out = format!("{}\nSession ID: session_a1", "s".repeat(200_000));
+    let start = std::time::Instant::now();
+    let drawn = titles("claunch-huge-line", "claude --cloud 'Lorem'", &out);
+    assert_eq!(drawn, ["Lorem"]);
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+}
+
+#[test]
 fn a_bare_link_is_the_launchs_when_nothing_else_in_the_call_prints() {
     for command in [
         "claude --cloud 'Lorem'",
         "cd /work/x && claude --cloud 'Lorem' 2>&1 | tee out.txt",
         "set -e; export A=1; B=2 C=3; mkdir -p x; claude --cloud 'Lorem' || true; sleep 1",
         "claude --cloud 'Lorem' 2>/dev/null",
-        "claude --cloud 'Lorem' 2> err.txt >&2",
+        "claude --cloud 'Lorem' >&2 2> err.txt",
         "claude --cloud 'Lorem' < /dev/null 2>&1",
         "claude --cloud 'Lorem' 2>&1 # git log",
         "claude --cloud 'Lorem' 2>&1 | tail -5",
