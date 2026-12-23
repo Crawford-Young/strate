@@ -3,8 +3,10 @@
 //! stored events, recomputed for every session a batch touches: in the
 //! batch's transaction, or once at the end of a catch-up burst for the
 //! sessions its batches marked stale ([`defer`], #114). So re-ingest is
-//! idempotent and an incremental build converges to a cold one. Every
-//! function runs inside the caller's transaction.
+//! idempotent and an incremental build converges to a cold one. A stale
+//! session's mark is its own, so the views that show a tab's $ sum the
+//! requests of that session alone and read the others' rollups (#255).
+//! Every function runs inside the caller's transaction.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Once;
@@ -208,16 +210,6 @@ const STALE: &str = "rollup_stale:";
 /// The meta key marking `session_id` stale.
 pub(super) fn stale_key(session_id: &str) -> String {
     format!("{STALE}{session_id}")
-}
-
-/// Whether any session is stale: some rollup is behind its stored events.
-pub(super) fn any_stale(conn: &Connection) -> Result<bool> {
-    // Every key with the prefix: `;` follows `:`. A range uses meta's key.
-    conn.prepare_cached(
-        "SELECT EXISTS (SELECT 1 FROM meta
-             WHERE key >= 'rollup_stale:' AND key < 'rollup_stale;')",
-    )?
-    .query_row([], |r| r.get(0))
 }
 
 /// Every stale session's id, sorted.
