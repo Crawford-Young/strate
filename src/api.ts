@@ -71,6 +71,16 @@ export interface NeedsYou {
   bgId: string | null
 }
 
+/** Something wrong with strate itself, until its cause ends; `id` names the cause. */
+export interface Notice {
+  id: string
+  title: string
+  /** Where to look, a path in a few words. */
+  place: string | null
+  /** As long as it has to be: a failed migration carries its SQL. */
+  detail: string
+}
+
 /** How an agent runs, kebab-case. Lanes added later arrive as their own string. */
 export type Lane = 'subagent' | 'background-session' | 'interactive' | 'cloud' | (string & {})
 
@@ -561,6 +571,8 @@ export const tabs = () => invoke<Tab[]>('tabs')
 export const tabCosts = () => invoke<TabCost[]>('tab_costs')
 
 export const needsYou = () => invoke<NeedsYou[]>('needs_you')
+
+export const notices = () => invoke<Notice[]>('notices')
 
 /** The newest `limit` agents matching every word of `query`, live or past; none for a blank one. */
 export const search = (query: string, limit: number) =>

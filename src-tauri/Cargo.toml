@@ -16,6 +16,7 @@ tauri-build = { version = "2.7.3", features = [] }
 tauri = { version = "2.12.1", features = [] }
 tauri-plugin-dialog = "2.8.4"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
 strate-core = { path = "../crates/strate-core" }
 # verified: 2026-12: the official opener plugin; the capability scopes it to
 # https://claude.ai/code/* (a cloud session's page, #178).

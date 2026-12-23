@@ -3458,6 +3458,7 @@ name = "strate"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
+ "serde",
  "serde_json",
  "strate-core",
  "tauri",

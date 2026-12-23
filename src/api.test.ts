@@ -11,6 +11,7 @@ import {
   auditTimeline,
   liveGraph,
   needsYou,
+  notices,
   onStoreChanged,
   openCloudSession,
   search,
@@ -46,6 +47,7 @@ describe('commands', () => {
     ['tabs', tabs, []],
     ['tab_costs', tabCosts, []],
     ['needs_you', needsYou, []],
+    ['notices', notices, []],
   ] as const)('%s invokes its command with no arguments', async (command, call, answer) => {
     invokeMock.mockResolvedValueOnce(answer)
     await expect(call()).resolves.toEqual(answer)

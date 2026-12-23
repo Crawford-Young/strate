@@ -96,6 +96,7 @@ beforeEach(() => {
   vi.mocked(api.status).mockResolvedValue('live')
   vi.mocked(api.tabs).mockResolvedValue([makeTab(1, 'tab-one'), makeTab(2, 'tab-two')])
   vi.mocked(api.needsYou).mockResolvedValue([])
+  vi.mocked(api.notices).mockResolvedValue([])
   vi.mocked(api.liveGraph).mockResolvedValue({
     sessionId: 's-1',
     live: true,
