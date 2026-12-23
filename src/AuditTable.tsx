@@ -36,8 +36,11 @@ import { duration, money } from './format'
 export const NUMERIC =
   'text-right font-mono tabular-nums [&:is(td)]:whitespace-nowrap [&>button]:ml-auto [&>button]:text-right [&>button]:font-sans' as const
 
-/** This table's cells: padding under the library's `p-4`, and one line each, headers too. */
-const COMPACT = 'px-2.5 py-2 whitespace-nowrap'
+/**
+ * This table's cells: less side padding than the library's, one line each, headers too, and rows
+ * as tall as their content, not the library's 48px or more.
+ */
+const COMPACT = 'px-2.5 py-2 whitespace-nowrap [&:is(td)]:h-auto'
 
 /**
  * The selected row's tint. `DataTable` can't mark its rows, so the Name cell carries the state;
@@ -237,8 +240,11 @@ function columnsFor({
       id: 'Name',
       header: 'Name',
       // Stays in view while the metric columns scroll sideways (#195). The library indents nested
-      // rows from 1rem, so the top level starts there too.
-      meta: { pinned: 'left', className: `${COMPACT} pl-4` } satisfies DataTableColumnMeta,
+      // rows, by an inline style, from 0.75rem: 0.25rem short of `pl-4`, which the margin adds.
+      meta: {
+        pinned: 'left',
+        className: `${COMPACT} pl-4 [&[style]]:before:mr-1`,
+      } satisfies DataTableColumnMeta,
       accessorFn: (n) => (n.kind === 'unlinked' ? undefined : n.label),
       sortUndefined: 'last',
       cell: ({ row }) => {

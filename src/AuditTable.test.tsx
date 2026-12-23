@@ -106,6 +106,12 @@ describe('layout', () => {
       expect(cell).toHaveClass('px-2.5', 'py-2')
   })
 
+  it('leaves a row as tall as its content, under no minimum height from the library', () => {
+    render(table([web]))
+    for (const cell of within(row('acme/web')).getAllByRole('cell'))
+      expect(cell).toHaveClass('[&:is(td)]:h-auto')
+  })
+
   it('sets the numeric columns, and only them, right-aligned in tabular mono', () => {
     render(table([web]))
     const cells = within(row('acme/web')).getAllByRole('cell')
@@ -130,14 +136,15 @@ describe('layout', () => {
     expect(name).toHaveClass('w-max', 'max-w-64', 'shrink-0', 'whitespace-normal', 'wrap-anywhere')
   })
 
-  it('pads the Name column as the library indents from, so every level steps the same', () => {
+  it('steps the Name column the same at every level', () => {
     render(table([web]))
     fireEvent.click(screen.getByRole('button', { name: 'Expand repo acme/web' }))
     const name = within(row('acme/web')).getAllByRole('cell')[0]
     expect(name).toHaveClass('pl-4')
-    // pl-4 is the 1rem the nested row's indent starts from.
+    // The library's indent starts at 0.75rem; mr-1 adds the 0.25rem that takes it to pl-4.
     const nested = within(row('#1 Fix')).getAllByRole('cell')[0] as HTMLElement
-    expect(nested.style.paddingLeft).toBe('calc(1rem + 1 * 1.5rem)')
+    expect(nested.style.paddingLeft).toBe('calc(0.75rem + 1 * 1.5rem)')
+    expect(nested).toHaveClass('[&[style]]:before:mr-1')
     expect(screen.getByRole('columnheader', { name: 'Name' })).toHaveClass('pl-4')
   })
 

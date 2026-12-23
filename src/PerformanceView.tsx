@@ -207,6 +207,9 @@ function Meter({ label, pct, text = `${pct}%` }: { label: string; pct: number; t
   )
 }
 
+/** These tables' padding, over the library's tighter default: 1rem, for a header its sides only. */
+const ROOMY = 'px-4 [&:is(td)]:py-4'
+
 /** A count to look into, flagged when it is not 0. */
 const Flag = ({ n }: { n: number }) => (n > 0 ? <Badge variant="warning">{n}</Badge> : <>0</>)
 
@@ -231,7 +234,7 @@ function agentColumn(
     header,
     accessorFn: (r) => (none(r) ? undefined : (value(r) ?? undefined)),
     sortUndefined: 'last',
-    meta: { className: text ? undefined : NUMERIC } satisfies DataTableColumnMeta,
+    meta: { className: text ? ROOMY : `${ROOMY} ${NUMERIC}` } satisfies DataTableColumnMeta,
     cell: ({ row: { original: r } }) => (
       <span className={r.main ? 'text-muted-foreground' : undefined}>
         {none(r) ? '—' : cell(r)}
@@ -305,7 +308,7 @@ function repoColumn(
     header,
     accessorFn: (r) => (r.repo === null ? undefined : value(r)),
     sortUndefined: 'last',
-    meta: { className: text ? undefined : NUMERIC } satisfies DataTableColumnMeta,
+    meta: { className: text ? ROOMY : `${ROOMY} ${NUMERIC}` } satisfies DataTableColumnMeta,
     cell: ({ row }) => cell(row.original),
   }
 }
