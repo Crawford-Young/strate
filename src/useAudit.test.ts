@@ -221,6 +221,17 @@ describe('useAudit', () => {
     expect(shown(result)).toBe('lorem#2')
   })
 
+  it('keeps the last value of a filter whose reread fails, with the error', async () => {
+    const { result, bump } = setup(week, true)
+    await settle()
+    rollupMock.mockRejectedValueOnce('bad day')
+    act(() => bump())
+    await settle()
+    expect(shown(result)).toBe('all#1')
+    expect(result.current.error).toBe('bad day')
+    expect(result.current.pending).toBe(false)
+  })
+
   it('is pending again while a failed read is retried after a version bump', async () => {
     rollupMock.mockRejectedValueOnce('bad day')
     const { result, bump } = setup(week, true)

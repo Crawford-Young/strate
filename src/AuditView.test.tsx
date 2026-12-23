@@ -503,6 +503,39 @@ describe('performance', () => {
     expect(performanceMock).toHaveBeenCalledTimes(2)
   })
 
+  it('marks only the last filter’s performance figures busy while its own read is out', async () => {
+    await show()
+    await flush()
+    const lands: (() => void)[] = []
+    performanceMock.mockImplementation(() => new Promise((r) => lands.push(() => r(perf))))
+    pick('14d')
+    await flush()
+    // The rollup has landed, so the table is this filter's; the performance figures are not yet.
+    const busy = (el: HTMLElement) => el.closest('[aria-busy="true"]')
+    const kpi = () => screen.getByText('Issues closed', { selector: 'dt' })
+    expect(screen.getByRole('main')).toHaveAttribute('aria-busy', 'false')
+    expect(busy(kpi())).not.toBeNull()
+    expect(busy(region('Breakdown'))).toBeNull()
+    openTab('Performance')
+    expect(busy(region('Outcome'))).not.toBeNull()
+    openTab('Spend')
+    await act(async () => lands.forEach((land) => land()))
+    expect(busy(kpi())).toBeNull()
+    openTab('Performance')
+    expect(busy(region('Outcome'))).toBeNull()
+  })
+
+  it('leaves the busy mark to the whole view while the rollup is still being read', async () => {
+    await show()
+    await flush()
+    rollupMock.mockImplementation(() => new Promise(() => {}))
+    performanceMock.mockImplementation(() => new Promise(() => {}))
+    pick('14d')
+    // One mark only: a second one inside it would dim the figures twice.
+    expect(document.querySelectorAll('[aria-busy="true"]')).toHaveLength(1)
+    expect(screen.getByRole('main')).toHaveAttribute('aria-busy', 'true')
+  })
+
   it('reports a failed read and still shows the spend tree', async () => {
     performanceMock.mockRejectedValue('bad day: 2026-13-01')
     await show()
