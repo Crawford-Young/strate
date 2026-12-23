@@ -134,7 +134,7 @@ export interface GraphAgent {
   parent: number | null
   /** The agent row's session. */
   sessionId: string
-  /** The role its name gives; null when it names none. */
+  /** Its role, null when unknown; not to be read from `name`, which can be an earlier link's title. */
   role: string | null
   lane: Lane
   /** Its effective charge; null when Unlinked. */

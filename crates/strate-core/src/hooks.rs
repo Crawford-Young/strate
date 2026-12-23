@@ -53,6 +53,9 @@ pub enum HookEvent {
         agent_id: Option<String>,
         tool_name: Option<String>,
     },
+    /// Marks the teammate idle, found by `agent_id`, which may be absent,
+    /// else by `teammate_name` among the session's stored teammates. It never
+    /// marks the orchestrator: with no match the event is dropped.
     TeammateIdle {
         session_id: String,
         agent_id: Option<String>,

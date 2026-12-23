@@ -63,6 +63,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::Result;
+use super::names::Names;
 use crate::charge::{Charge, ChargeKind, NameForm, ParsedName, parse_agent_name};
 use crate::discovery::launches;
 
@@ -116,9 +117,10 @@ pub struct ModelAgent {
     /// orchestrator | subagent | teammate.
     pub kind: String,
     pub lane: Lane,
-    /// The role its name gives, if any.
+    /// Its role, if known. Read it here, not from `name`: an earlier link's
+    /// title, shown for want of a better name, gives no role and no charge.
     pub role: Option<String>,
-    /// Its own name, else an orchestrator's registry name.
+    /// Its own name; an orchestrator's by the one order of `store/names.rs`.
     pub name: Option<String>,
     /// The effective charge; `None` is Unlinked.
     pub charge: Option<Charge>,
@@ -145,7 +147,8 @@ pub struct ModelAgent {
 
 /// The registry name of orchestrator `a`: of the newest row (a live one
 /// first) naming a session of its `/clear` chain (one process root) with a
-/// name. The process's name is every link's.
+/// name. The process's name is every link's. Roles and charges read it; what
+/// a view shows is [`Names`]'.
 const REGISTRY_NAME: &str = "(SELECT r.name FROM registry AS r
     JOIN sessions AS rs ON rs.session_id = r.session_id
     JOIN sessions AS s ON s.session_id = a.session_id
@@ -178,9 +181,9 @@ pub(super) const FINISHED_SQL: &str = "(a.agent_id IS NOT NULL AND CASE
 
 /// Every agent of the model, by session, orchestrator first.
 pub fn agent_model(conn: &Connection) -> Result<Vec<ModelAgent>> {
+    let names = Names::load(conn)?;
     let mut stmt = conn.prepare(&format!(
-        "SELECT a.id, a.session_id, a.agent_id, a.kind, l.lane, a.role,
-             coalesce(a.name, CASE WHEN a.agent_id IS NULL THEN {REGISTRY_NAME} END),
+        "SELECT a.id, a.session_id, a.agent_id, a.kind, l.lane, a.role, a.name,
              c.kind, c.repo, c.number, c.topic, x.source, p.parent, p.kind,
              {FINISHED_SQL},
              a.dispatch_result IS 'async_launched'
@@ -192,14 +195,18 @@ pub fn agent_model(conn: &Connection) -> Result<Vec<ModelAgent>> {
          ORDER BY a.session_id, a.agent_id IS NOT NULL, a.agent_id"
     ))?;
     stmt.query_map([], |r| {
+        let (id, agent_id) = (r.get(0)?, r.get::<_, Option<String>>(2)?);
         Ok(ModelAgent {
-            id: r.get(0)?,
+            id,
             session_id: r.get(1)?,
-            agent_id: r.get(2)?,
+            name: match agent_id {
+                None => names.of(id),
+                Some(_) => r.get(6)?,
+            },
+            agent_id,
             kind: r.get(3)?,
             lane: lane(&r.get::<_, String>(4)?),
             role: r.get(5)?,
-            name: r.get(6)?,
             charge: charge_at(r, 7)?,
             charge_source: source(&r.get::<_, String>(11)?),
             parent: r.get(12)?,

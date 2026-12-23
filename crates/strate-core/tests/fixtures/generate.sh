@@ -750,6 +750,10 @@ aat $TL /work/team-repo '"isSidechain":true,"agentId":"a7000000000000003"'
 tturn 01:00 06:00 t3 > "$TP/$TL/subagents/agent-a7000000000000003.jsonl"
 aat $TL /work/team-repo '"isSidechain":true,"agentId":"a7000000000000004"'
 { tturn 01:00 03:00 t4a; tturn 08:00 08:30 t4b; } > "$TP/$TL/subagents/agent-a7000000000000004.jsonl"
+# A TeammateIdle hook body with no agent_id (#85): the field names of "TeammateIdle input" at
+# https://code.claude.com/docs/en/hooks (read 2026-12-23), placeholder values.
+mkdir -p "$T/hooks"
+echo "{\"session_id\":\"$TL\",\"transcript_path\":\"/work/claude/projects/-work-team-repo/$TL.jsonl\",\"cwd\":\"/work/team-repo\",\"permission_mode\":\"default\",\"hook_event_name\":\"TeammateIdle\",\"teammate_name\":\"lorem-mate\",\"team_name\":\"team-lorem\"}" > "$T/hooks/teammate-idle.json"
 
 # ---- model-home: the generic agent model (#107); hand values in tests/model.rs ----
 # 2026-10-20Z. M1 (manager_epic_strate-105) works on branch feat/agent-model,

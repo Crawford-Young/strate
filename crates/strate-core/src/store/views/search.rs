@@ -8,6 +8,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use super::{Chain, Tabs, listings, tabs};
+use crate::store::names::Names;
 use crate::store::{Result, account};
 use crate::time::local_day;
 
@@ -21,8 +22,8 @@ pub struct SearchResult {
     pub id: i64,
     /// `orchestrator`, `subagent` or `teammate`.
     pub kind: String,
-    /// A chain's latest: the drawn link's title, else the latest link's
-    /// with one, where a link with no title goes by its own registry name.
+    /// A chain's is its drawn link's, by the one order of `store/names.rs`; a
+    /// subagent's or teammate's own.
     pub name: Option<String>,
     pub agent_type: Option<String>,
     /// The task it was dispatched with.
@@ -68,10 +69,11 @@ pub fn search(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Search
     }
     let listings = listings(conn)?;
     let listed = listed_names(conn, &tabs)?;
+    let shown = Names::load(conn)?;
     for (at, chain) in tabs.chains.iter().enumerate() {
         let listed = listed.get(&at).map_or(&[][..], Vec::as_slice);
         let drawn = chain.drawn(&listings).0.orchestrator;
-        if let Some((result, names)) = merge(chain, drawn, listed, &mut mains)
+        if let Some((result, names)) = merge(chain, drawn, shown.of(drawn), listed, &mut mains)
             && query.matches(&result, &names)
         {
             found.push(result);
@@ -168,58 +170,43 @@ fn agents(conn: &Connection) -> Result<Vec<SearchResult>> {
     .collect()
 }
 
-/// A registry row's session and name.
-type Listed = (String, String);
-
-/// The named registry rows of each chain, by its place in `tabs`: live ones
-/// first, then the latest seen. A row can name any link, or the process
-/// root alone.
-fn listed_names(conn: &Connection, tabs: &Tabs) -> Result<HashMap<usize, Vec<Listed>>> {
-    let mut out: HashMap<usize, Vec<Listed>> = HashMap::new();
+/// The names of each chain's registry rows, by its place in `tabs`. A row
+/// can name any link, or the process root alone.
+fn listed_names(conn: &Connection, tabs: &Tabs) -> Result<HashMap<usize, Vec<String>>> {
+    let mut out: HashMap<usize, Vec<String>> = HashMap::new();
     let mut stmt = conn.prepare_cached(
         "SELECT session_id, name FROM registry
-         WHERE session_id IS NOT NULL AND name <> ''
-         ORDER BY gone, last_seen_ms DESC, id DESC",
+         WHERE session_id IS NOT NULL AND name <> ''",
     )?;
     for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))? {
         let (session, name) = row?;
         let at = tabs.by_session.get(&session);
         if let Some(&at) = at.or_else(|| tabs.by_root.get(&session)) {
-            out.entry(at).or_default().push((session, name));
+            out.entry(at).or_default().push(name);
         }
     }
     Ok(out)
 }
 
-/// `chain` as one result, the row of link `drawn` under the chain's latest
-/// name ([`SearchResult::name`]) and whole span, and every name stored for
-/// it. Takes its links' rows out of `mains`; `None` when `drawn` has no row
-/// there.
+/// `chain` as one result, the row of link `drawn` under `name` and the
+/// chain's whole span, and every name stored for it. Takes its links' rows
+/// out of `mains`; `None` when `drawn` has no row there.
 fn merge(
     chain: &Chain,
     drawn: i64,
-    listed: &[Listed],
+    name: Option<String>,
+    listed: &[String],
     mains: &mut HashMap<i64, SearchResult>,
 ) -> Option<(SearchResult, Vec<String>)> {
     let links: Vec<i64> = chain.links.iter().map(|l| l.orchestrator).collect();
     let rows: Vec<SearchResult> = links.iter().filter_map(|id| mains.remove(id)).collect();
-    let registry_name = |session: &str| listed.iter().find(|(s, _)| s == session).map(|(_, n)| n);
-    let latest = rows
-        .iter()
-        .rev()
-        .find_map(|r| r.name.as_ref().or_else(|| registry_name(&r.session_id)))
-        // A row can name the process root when no link is that session.
-        .or(listed.first().map(|(_, n)| n))
-        .cloned();
     let titles = rows.iter().filter_map(|r| r.name.clone());
-    let names = titles
-        .chain(listed.iter().map(|(_, n)| n.clone()))
-        .collect();
+    let names = titles.chain(listed.iter().cloned()).collect();
     let first_ms = rows.iter().filter_map(|r| r.first_ms).min();
     let last_ms = rows.iter().filter_map(|r| r.last_ms).max();
     let row = rows.into_iter().find(|r| r.id == drawn)?;
     let result = SearchResult {
-        name: row.name.clone().or(latest),
+        name,
         first_ms,
         last_ms,
         links,

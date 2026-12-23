@@ -981,7 +981,7 @@ fn a_gone_row_leaves_a_session_another_live_row_lists_waiting() {
 }
 
 #[test]
-fn teammate_idle_marks_the_teammate_or_the_session_idle() {
+fn teammate_idle_marks_the_teammate_never_the_session() {
     let temp = Temp::new("hook-idle");
     let (mut store, reader) = temp.open();
     store
@@ -1003,9 +1003,10 @@ fn teammate_idle_marks_the_teammate_or_the_session_idle() {
                 teammate_name: Some("dolor".into()),
             },
         ))
-        .expect("idle session");
+        .expect("unknown teammate");
     let teammate = agent(&reader, "s-team", Some("t1"));
     assert_eq!(teammate[0].0, "teammate");
     assert_eq!(teammate[0].3.as_deref(), Some("idle"));
-    assert_eq!(agent(&reader, "s-mate", None)[0].3.as_deref(), Some("idle"));
+    // No teammate of that name is stored: the hook is dropped (#85).
+    assert!(!has_orchestrator(&reader, "s-mate"));
 }
