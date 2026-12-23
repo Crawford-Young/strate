@@ -1,8 +1,10 @@
 // The live view: the header, then two resizable panels, the canvas centre and the console right.
 // The console opens when a node is selected and shows its transcript, or for a cloud session (#178)
-// what the roster says of it. Audit is the only full-screen view:
+// what the roster says of it. A picked search result (#20) opens there too, live or past, read-only
+// and marked History. Audit is the only full-screen view:
 // while it shows, this view stays mounted, `hidden` instead, so its state survives the visit.
 import {
+  Badge,
   ResizableHandle,
   ResizablePanel,
   ResizablePanelGroup,
@@ -14,13 +16,22 @@ import {
   Tabs,
 } from '@crawfordyoung/ui'
 import { CloudOff, MousePointerClick, X } from 'lucide-react'
-import { useEffect, useRef, useState, type RefObject } from 'react'
-import { liveGraph, needsYou, status, workstreams, type GraphAgent, type Workstream } from './api'
+import { useEffect, useImperativeHandle, useRef, useState, type Ref, type RefObject } from 'react'
+import {
+  liveGraph,
+  needsYou,
+  status,
+  workstreams,
+  type GraphAgent,
+  type SearchResult,
+  type Workstream,
+} from './api'
 import { Canvas, agentName } from './Canvas'
 import { CloudConsole } from './CloudConsole'
 import { AgentTranscript } from './Console'
 import { Header } from './Header'
 import { COVERED_RING } from './focus'
+import { daySpan } from './format'
 import { useLoad, useStoreVersion } from './hooks'
 import { IconButton } from './IconButton'
 import { MIN_SIZE, type Layout } from './layout'
@@ -42,7 +53,21 @@ const hasTab = (w: Workstream) => w.live && w.director === null
 const isLive = (sessions: Workstream[], id: number | null) =>
   sessions.some((w) => hasTab(w) && w.id === id)
 
+/** The search result the console shows in place of a picked node, and which of its rows. */
+interface History {
+  result: SearchResult
+  viewed: number
+}
+
+export interface LiveShellHandle {
+  /** Opens the console on a search result. The live view must be showing. */
+  openHistory: (result: SearchResult) => void
+  /** Moves focus to the open console's heading. */
+  focusConsole: () => void
+}
+
 interface LiveShellProps {
+  ref?: Ref<LiveShellHandle>
   hidden: boolean
   auditButtonRef: RefObject<HTMLButtonElement | null>
   onOpenAudit: () => void
@@ -55,7 +80,26 @@ const HEADING_ID = 'console-heading'
 const chargeLine = (a: GraphAgent) =>
   a.chargeKey === null ? 'no charge' : `charge ${a.chargeKey} from ${a.chargeSource}`
 
-export function LiveShell({ hidden, auditButtonRef, onOpenAudit }: LiveShellProps) {
+/** Picks a `/clear` chain's link by its place in start order. */
+function ChainLinks(props: { links: number[]; viewed: number; onPick: (link: number) => void }) {
+  const { links, viewed, onPick } = props
+  return (
+    <Select value={String(viewed)} onValueChange={(v) => onPick(Number(v))}>
+      <SelectTrigger aria-label="Chain link" className="h-7 w-auto flex-none gap-1 px-2 text-xs">
+        <SelectValue>{`${links.indexOf(viewed) + 1}/${links.length}`}</SelectValue>
+      </SelectTrigger>
+      <SelectContent>
+        {links.map((l, i) => (
+          <SelectItem key={l} value={String(l)}>
+            {`${i + 1}/${links.length}${i === links.length - 1 ? ' latest' : ''}`}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  )
+}
+
+export function LiveShell({ ref, hidden, auditButtonRef, onOpenAudit }: LiveShellProps) {
   const version = useStoreVersion(hidden)
   const [selection, setSelection] = useState<Selection>(NONE)
   const overview = useLoad('overview', version, async () => {
@@ -65,8 +109,13 @@ export function LiveShell({ hidden, auditButtonRef, onOpenAudit }: LiveShellProp
     setSelection((s) => (s.tab === null || isLive(loaded[1], s.tab) ? s : NONE))
     return loaded
   })
+  // Apart from the selection, so a session that stops doesn't close what is being read.
+  const [history, setHistory] = useState<History | null>(null)
   // A new tab shows with no node selected.
-  const pickTab = (tab: number) => setSelection({ tab, agent: null, link: null })
+  const pickTab = (tab: number) => {
+    setHistory(null)
+    setSelection({ tab, agent: null, link: null })
+  }
   // Returns the same object when nothing changes, so a repeated layout event rerenders nothing.
   // A new node starts on its latest link; a chain's own follow keeps an earlier pick.
   const setAgent = (agent: number | null, keepLink = false) =>
@@ -135,13 +184,28 @@ export function LiveShell({ hidden, auditButtonRef, onOpenAudit }: LiveShellProp
   )
     setLastNamed(named)
   const shown = named ?? (lastNamed?.id === agentId ? lastNamed : null)
-  const heading = shown ? shown.name : 'Console'
+  const heading = history ? agentName(history.result) : shown ? shown.name : 'Console'
+  const subline = history
+    ? [daySpan(history.result.firstMs, history.result.lastMs), history.result.cwd]
+        .filter(Boolean)
+        .join(' · ')
+    : shown?.charge
   // A chain of several links lists them, in start order, the drawn one last. A chosen link the
   // chain no longer lists reads as the latest.
-  const links = selectedAgent && selectedAgent.links.length > 1 ? selectedAgent.links : null
-  const viewed = links?.find((l) => l === selection.link) ?? agentId
+  const links = (history ? history.result : selectedAgent)?.links ?? []
+  const viewed = history ? history.viewed : (links.find((l) => l === selection.link) ?? agentId)
 
+  const headingRef = useRef<HTMLHeadingElement>(null)
+  useImperativeHandle(ref, () => ({
+    openHistory: (result) => {
+      setAgent(null)
+      setHistory({ result, viewed: result.id })
+      panels.open('console')
+    },
+    focusConsole: () => (headingRef.current as HTMLHeadingElement).focus(),
+  }))
   const selectAgent = (id: number) => {
+    setHistory(null)
     setAgent(id)
     panels.open('console')
   }
@@ -152,9 +216,12 @@ export function LiveShell({ hidden, auditButtonRef, onOpenAudit }: LiveShellProp
     ;(card ?? canvas).focus()
     panels.close('console')
   }
-  // However the console closes (×, drag), its node selection goes with it.
+  // However the console closes (×, drag), what it showed goes with it.
   const onLayout = (layout: Layout) => {
-    if (layout.console === 0) setAgent(null)
+    if (layout.console === 0) {
+      setAgent(null)
+      setHistory(null)
+    }
     panels.onLayout(layout)
   }
 
@@ -211,32 +278,33 @@ export function LiveShell({ hidden, auditButtonRef, onOpenAudit }: LiveShellProp
             <aside aria-label="Console" className="flex h-full flex-col bg-surface">
               <div className="flex h-10 flex-none items-center gap-2 border-b border-border px-3">
                 <div className="flex min-w-0 flex-1 flex-col">
-                  <h2 id={HEADING_ID} className="truncate text-sm font-semibold">
+                  <h2
+                    ref={headingRef}
+                    id={HEADING_ID}
+                    tabIndex={-1}
+                    className="-mx-1 truncate rounded px-1 text-sm font-semibold outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  >
                     {heading}
                   </h2>
                   {/* Visible, so a sighted keyboard user reads what the node's chip only speaks. */}
-                  {shown && (
-                    <p className="truncate font-mono text-[11px] text-muted-foreground">
-                      {shown.charge}
+                  {subline && (
+                    <p
+                      title={subline}
+                      className="truncate font-mono text-[11px] text-muted-foreground"
+                    >
+                      {subline}
                     </p>
                   )}
                 </div>
-                {links && (
-                  <Select value={String(viewed)} onValueChange={(v) => pickLink(Number(v))}>
-                    <SelectTrigger
-                      aria-label="Chain link"
-                      className="h-7 w-auto flex-none gap-1 px-2 text-xs"
-                    >
-                      <SelectValue>{`${links.findIndex((l) => l === viewed) + 1}/${links.length}`}</SelectValue>
-                    </SelectTrigger>
-                    <SelectContent>
-                      {links.map((l, i) => (
-                        <SelectItem key={l} value={String(l)}>
-                          {`${i + 1}/${links.length}${i === links.length - 1 ? ' latest' : ''}`}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                {history && <Badge variant="secondary">History</Badge>}
+                {viewed !== null && links.length > 1 && (
+                  <ChainLinks
+                    links={links}
+                    viewed={viewed}
+                    onPick={(link) =>
+                      history ? setHistory({ ...history, viewed: link }) : pickLink(link)
+                    }
+                  />
                 )}
                 <IconButton
                   label="Close console"
@@ -268,7 +336,9 @@ export function LiveShell({ hidden, auditButtonRef, onOpenAudit }: LiveShellProp
                 <AgentTranscript
                   key={viewed}
                   agent={viewed}
-                  working={viewed === agentId && selectedAgent?.state === 'working'}
+                  working={
+                    graph?.agents.some((a) => a.id === viewed && a.state === 'working') ?? false
+                  }
                   version={version}
                   labelledBy={HEADING_ID}
                 />

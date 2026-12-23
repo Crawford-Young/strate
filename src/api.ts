@@ -525,6 +525,24 @@ export interface Performance {
   waste: Waste
 }
 
+/** An agent the search found: a subagent, or an orchestrator's whole `/clear` chain. */
+export interface SearchResult {
+  /** The agent row to open; for a chain, its live link or else its latest. */
+  id: number
+  kind: AgentKind
+  name: string | null
+  agentType: string | null
+  description: string | null
+  cwd: string | null
+  sessionId: string
+  agentId: string | null
+  /** When its first and last records were written; both null when none carries a time. */
+  firstMs: number | null
+  lastMs: number | null
+  /** The chain's agent rows in start order; empty for a subagent. */
+  links: number[]
+}
+
 export const status = () => invoke<Status>('status')
 
 export const workstreams = () => invoke<Workstream[]>('workstreams')
@@ -532,6 +550,10 @@ export const workstreams = () => invoke<Workstream[]>('workstreams')
 export const workstreamCosts = () => invoke<WorkstreamCost[]>('workstream_costs')
 
 export const needsYou = () => invoke<NeedsYou[]>('needs_you')
+
+/** The newest `limit` agents matching every word of `query`, live or past; none for a blank one. */
+export const search = (query: string, limit: number) =>
+  invoke<SearchResult[]>('search', { query, limit })
 
 /** Null when the workstream has no session. */
 export const liveGraph = (workstream: number) =>

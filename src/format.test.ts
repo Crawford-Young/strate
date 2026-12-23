@@ -4,6 +4,7 @@ import {
   CLOUD_STATUS_LABEL,
   clockTime,
   cloudLine,
+  daySpan,
   duration,
   isStale,
   laneLabel,
@@ -226,5 +227,18 @@ describe('cloud status and roster freshness', () => {
       'cloud, finished · roster written just now · last read failed',
     )
     expect(cloudLine(cloudWs, null, WRITTEN)).toBe('cloud · roster not read yet')
+  })
+})
+
+describe('daySpan', () => {
+  const at = (day: number, hour: number) => new Date(2026, 9, day, hour).getTime()
+
+  it('is one local day, or the first to the last', () => {
+    expect(daySpan(at(12, 0), at(12, 23))).toBe('2026-10-12')
+    expect(daySpan(at(12, 23), at(13, 0))).toBe('2026-10-12 to 2026-10-13')
+  })
+
+  it('is null with no timed record', () => {
+    expect(daySpan(null, null)).toBeNull()
   })
 })

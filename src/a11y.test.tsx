@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { audit, headline, node, slice } from '../tests/audit-fixtures'
 import { agentRow, performance } from '../tests/performance-fixtures'
 import { resetGroups } from '../tests/resizable-mock'
+import { searchResult } from '../tests/search-fixtures'
 import { resetFlow } from '../tests/xyflow-mock'
 import {
   agentTranscript,
@@ -17,6 +18,7 @@ import {
   liveGraph,
   needsYou,
   onStoreChanged,
+  search,
   status,
   workstreams,
   type GraphAgent,
@@ -24,6 +26,7 @@ import {
   type TranscriptEntry,
   type Workstream,
 } from './api'
+import { App } from './App'
 import { AuditView } from './AuditView'
 import { LiveShell } from './LiveShell'
 
@@ -37,6 +40,7 @@ vi.mock('./api', () => ({
   needsYou: vi.fn(),
   onStoreChanged: vi.fn(),
   openCloudSession: vi.fn(),
+  search: vi.fn(),
   status: vi.fn(),
   workstreams: vi.fn(),
   writeExport: vi.fn(),
@@ -313,6 +317,48 @@ describe('Console', () => {
     const failed = await openNode(/builder/)
     await within(failed).findByRole('alert')
     expect(await violations(failed)).toEqual([])
+  })
+})
+
+describe('Search', () => {
+  const openPalette = async () => {
+    render(<App />)
+    await screen.findByRole('button', { name: /builder/ })
+    fireEvent.keyDown(document.body, { key: 'k', ctrlKey: true })
+    return screen.findByRole('combobox', { name: 'Search agents' })
+  }
+  const type = (input: HTMLElement) => fireEvent.change(input, { target: { value: 'lorem' } })
+
+  it('has no violations blank, with matches, with none, or on a failed read', async () => {
+    const input = await openPalette()
+    // Not the body: Radix's focus guards around the dialog are aria-hidden and focusable by design.
+    const dialog = screen.getByRole('dialog')
+    expect(await violations(dialog)).toEqual([])
+    vi.mocked(search).mockResolvedValue([
+      searchResult({ id: 40 }),
+      searchResult({ id: 41, kind: 'orchestrator', links: [39, 41] }),
+    ])
+    type(input)
+    await screen.findByText('2 matches')
+    expect(await violations(dialog)).toEqual([])
+    vi.mocked(search).mockResolvedValue([])
+    fireEvent.change(input, { target: { value: 'ipsum' } })
+    await screen.findByText('No matches')
+    expect(await violations(dialog)).toEqual([])
+    vi.mocked(search).mockRejectedValue('lorem')
+    fireEvent.change(input, { target: { value: 'dolor' } })
+    await screen.findByRole('alert')
+    expect(await violations(dialog)).toEqual([])
+  })
+
+  it('has no violations in the history console', async () => {
+    vi.mocked(search).mockResolvedValue([searchResult({ id: 41, links: [39, 41] })])
+    type(await openPalette())
+    fireEvent.click(await screen.findByRole('option', { name: /lorem-41/ }))
+    const panel = await screen.findByRole('complementary', { name: 'Console' })
+    await within(panel).findByRole('list', { name: 'Agent transcript' })
+    expect(within(panel).getByText('History')).toBeInTheDocument()
+    expect(await violations(panel)).toEqual([])
   })
 })
 
