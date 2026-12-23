@@ -39,9 +39,12 @@ const SUBCOMMANDS: &[&str] = &[
 /// Words that run the command after them.
 const PREFIXES: &[&str] = &["nohup", "exec", "env", "command"];
 
-/// Programs that print nothing of their own (`tee` only passes on what it
-/// is given), beside `export` and `set` ([`is_silent`]).
-const SILENT: &[&str] = &["cd", "mkdir", "sleep", "tee", "true"];
+/// Programs that print nothing, beside those [`Simple::is_silent`] reads
+/// the arguments of.
+const SILENT: &[&str] = &["cd", "mkdir", "sleep", "true"];
+
+/// `head` and `tail` options that take a value as the next word.
+const LINES_VALUED: &[&str] = &["-n", "-c", "--lines", "--bytes"];
 
 /// `timeout` options that take a value as the next word.
 const TIMEOUT_VALUED: &[&str] = &["-s", "-k", "--signal", "--kill-after"];
@@ -87,7 +90,7 @@ pub(crate) fn only_cloud_launches_print(command: &str) -> bool {
         .iter()
         .all(|c| match c.cloud_launch() {
             Some(_) => !c.stdout_to_file,
-            None => is_silent(&c.words),
+            None => c.is_silent(),
         })
 }
 
@@ -95,21 +98,6 @@ pub(crate) fn only_cloud_launches_print(command: &str) -> bool {
 /// what they print comes in no known order.
 pub(crate) fn runs_side_by_side(command: &str) -> bool {
     Shell::read(command).background
-}
-
-/// Whether simple command `words` prints nothing to its stdout of its own.
-fn is_silent(words: &[String]) -> bool {
-    if words.iter().all(|w| is_assignment(w)) {
-        return true;
-    }
-    let Some(at) = program_at(words) else {
-        return false;
-    };
-    match words[at].as_str() {
-        // Alone, or with `-p`, they list the variables.
-        "export" | "set" => words.get(at + 1).is_some_and(|w| w != "-p"),
-        program => SILENT.contains(&program),
-    }
 }
 
 /// The cloud launch `claude` with `args` makes, if any.
@@ -261,9 +249,43 @@ struct Simple {
     words: Vec<String>,
     /// Its stdout goes to a file (`> f`, `&> f`), not to the result.
     stdout_to_file: bool,
+    /// Its stdin is the output of the command before it (`|`), not a file
+    /// or text given with `<`.
+    piped: bool,
 }
 
 impl Simple {
+    /// Whether it prints nothing to its stdout but what a pipe gives it.
+    fn is_silent(&self) -> bool {
+        let words = &self.words;
+        if words.iter().all(|w| is_assignment(w)) {
+            return true;
+        }
+        let Some(at) = program_at(words) else {
+            return false;
+        };
+        let mut args = words[at + 1..].iter().map(String::as_str);
+        match words[at].as_str() {
+            // Alone, or with `-p`, they list the variables.
+            "export" | "set" => args.next().is_some_and(|w| w != "-p"),
+            // What it names, it writes.
+            "tee" => self.piped,
+            // What they name, they print.
+            "cat" => self.piped && args.all(|w| w != "-" && is_flag(w)),
+            "head" | "tail" => {
+                while let Some(arg) = args.next() {
+                    if LINES_VALUED.contains(&arg) {
+                        args.next();
+                    } else if arg == "-" || !is_flag(arg) {
+                        return false;
+                    }
+                }
+                self.piped
+            }
+            program => SILENT.contains(&program),
+        }
+    }
+
     fn cloud_launch(&self) -> Option<CloudLaunch> {
         cloud_launch(claude_args(&self.words)?)
     }
@@ -367,6 +389,7 @@ impl Shell {
                 '<' if chars.get(i + 1) == Some(&'<') && chars.get(i + 2) != Some(&'<') => {
                     out.descriptor(&chars[..i]);
                     out.end_word();
+                    out.current().piped = false;
                     i += 2;
                     if chars.get(i) == Some(&'-') {
                         i += 1;
@@ -412,9 +435,15 @@ impl Shell {
                         }
                     }
                 }
-                '&' if chars.get(i + 1) == Some(&'&') => {
+                '&' | '|' if chars.get(i + 1) == Some(&c) => {
                     out.end_command();
                     i += 1;
+                }
+                '|' => {
+                    out.end_command();
+                    out.current().piped = true;
+                    // `|&` pipes stderr too.
+                    i += usize::from(chars.get(i + 1) == Some(&'&'));
                 }
                 '&' => {
                     // With no command before it, PowerShell's call operator.
@@ -422,7 +451,7 @@ impl Shell {
                     out.background |= before.is_some_and(|c| !"\n;&|({=".contains(*c));
                     out.end_command();
                 }
-                ';' | '|' | '(' | ')' => out.end_command(),
+                ';' | '(' | ')' => out.end_command(),
                 c if c.is_whitespace() => out.end_word(),
                 c => out.push(c),
             }
@@ -455,10 +484,15 @@ impl Shell {
         }
     }
 
+    /// Ends the command, unless it has not begun: one after `|` may start on
+    /// the next line.
     fn end_command(&mut self) {
         self.end_word();
         self.redirect = None;
-        self.commands.push(Simple::default());
+        let current = self.current();
+        if !current.words.is_empty() || current.stdout_to_file {
+            self.commands.push(Simple::default());
+        }
     }
 
     /// Takes the word a redirect comes right after, when it is its
@@ -493,7 +527,9 @@ impl Shell {
             _ => 0,
         };
         let stdout = of_stdout && !input;
-        self.current().stdout_to_file |= stdout && !to_descriptor;
+        let current = self.current();
+        current.stdout_to_file |= stdout && !to_descriptor;
+        current.piped &= !input;
         self.redirect = Some(if stdout && to_descriptor {
             Redirect::StdoutTo
         } else {
