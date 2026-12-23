@@ -458,12 +458,12 @@ export interface BottleneckDay {
   askMs: number
   /** From the last reply to your next prompt. */
   promptWaitMs: number
-  /** Proxy: a blocked dispatch's last record to its parent's next prompt or dispatch. */
+  /** Proxy: a blocked dispatch's last record to its parent's next prompt or dispatch, less its session's other waits. */
   blockedMs: number
   /** The main agent's active time. */
   activeMs: number
   blockedReports: number
-  /** Permission prompts that started this day: the answered ones' waits. */
+  /** Permission prompts that started this day: the answered ones' waits, less the time their session waited for you anyway. */
   permissionMs: number
   /** Those prompts, open ones included. */
   permissionPrompts: number

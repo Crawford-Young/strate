@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
 use strate_core::cost::context_pct;
 use strate_core::discovery::discover;
 use strate_core::github::{Runner, refresh};
@@ -74,9 +75,14 @@ fn lines(path: &Path, range: Range<usize>) -> Batch {
 
 /// The discovery graph, then each transcript as one batch in `order`.
 fn build(t: &Temp, order: &[PathBuf]) -> Connection {
+    build_home(t, &root(), order)
+}
+
+/// The same over the home at `root`.
+fn build_home(t: &Temp, root: &Path, order: &[PathBuf]) -> Connection {
     let mut store = Store::open_in(t.db(), "UTC").expect("open");
     store
-        .ingest_graph(&discover(&root()).expect("discover"))
+        .ingest_graph(&discover(root).expect("discover"))
         .expect("graph");
     for path in order {
         store.ingest(&batch(path)).expect("ingest");
@@ -1071,4 +1077,279 @@ fn agent_rows_key_on_the_role_with_the_tree_fallbacks() {
         (top.role.as_str(), top.model.as_str(), top.count),
         ("impl", "m", 1)
     );
+}
+
+/// A session of its own: the orchestrator W and its dispatches w1 to w4.
+const W: &str = "5e55e1e1-0000-4000-8000-0000000000f1";
+const WA: [&str; 4] = [
+    "a7000000000000001",
+    "a7000000000000002",
+    "a7000000000000003",
+    "a7000000000000004",
+];
+
+/// One record of W (`agent` `None`) or of a dispatch, at `iso`.
+fn record(agent: Option<&str>, iso: &str, kind: &str, content: Value) -> Value {
+    let mut r = json!({
+        "parentUuid": null, "isSidechain": agent.is_some(), "timestamp": iso, "type": kind,
+        "cwd": "/work/perf", "sessionId": W, "version": "2.1.294", "gitBranch": "main",
+        "uuid": format!("{}-{iso}-{kind}", agent.unwrap_or("w")),
+        "message": { "role": kind, "content": content },
+    });
+    if let Some(agent) = agent {
+        r["agentId"] = agent.into();
+    }
+    if kind == "assistant" {
+        r["requestId"] = format!("req-{iso}").into();
+        r["message"]["id"] = format!("msg-{iso}").into();
+        r["message"]["model"] = "claude-opus-5-5".into();
+        r["message"]["usage"] = json!({ "input_tokens": 10, "output_tokens": 1 });
+    }
+    r
+}
+
+fn says(agent: Option<&str>, iso: &str, text: &str) -> Value {
+    let content = json!([{ "type": "text", "text": text }]);
+    record(agent, iso, "assistant", content)
+}
+
+fn calls(iso: &str, id: &str, name: &str) -> Value {
+    let content = json!([{ "type": "tool_use", "id": id, "name": name, "input": {} }]);
+    record(None, iso, "assistant", content)
+}
+
+fn returns(iso: &str, id: &str) -> Value {
+    let content = json!([{ "type": "tool_result", "tool_use_id": id, "content": "Lorem." }]);
+    record(None, iso, "user", content)
+}
+
+fn typed(iso: &str) -> Value {
+    let mut r = record(None, iso, "user", "Lorem ipsum.".into());
+    r["origin"] = json!({ "kind": "human" });
+    r
+}
+
+/// The notification that dispatch `n` of W completed.
+fn completed(iso: &str, n: usize) -> Value {
+    let text = format!(
+        "<task-notification>\n<task-id>{}</task-id>\n<tool-use-id>toolu_w{n}</tool-use-id>\n\
+         <status>completed</status>\n</task-notification>",
+        WA[n]
+    );
+    let mut r = record(None, iso, "user", text.into());
+    r["origin"] = json!({ "kind": "task-notification" });
+    r
+}
+
+/// Dispatch `n` of W, from `start` to its final report at `end`.
+fn dispatched(n: usize, start: &str, end: &str, report: &str) -> Vec<Value> {
+    let brief = record(Some(WA[n]), start, "user", "Lorem ipsum.".into());
+    vec![brief, says(Some(WA[n]), end, report)]
+}
+
+/// A home with W alone: its own records, then each dispatch's.
+fn home_of(t: &Temp, main: &[Value], agents: &[Vec<Value>]) -> PathBuf {
+    let write = |path: &Path, records: &[Value]| {
+        fs::create_dir_all(path.parent().expect("dir")).expect("dir");
+        let text: String = records.iter().map(|r| format!("{r}\n")).collect();
+        fs::write(path, text).expect("transcript");
+    };
+    let home = t.path().join("home");
+    let project = home.join("projects/-work-perf");
+    write(&project.join(format!("{W}.jsonl")), main);
+    for (n, records) in agents.iter().enumerate() {
+        let base = project.join(format!("{W}/subagents/agent-{}", WA[n]));
+        write(&base.with_extension("jsonl"), records);
+        let meta = json!({
+            "agentType": "implementer", "description": "Lorem",
+            "toolUseId": format!("toolu_w{n}"), "spawnDepth": 1,
+        });
+        fs::write(base.with_extension("meta.json"), meta.to_string()).expect("meta");
+    }
+    home
+}
+
+/// The store of [`home_of`].
+fn waiting(t: &Temp, main: &[Value], agents: &[Vec<Value>]) -> Connection {
+    let home = home_of(t, main, agents);
+    build_home(t, &home, &transcripts_in(&home))
+}
+
+/// W's twin: the same records at the same times, under ids of its own.
+const V: &str = "5e55e1e1-0000-4000-8000-0000000000f2";
+
+fn twin(text: &str) -> String {
+    [
+        (W, V),
+        ("a70000", "b70000"),
+        ("toolu_w", "toolu_v"),
+        ("\"w-", "\"v-"),
+        ("\"req-", "\"req-v-"),
+        ("\"msg-", "\"msg-v-"),
+    ]
+    .iter()
+    .fold(text.into(), |s: String, (from, to)| s.replace(from, to))
+}
+
+const NEEDS: &str = "RESULT: lorem.\n- NEEDS_CONTEXT: lorem ipsum.";
+
+/// Every wait of `days`: (ask, prompt wait, permission, blocked) ms.
+fn waits(p: &Performance) -> Vec<(i64, i64, i64, i64)> {
+    p.bottleneck
+        .days
+        .iter()
+        .map(|d| (d.ask_ms, d.prompt_wait_ms, d.permission_ms, d.blocked_ms))
+        .collect()
+}
+
+/// `agent` waits for a permission from `from` to `to`.
+fn asked(store: &mut Store, session: &str, agent: &str, from: &str, to: &str) {
+    store
+        .apply_hook(&permission(from, session, Some(agent)))
+        .expect("asks");
+    store
+        .apply_hook(&Hook {
+            received_ms: at(to),
+            event: HookEvent::SubagentStop {
+                session_id: session.into(),
+                agent_id: agent.into(),
+                agent_type: None,
+            },
+        })
+        .expect("stops");
+}
+
+#[test]
+fn a_minute_of_an_agent_tree_is_waited_once() {
+    let t = Temp::new("waited-once");
+    let mut main = vec![typed("2026-10-06T09:50:00.000Z")];
+    for n in 0..WA.len() {
+        let id = format!("toolu_w{n}");
+        main.push(calls(&format!("2026-10-06T09:50:1{n}.000Z"), &id, "Agent"));
+        main.push(returns(&format!("2026-10-06T09:50:1{n}.500Z"), &id));
+    }
+    main.extend([
+        completed("2026-10-06T10:00:05.000Z", 0),
+        completed("2026-10-06T10:01:05.000Z", 1),
+        calls("2026-10-06T10:02:00.000Z", "toolu_ask", "AskUserQuestion"),
+        returns("2026-10-06T10:03:00.000Z", "toolu_ask"),
+        says(None, "2026-10-06T10:03:10.000Z", "Lorem."),
+        typed("2026-10-06T10:08:00.000Z"),
+        says(None, "2026-10-06T10:12:00.000Z", "Lorem."),
+    ]);
+    let start = "2026-10-06T09:50:20.000Z";
+    let long = "2026-10-06T10:11:00.000Z";
+    drop(waiting(
+        &t,
+        &main,
+        &[
+            dispatched(0, start, "2026-10-06T10:00:00.000Z", NEEDS),
+            dispatched(1, start, "2026-10-06T10:01:00.000Z", NEEDS),
+            dispatched(2, start, long, "Lorem."),
+            dispatched(3, start, long, "Lorem."),
+        ],
+    ));
+
+    // w3 and w4 ask for permission: once while W waits for a prompt, then
+    // 30 s each, 15 of them at the same time, while W works.
+    let mut store = Store::open_in(t.db(), "UTC").expect("open");
+    let mut wait = |n: usize, from: &str, to: &str| asked(&mut store, W, WA[n], from, to);
+    wait(2, "2026-10-06T10:05:00.000Z", "2026-10-06T10:06:00.000Z");
+    wait(2, "2026-10-06T10:08:30.000Z", "2026-10-06T10:09:00.000Z");
+    wait(3, "2026-10-06T10:08:45.000Z", "2026-10-06T10:09:15.000Z");
+    drop(store);
+    let db = Connection::open(t.db()).expect("db");
+
+    // The question 10:02:00 to 10:03:00; the prompt wait 10:03:10 to
+    // 10:08:00; permission 10:08:30 to 10:09:15; and what is left of the
+    // blocked reports' 10:00:00 to 10:08:00 is before the question and the
+    // 10 s after it.
+    let p = read(&db, &[]);
+    assert_eq!(waits(&p), [(60_000, 290_000, 45_000, 130_000)]);
+    let day = &p.bottleneck.days[0];
+    assert_eq!((day.blocked_reports, day.permission_prompts), (2, 3));
+}
+
+#[test]
+fn a_blocked_wait_past_midnight_leaves_out_a_wait_after_the_range() {
+    let t = Temp::new("waited-midnight");
+    let main = [
+        typed("2026-10-06T23:50:00.000Z"),
+        calls("2026-10-06T23:50:10.000Z", "toolu_w0", "Agent"),
+        returns("2026-10-06T23:50:11.000Z", "toolu_w0"),
+        completed("2026-10-06T23:58:05.000Z", 0),
+        says(None, "2026-10-06T23:58:30.000Z", "Lorem."),
+        typed("2026-10-07T00:06:00.000Z"),
+        says(None, "2026-10-07T00:06:05.000Z", "Lorem."),
+    ];
+    let start = "2026-10-06T23:50:20.000Z";
+    let agents = [dispatched(0, start, "2026-10-06T23:58:00.000Z", NEEDS)];
+    let db = waiting(&t, &main, &agents);
+
+    // Blocked 23:58:00 to 00:06:00, W waiting from 23:58:30 on.
+    let first = performance(&db, &filter("2026-10-06", "2026-10-06", &[])).expect("first");
+    assert_eq!(waits(&first), [(0, 90_000, 0, 30_000)]);
+    let both = performance(&db, &filter("2026-10-06", "2026-10-07", &[])).expect("both");
+    assert_eq!(waits(&both), [(0, 90_000, 0, 30_000), (0, 360_000, 0, 0)]);
+}
+
+#[test]
+fn what_a_wait_is_left_with_is_the_same_in_any_range_and_beside_another_session() {
+    let t = Temp::new("waited-ranges");
+    // W works from its first prompt until it dispatches w4, so only its
+    // dispatches wait.
+    let mut main = vec![typed("2026-10-06T23:40:00.000Z")];
+    for n in 0..3 {
+        let id = format!("toolu_w{n}");
+        main.push(calls(&format!("2026-10-06T23:40:1{n}.000Z"), &id, "Agent"));
+        main.push(returns(&format!("2026-10-06T23:40:1{n}.500Z"), &id));
+    }
+    main.extend([
+        calls("2026-10-06T23:44:00.000Z", "toolu_wb1", "Bash"),
+        completed("2026-10-06T23:50:05.000Z", 0),
+        returns("2026-10-06T23:52:00.000Z", "toolu_wb1"),
+        calls("2026-10-06T23:52:01.000Z", "toolu_wb2", "Bash"),
+        returns("2026-10-07T00:01:00.000Z", "toolu_wb2"),
+        calls("2026-10-07T00:01:01.000Z", "toolu_wb3", "Bash"),
+        completed("2026-10-07T00:02:05.000Z", 1),
+        returns("2026-10-07T00:07:59.000Z", "toolu_wb3"),
+        calls("2026-10-07T00:08:00.000Z", "toolu_w3", "Agent"),
+        returns("2026-10-07T00:08:00.500Z", "toolu_w3"),
+        says(None, "2026-10-07T00:08:10.000Z", "Lorem."),
+    ]);
+    let start = "2026-10-06T23:40:20.000Z";
+    let end = "2026-10-07T00:09:00.000Z";
+    let agents = [
+        dispatched(0, start, "2026-10-06T23:50:00.000Z", NEEDS),
+        dispatched(1, start, "2026-10-07T00:02:00.000Z", NEEDS),
+        dispatched(2, start, end, "Lorem."),
+        dispatched(3, "2026-10-07T00:08:01.000Z", end, "Lorem."),
+    ];
+    let home = home_of(&t, &main, &agents);
+    for path in transcripts_in(&home) {
+        let to = PathBuf::from(twin(path.to_str().expect("utf-8")));
+        fs::create_dir_all(to.parent().expect("dir")).expect("dir");
+        fs::write(to, twin(&fs::read_to_string(&path).expect("read"))).expect("twin");
+        if let Ok(meta) = fs::read_to_string(path.with_extension("meta.json")) {
+            let to = twin(path.with_extension("meta.json").to_str().expect("utf-8"));
+            fs::write(to, twin(&meta)).expect("twin meta");
+        }
+    }
+    drop(build_home(&t, &home, &transcripts_in(&home)));
+    let mut store = Store::open_in(t.db(), "UTC").expect("open");
+    for (session, agent) in [(W, WA[2].to_string()), (V, twin(WA[2]))] {
+        let (from, to) = ("2026-10-07T00:03:00.000Z", "2026-10-07T00:05:00.000Z");
+        asked(&mut store, session, &agent, from, to);
+    }
+    drop(store);
+    let db = Connection::open(t.db()).expect("db");
+
+    // Of each session: w1 blocked 23:50:00 to 00:08:00, less w3's
+    // permission 00:03:00 to 00:05:00; w2 blocked from 00:02:00, all of it
+    // inside w1's.
+    let days = [(0, 0, 0, 2 * 960_000), (0, 0, 2 * 120_000, 0)];
+    let of = |from: &str, to: &str| waits(&performance(&db, &filter(from, to, &[])).expect("read"));
+    assert_eq!(of("2026-10-06", "2026-10-07"), days);
+    assert_eq!(of("2026-10-06", "2026-10-06"), days[..1]);
+    assert_eq!(of("2026-10-07", "2026-10-07"), days[1..]);
 }
