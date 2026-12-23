@@ -488,6 +488,19 @@ describe('bottleneck', () => {
     expect(numericHeaders('Per repo')).toEqual(headers('Per repo').slice(1))
   })
 
+  it('fills the bar and states the true number when the wait share passes 100%', () => {
+    show({
+      days: [bottleneckDay({ repo: 'acme/api', blockedMs: 4 * HOUR, activeMs: HOUR })],
+      permissionWaits: recorded,
+    })
+    expect(rows('Per repo')).toEqual([
+      ['acme/api', '0.0 h', '0.0 h', '4.0 h', '0.0 h', '1.0 h', '400%'],
+    ])
+    const meter = within(region('Per repo')).getByRole('progressbar', { name: 'Wait share' })
+    expect(meter).toHaveAttribute('aria-valuenow', '100')
+    expect(meter).toHaveAttribute('aria-valuetext', '400%')
+  })
+
   it('dashes the wait share of a repo with no active time', () => {
     show({ days: [bottleneckDay({ repo: 'acme/api', askMs: HOUR })], permissionWaits: recorded })
     expect(rows('Per repo')).toEqual([
