@@ -168,8 +168,17 @@ describe('outcome', () => {
 
   it('shows the spend with no outcome', () => {
     show()
-    expect(tile('No linked outcome')).toEqual(['$220.00', '10 unlinked', 'no <repo>-<issue> name'])
+    expect(tile('No linked outcome')).toEqual([
+      '$220.00',
+      '10 groups of work',
+      'no known issue: a group per topic, repo or PR, one for the rest',
+    ])
     expect(tile('Spent on open issues')).toEqual(['$134.00', '9 issues', 'not yet an outcome'])
+  })
+
+  it('counts a single group of spend with no outcome in the singular', () => {
+    show({ outcome: outcome({ unlinkedCharges: 1 }) })
+    expect(tile('No linked outcome')[1]).toBe('1 group of work')
   })
 
   it('shows a dash for the hours when nothing closed', () => {
@@ -411,17 +420,17 @@ describe('bottleneck', () => {
     show({ days })
     const b = region('Bottleneck')
     expect(tile('Answering questions', b)).toEqual([
-      '2.0 h',
-      '20% of 10.0 h active',
+      '2h',
+      '20% of 10h active',
       'AskUserQuestion, ExitPlanMode',
     ])
     expect(tile('Waiting for your prompt', b)).toEqual([
-      '1.0 h',
+      '1h',
       '10% of active',
       'last reply → your next message',
     ])
     expect(tile('Blocked (proxy)', b)).toEqual([
-      '0.5 h',
+      '30m',
       '3 blocked reports',
       'NEEDS_CONTEXT → next prompt or dispatch, less other waits',
     ])
@@ -438,7 +447,7 @@ describe('bottleneck', () => {
   it('totals the permission waits, counting the open prompts apart, since the first recorded', () => {
     show({ days, permissionWaits: recorded })
     expect(tile('Permission prompts', region('Bottleneck'))).toEqual([
-      '0.5 h',
+      '30m',
       '3 prompts, 1 still open',
       'recorded since Oct 5',
     ])
@@ -450,7 +459,7 @@ describe('bottleneck', () => {
       permissionWaits: { recordedSince: '2026-10-12', open: 0 },
     })
     expect(tile('Permission prompts', region('Bottleneck'))).toEqual([
-      '1.0 h',
+      '1h',
       '1 prompt',
       'recorded since Oct 12',
     ])
@@ -458,7 +467,7 @@ describe('bottleneck', () => {
 
   it('dashes the shares when there is no active time', () => {
     show()
-    expect(tile('Answering questions', region('Bottleneck'))[1]).toBe('— of 0.0 h active')
+    expect(tile('Answering questions', region('Bottleneck'))[1]).toBe('— of 0m active')
   })
 
   it('stacks questions, prompt wait, blocked and permission prompts per day', () => {
@@ -488,8 +497,8 @@ describe('bottleneck', () => {
       'Wait share',
     ])
     expect(rows('Per repo')).toEqual([
-      ['acme/web', '2.0 h', '0.0 h', '0.5 h', '0.5 h', '8.0 h', '38%'],
-      ['Unlinked', '0.0 h', '1.0 h', '0.0 h', '0.0 h', '2.0 h', '50%'],
+      ['acme/web', '2h', '0m', '30m', '30m', '8h', '38%'],
+      ['Unlinked', '0m', '1h', '0m', '0m', '2h', '50%'],
     ])
   })
 
@@ -506,9 +515,7 @@ describe('bottleneck', () => {
       days: [bottleneckDay({ repo: 'acme/api', blockedMs: 4 * HOUR, activeMs: HOUR })],
       permissionWaits: recorded,
     })
-    expect(rows('Per repo')).toEqual([
-      ['acme/api', '0.0 h', '0.0 h', '4.0 h', '0.0 h', '1.0 h', '400%'],
-    ])
+    expect(rows('Per repo')).toEqual([['acme/api', '0m', '0m', '4h', '0m', '1h', '400%']])
     const meter = within(region('Per repo')).getByRole('progressbar', { name: 'Wait share' })
     expect(meter).toHaveAttribute('aria-valuenow', '100')
     expect(meter).toHaveAttribute('aria-valuetext', '400%')
@@ -516,9 +523,7 @@ describe('bottleneck', () => {
 
   it('dashes the wait share of a repo with no active time', () => {
     show({ days: [bottleneckDay({ repo: 'acme/api', askMs: HOUR })], permissionWaits: recorded })
-    expect(rows('Per repo')).toEqual([
-      ['acme/api', '1.0 h', '0.0 h', '0.0 h', '0.0 h', '0.0 h', '—'],
-    ])
+    expect(rows('Per repo')).toEqual([['acme/api', '1h', '0m', '0m', '0m', '0m', '—']])
   })
 
   it('dashes permission per repo and charts no permission series until a prompt is recorded', () => {

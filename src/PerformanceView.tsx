@@ -31,6 +31,7 @@ import {
   rangeMean,
   share,
   successPct,
+  timeLabel,
   totals,
   trendRows,
   waited,
@@ -135,7 +136,7 @@ export const KpiTiles = memo(function KpiTiles({ headline: h, outcome: { days } 
 })
 
 const percent = (n: number | null) => (n === null ? '—' : `${n}%`)
-const perIssueHours = (ms: number | null) => (ms === null ? '—' : hours(ms, 2))
+const perIssueHours = (ms: number | null) => (ms === null ? '—' : hours(ms))
 
 function OutcomeSection({ headline: h, outcome: o }: { headline: Headline; outcome: Outcome }) {
   const perIssueMs = rangeMean(
@@ -162,8 +163,12 @@ function OutcomeSection({ headline: h, outcome: o }: { headline: Headline; outco
         <StatTile
           label="No linked outcome"
           value={money(o.unlinkedUsd)}
-          delta={{ label: `${o.unlinkedCharges} unlinked` }}
-          hint="no <repo>-<issue> name"
+          // Charges, not sessions: sessions that share a topic, repo or PR are one, as are all with
+          // no charge. A charge with time but no $ in the range counts too.
+          delta={{
+            label: `${o.unlinkedCharges} ${o.unlinkedCharges === 1 ? 'group' : 'groups'} of work`,
+          }}
+          hint="no known issue: a group per topic, repo or PR, one for the rest"
         />
         <StatTile
           label="Spent on open issues"
@@ -314,7 +319,7 @@ function repoColumn(
 }
 
 const hoursColumn = (header: string, ms: (r: RepoSums) => number) =>
-  repoColumn(header, ms, (r) => hours(ms(r)))
+  repoColumn(header, ms, (r) => timeLabel(ms(r)))
 
 const waitShare = (r: RepoSums) => share(waited(r), r.activeMs)
 
@@ -364,19 +369,21 @@ function BottleneckSection({ bottleneck }: { bottleneck: Bottleneck }) {
       <Tiles>
         <StatTile
           label="Answering questions"
-          value={hours(t.askMs)}
-          delta={{ label: `${percent(share(t.askMs, t.activeMs))} of ${hours(t.activeMs)} active` }}
+          value={timeLabel(t.askMs)}
+          delta={{
+            label: `${percent(share(t.askMs, t.activeMs))} of ${timeLabel(t.activeMs)} active`,
+          }}
           hint="AskUserQuestion, ExitPlanMode"
         />
         <StatTile
           label="Waiting for your prompt"
-          value={hours(t.promptWaitMs)}
+          value={timeLabel(t.promptWaitMs)}
           delta={{ label: `${percent(share(t.promptWaitMs, t.activeMs))} of active` }}
           hint="last reply → your next message"
         />
         <StatTile
           label="Blocked (proxy)"
-          value={hours(t.blockedMs)}
+          value={timeLabel(t.blockedMs)}
           delta={{ label: `${t.blockedReports} blocked reports` }}
           hint="NEEDS_CONTEXT → next prompt or dispatch, less other waits"
         />
@@ -426,7 +433,7 @@ function PermissionTile({ sums, waits }: { sums: BottleneckSums; waits: Permissi
   return (
     <StatTile
       label="Permission prompts"
-      value={hours(sums.permissionMs)}
+      value={timeLabel(sums.permissionMs)}
       delta={{ label: waits.open > 0 ? `${prompts}, ${waits.open} still open` : prompts }}
       hint={`recorded since ${shortDay(waits.recordedSince)}`}
     />

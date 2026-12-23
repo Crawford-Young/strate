@@ -67,7 +67,8 @@ pub struct Outcome {
     /// The range's $ on no issue or epic: no charge, or a topic, repo or
     /// uncached PR charge.
     pub unlinked_usd: f64,
-    /// How many charges that $ is on, no charge counting as one.
+    /// How many charges have work in the range, priced or not, on no known
+    /// issue or epic, no charge counting as one.
     pub unlinked_charges: i64,
     /// The range's $ on issues not closed (or not in the GitHub cache).
     pub open_usd: f64,
