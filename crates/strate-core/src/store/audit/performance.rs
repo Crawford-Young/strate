@@ -370,6 +370,17 @@ struct TreeWaits {
     blocked: HashMap<AgentKey, i64>,
 }
 
+/// Every session's waits, grouped once: a session's own are found without a
+/// pass over the whole store's.
+struct Trees<'a> {
+    /// The permission waits, first to last.
+    permissions: HashMap<&'a str, Vec<&'a Permission>>,
+    /// The blocked dispatches, in no order.
+    blocked: HashMap<&'a str, Vec<(&'a AgentKey, &'a AgentInfo)>>,
+    /// The sessions read so far.
+    waits: HashMap<&'a str, TreeWaits>,
+}
+
 /// The ms of `[start, end)` that no span of `counted` has, now counted:
 /// `counted` stays disjoint.
 fn count_once(counted: &mut Vec<(i64, i64)>, start: i64, end: i64) -> i64 {
@@ -614,7 +625,7 @@ impl Read<'_> {
             row.active_ms += t.active_ms;
         }
         let permissions = self.permissions()?;
-        let mut trees: HashMap<&str, TreeWaits> = HashMap::new();
+        let mut trees = self.trees(&permissions);
         let permission_waits = self.permission_waits(&mut days, cells, &permissions, &mut trees)?;
         for d in dispatches.iter().filter(|d| d.status == Status::Blocked) {
             let Some((_, last)) = d.info.and_then(|i| i.last.as_ref()) else {
@@ -623,7 +634,7 @@ impl Read<'_> {
             let Some(day) = self.day_in_range(*last) else {
                 continue;
             };
-            let waits = self.tree(&mut trees, &permissions, &d.key.0)?;
+            let waits = self.tree(&mut trees, &d.key.0)?;
             let row = day_row(&mut days, &day, d.repo.clone());
             row.blocked_reports += 1;
             row.blocked_ms += waits.blocked.get(&d.key).copied().unwrap_or(0);
@@ -659,40 +670,63 @@ impl Read<'_> {
         Ok(out)
     }
 
-    /// The waits of `session`'s agents, read into `trees` once.
-    fn tree<'t, 'k>(
-        &self,
-        trees: &'t mut HashMap<&'k str, TreeWaits>,
-        permissions: &[Permission],
-        session: &'k str,
-    ) -> Result<&'t TreeWaits> {
-        Ok(match trees.entry(session) {
+    /// `permissions` and the blocked dispatches by session, none read yet.
+    fn trees<'a>(&'a self, permissions: &'a [Permission]) -> Trees<'a> {
+        let mut trees = Trees {
+            permissions: HashMap::new(),
+            blocked: HashMap::new(),
+            waits: HashMap::new(),
+        };
+        for p in permissions {
+            trees.permissions.entry(&p.agent.0).or_default().push(p);
+        }
+        for (key, info) in &self.agents {
+            if self.status(info) == Status::Blocked {
+                trees.blocked.entry(&key.0).or_default().push((key, info));
+            }
+        }
+        trees
+    }
+
+    /// The waits of `session`'s agents, read once.
+    fn tree<'t, 'a>(&self, trees: &'t mut Trees<'a>, session: &'a str) -> Result<&'t TreeWaits> {
+        Ok(match trees.waits.entry(session) {
             Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(self.tree_waits(permissions, session)?),
+            Entry::Vacant(e) => {
+                let permissions = trees
+                    .permissions
+                    .get(session)
+                    .map_or(&[][..], Vec::as_slice);
+                let blocked = trees.blocked.get(session).map_or(&[][..], Vec::as_slice);
+                e.insert(self.tree_waits(session, permissions, blocked)?)
+            }
         })
     }
 
     /// Splits the time `session`'s agents waited, each minute once, over all
     /// of them and all days: what a wait is left with does not depend on the
     /// filter.
-    fn tree_waits(&self, permissions: &[Permission], session: &str) -> Result<TreeWaits> {
-        let mut counted: Vec<(i64, i64)> = account::session_runs(self.conn, session, &self.tz)?
+    fn tree_waits(
+        &self,
+        session: &str,
+        permissions: &[&Permission],
+        blocked: &[(&AgentKey, &AgentInfo)],
+    ) -> Result<TreeWaits> {
+        let mut counted: Vec<(i64, i64)> = account::main_runs(self.conn, session, &self.tz)?
             .into_iter()
-            .filter(|r| r.agent.is_none() && matches!(r.cat, Cat::Ask | Cat::Wait))
-            .map(|r| (r.start, r.end))
+            .filter(|(.., cat)| matches!(cat, Cat::Ask | Cat::Wait))
+            .map(|(start, end, _)| (start, end))
             .collect();
         let mut out = TreeWaits::default();
-        for p in permissions.iter().filter(|p| p.agent.0 == session) {
+        for p in permissions {
             if let Some(end) = p.end {
                 out.permission
                     .insert(p.id, count_once(&mut counted, p.start, end));
             }
         }
-        let mut blocked: Vec<(i64, &AgentKey, &AgentInfo, &str)> = self
-            .agents
+        let mut blocked: Vec<(i64, &AgentKey, &AgentInfo, &str)> = blocked
             .iter()
-            .filter(|(key, info)| key.0 == session && self.status(info) == Status::Blocked)
-            .filter_map(|(key, info)| {
+            .filter_map(|&(key, info)| {
                 let (stored, last) = info.last.as_ref()?;
                 Some((*last, key, info, stored.as_str()))
             })
@@ -715,12 +749,12 @@ impl Read<'_> {
     /// start day's row, in its agent's charge's repo. An open wait (no answer
     /// stored yet) counts as a prompt with no time: its end is unknown, and
     /// the live needs-you view already shows a current one.
-    fn permission_waits<'k>(
+    fn permission_waits<'a>(
         &self,
         days: &mut BTreeMap<DayKey, BottleneckDay>,
         cells: &Cells,
-        permissions: &'k [Permission],
-        trees: &mut HashMap<&'k str, TreeWaits>,
+        permissions: &'a [Permission],
+        trees: &mut Trees<'a>,
     ) -> Result<PermissionWaits> {
         let mut open = 0;
         for p in permissions {
@@ -738,7 +772,7 @@ impl Read<'_> {
                 open += 1;
                 continue;
             }
-            let waits = self.tree(trees, permissions, session)?;
+            let waits = self.tree(trees, session)?;
             row.permission_ms += waits.permission.get(&p.id).copied().unwrap_or(0);
         }
         let first: Option<i64> =

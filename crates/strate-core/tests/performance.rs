@@ -1353,3 +1353,65 @@ fn what_a_wait_is_left_with_is_the_same_in_any_range_and_beside_another_session(
     assert_eq!(of("2026-10-06", "2026-10-06"), days[..1]);
     assert_eq!(of("2026-10-07", "2026-10-07"), days[1..]);
 }
+
+#[test]
+fn waits_of_one_kind_take_their_minutes_in_order_of_start() {
+    let t = Temp::new("waited-order");
+    // W runs a command all along, so only its dispatches wait.
+    let mut main = vec![typed("2026-10-06T23:40:00.000Z")];
+    for n in 0..WA.len() {
+        let id = format!("toolu_w{n}");
+        main.push(calls(&format!("2026-10-06T23:40:1{n}.000Z"), &id, "Agent"));
+        main.push(returns(&format!("2026-10-06T23:40:1{n}.500Z"), &id));
+    }
+    main.push(calls("2026-10-06T23:41:00.000Z", "toolu_wb", "Bash"));
+    main.extend((0..WA.len()).map(|n| completed(&format!("2026-10-08T00:04:0{n}.000Z"), n)));
+    main.push(returns("2026-10-08T00:09:59.000Z", "toolu_wb"));
+    main.push(calls("2026-10-08T00:10:00.000Z", "toolu_ws", "SendMessage"));
+    // Blocked over the second midnight, the last one first.
+    let start = "2026-10-06T23:40:20.000Z";
+    let mut agents = [
+        dispatched(0, start, "2026-10-08T00:03:00.000Z", NEEDS),
+        dispatched(1, start, "2026-10-08T00:02:00.000Z", NEEDS),
+        dispatched(2, start, "2026-10-08T00:01:00.000Z", NEEDS),
+        dispatched(3, start, "2026-10-07T23:50:00.000Z", NEEDS),
+    ];
+    // w4's own question, while w2 waits for a permission: not W's, so it
+    // takes no minute.
+    let question =
+        json!([{ "type": "tool_use", "id": "toolu_wq", "name": "AskUserQuestion", "input": {} }]);
+    let answer = json!([{ "type": "tool_result", "tool_use_id": "toolu_wq", "content": "Lorem." }]);
+    let own = |iso, kind, content| record(Some(WA[3]), iso, kind, content);
+    agents[3].splice(
+        1..1,
+        [
+            own("2026-10-06T23:52:00.000Z", "assistant", question),
+            own("2026-10-06T23:58:00.000Z", "user", answer),
+        ],
+    );
+    drop(waiting(&t, &main, &agents));
+
+    // Permissions over the first midnight; neither the order stored nor the
+    // agents' is the order of start.
+    let mut store = Store::open_in(t.db(), "UTC").expect("open");
+    let mut wait = |n: usize, from: &str, to: &str| asked(&mut store, W, WA[n], from, to);
+    wait(0, "2026-10-07T00:05:00.000Z", "2026-10-07T00:12:00.000Z");
+    wait(1, "2026-10-06T23:50:00.000Z", "2026-10-07T00:10:00.000Z");
+    wait(2, "2026-10-07T00:08:00.000Z", "2026-10-07T00:20:00.000Z");
+    drop(store);
+    let db = Connection::open(t.db()).expect("db");
+
+    // Each night's first wait has all its 20 minutes, on the day it started.
+    let days = [
+        (0, 0, 1_200_000, 0),
+        (0, 0, 600_000, 1_200_000),
+        (0, 0, 0, 0),
+    ];
+    let all = filter("2026-10-06", "2026-10-08", &[]);
+    // Hash maps are in another order on each read.
+    for _ in 0..8 {
+        let p = performance(&db, &all).expect("read");
+        assert_eq!(waits(&p), days);
+        assert_eq!(p.bottleneck.days[2].blocked_reports, 3);
+    }
+}
