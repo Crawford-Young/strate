@@ -99,12 +99,7 @@ export function NeedsYouChip({ waits, sessions, tabs, onGoToTab }: NeedsYouChipP
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
-        <Badge
-          asChild
-          variant="outline"
-          // The library's badge rings on any focus, which sticks after a click: keyboard focus only.
-          className="gap-1.5 hover:bg-item-hover focus:ring-0 focus:ring-offset-0 focus-visible:ring-2 focus-visible:ring-ring"
-        >
+        <Badge asChild variant="outline" className="gap-1.5 hover:bg-item-hover">
           <button type="button">
             <StatusDot state="needs-you" />
             <span>
