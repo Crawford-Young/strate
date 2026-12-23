@@ -964,7 +964,8 @@ impl<F: FnMut()> Ingest<F> {
     /// Has the history bound keep each session these events list as not
     /// finished: the tailer's next rescan reads one it had left out, and
     /// discovery supplies what its transcripts don't say. Ends the tailer's
-    /// wait once these hold the first good poll's end. A failed poll listed
+    /// wait once these hold a good poll's end (`Polled`), so at the first:
+    /// not at the baseline, which takes a second. A failed poll listed
     /// nothing, so the wait goes on to the next.
     fn keep_listed(&mut self, events: &[RegistryEvent]) {
         let Some(history) = &self.history else {
@@ -981,7 +982,7 @@ impl<F: FnMut()> Ingest<F> {
                         self.discovery.due |= history.list(session_id) && live;
                     }
                 }
-                RegistryEvent::Baseline { .. } => history.registry_answered(),
+                RegistryEvent::Polled { .. } => history.registry_answered(),
                 _ => {}
             }
         }

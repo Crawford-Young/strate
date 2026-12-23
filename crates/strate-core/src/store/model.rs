@@ -41,10 +41,11 @@
 //!   dispatch answered (`agents.dispatch_result`; a background dispatch's
 //!   `async_launched` launch result is no answer, and marks it
 //!   background); else its lead's process gone (#115): no live registry
-//!   row of its `/clear` chain started by its last record, and a poll since
-//!   that record. A process ends once, so this is terminal too: a later
-//!   process of the chain (a resume) started after the record, and an idle
-//!   notice never counts, because an idle teammate can be woken.
+//!   row of its `/clear` chain started by its last record, and the registry
+//!   vouched for that time or later (meta `registry_polled`). A process
+//!   ends once, so this is terminal too: a later process of the chain (a
+//!   resume) started after the record, and an idle notice never counts,
+//!   because an idle teammate can be woken.
 //! - Effective charge (view `agent_charges`): its own, else its nearest
 //!   spawn ancestor's own, else Unlinked.
 //!
@@ -129,16 +130,15 @@ pub struct ModelAgent {
     pub parent: Option<i64>,
     /// dispatch | teammate | launch | message.
     pub parent_via: Option<String>,
-    /// A subagent or teammate has finished ([`FINISHED_SQL`]): its
-    /// meta.json says so, its task notification arrived, or its dispatch
-    /// was answered (a background dispatch's `async_launched` result is no
-    /// answer); else the process that ran it is gone: no live registry row
-    /// of its `/clear` chain started by its last record, and a poll since
-    /// then (#115). Never while such a row is live, never on an idle notice
+    /// A subagent or teammate has finished ([`FINISHED_SQL`]): its meta.json
+    /// says so, its task notification arrived, or its dispatch was answered (a
+    /// background dispatch's `async_launched` result is no answer); else the
+    /// process that ran it is gone: no live registry row of its `/clear` chain
+    /// started by its last record, and the registry vouched for that time or
+    /// later (#115). Never while such a row is live, never on an idle notice
     /// alone, never for an orchestrator. `false` is not running: a worker
-    /// with no record, or none since the registry's newest change, waits
-    /// for the next poll, and a resting teammate (`views.rs`
-    /// `session_agents`) is idle.
+    /// may have no record yet, or one later than the registry has vouched
+    /// for, and a resting teammate (`views.rs` `session_agents`) is idle.
     pub finished: bool,
     /// A worker dispatched in the background: its dispatch's tool_result
     /// is `async_launched`.
@@ -161,13 +161,15 @@ const REGISTRY_NAME: &str = "(SELECT r.name FROM registry AS r
 /// [`ModelAgent::finished`]). The signals first; only a worker none of them
 /// finished reads its last record (`w.last`, unix ms) for the registry
 /// check: no live row of its `/clear` chain's process started by then, and
-/// a poll at or after it (the newest row change) listed every running
-/// process. No record, or no such poll yet, is not finished.
+/// the registry vouched for that time or later (meta `registry_polled`), so
+/// a process running then has its row unless two good polls in a row
+/// omitted it. No record, or none vouched for yet, is not finished.
 pub(super) const FINISHED_SQL: &str = "(a.agent_id IS NOT NULL AND CASE
     WHEN a.finished IS 1 OR a.dispatch_result IS 'answered'
         OR EXISTS (SELECT 1 FROM events AS n
             WHERE n.session_id = a.session_id AND n.notification_task = a.agent_id) THEN 1
-    ELSE ifnull((SELECT w.last <= (SELECT max(p.last_seen_ms) FROM registry AS p)
+    ELSE ifnull((SELECT w.last <= (SELECT CAST(p.value AS INTEGER) FROM meta AS p
+                WHERE p.key = 'registry_polled')
             AND NOT EXISTS (SELECT 1 FROM registry AS r
                 JOIN sessions AS rs ON rs.session_id = r.session_id
                 JOIN sessions AS s ON s.session_id = a.session_id
