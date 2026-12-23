@@ -1,13 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::hash::{DefaultHasher, Hasher};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde_json::{Map, Value};
 
-use crate::tail::FileIdentity;
+use crate::tail::{CheckWindow, FileIdentity};
 
 use super::jsonl::parse_line;
 use super::{
@@ -18,12 +17,12 @@ use super::{
 /// Discovers a config dir pass after pass, keeping what each transcript's
 /// records give a pass, so a pass costs what changed since the last (#121):
 /// a transcript whose size and mtime are unchanged is not opened, one that
-/// grew is read from its last complete line once the [`CHECK`] bytes before
-/// that line still hash the same, and one that shrank, was replaced (another
-/// file identity), kept its size under a newer mtime or was truncated and
-/// regrown (the check differs, #137) is read whole. Metas
-/// and team configs are small and read every pass, so a meta's `finished`
-/// is as fresh as a full scan's. The engine owns one; a pass on another
+/// grew is read from its last complete line once the bytes before it
+/// ([`CheckWindow`], as in the tailer) still hash the same, and one that
+/// shrank, was replaced (another file identity), kept its size under a newer
+/// mtime or was truncated and regrown (the check differs, #137) is read
+/// whole. Metas and team configs are small and read every pass, so a meta's
+/// `finished` is as fresh as a full scan's. The engine owns one; a pass on another
 /// root leaves the first root's transcripts known.
 #[derive(Debug, Default)]
 pub struct Scanner {
@@ -256,25 +255,13 @@ impl Records {
     }
 }
 
-/// How many bytes before a transcript's offset a grown transcript reads
-/// back to tell growth from a file truncated and regrown past its old length
-/// (#137), which no size, mtime or identity tells apart. Every record of a
-/// session ends in the same fields (`cwd`, `sessionId`, `version`,
-/// `gitBranch`), so a short window matches any record's end; on the real
-/// store (2026-12) a record's `uuid` sits a median ~400 B and a p99 ~20 KB
-/// before its end, so one page reaches it for ~96% of records and otherwise
-/// lies in the record's own content. The cost is one page per grown
-/// transcript per pass.
-const CHECK: usize = 4096;
-
 /// One transcript as read so far.
 #[derive(Debug, Default)]
 struct Transcript {
     /// Bytes through the last complete line, and the lines in them.
     offset: u64,
     lines: usize,
-    /// A hash of the [`CHECK`] bytes before `offset` (all of them when
-    /// there are fewer).
+    /// [`CheckWindow::hash`] of the bytes before `offset`.
     check: u64,
     complete: Records,
     /// The line after `offset` that has no newline yet.
@@ -286,17 +273,12 @@ impl Transcript {
     /// the bytes before `offset` changed, reads it whole instead.
     fn read_from(&mut self, path: &Path, bytes_read: &mut u64) -> io::Result<()> {
         let mut reader = BufReader::new(File::open(path)?);
-        let mut window = Window::default();
+        let mut window = CheckWindow::default();
         if self.offset > 0 {
-            let start = self.offset.saturating_sub(CHECK as u64);
-            reader.seek(SeekFrom::Start(start))?;
-            let mut before = Vec::new();
-            (&mut reader)
-                .take(self.offset - start)
-                .read_to_end(&mut before)?;
-            *bytes_read += before.len() as u64;
-            if hash(&before) == self.check {
-                window.push(&before);
+            let before = CheckWindow::read_before(&mut reader, self.offset)?;
+            *bytes_read += before.len();
+            if before.hash() == self.check {
+                window = before;
             } else {
                 *self = Self::default();
                 reader.seek(SeekFrom::Start(0))?;
@@ -350,35 +332,6 @@ impl Transcript {
             warn(warnings, path, WarningKind::MalformedLines(bad));
         }
     }
-}
-
-/// The last [`CHECK`] bytes (at least) of the complete lines a read went
-/// through. Only each line's own last [`CHECK`] bytes are copied, so a long
-/// line costs no more than a short one and the read keeps one line buffer.
-#[derive(Default)]
-struct Window {
-    bytes: Vec<u8>,
-}
-
-impl Window {
-    fn push(&mut self, line: &[u8]) {
-        self.bytes
-            .extend_from_slice(&line[line.len().saturating_sub(CHECK)..]);
-        if self.bytes.len() > 2 * CHECK {
-            self.bytes.drain(..self.bytes.len() - CHECK);
-        }
-    }
-
-    /// The hash of the last [`CHECK`] bytes.
-    fn hash(&self) -> u64 {
-        hash(&self.bytes[self.bytes.len().saturating_sub(CHECK)..])
-    }
-}
-
-fn hash(bytes: &[u8]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    hasher.write(bytes);
-    hasher.finish()
 }
 
 /// Every transcript (session or subagent `.jsonl`) under `root/projects`,
@@ -635,6 +588,7 @@ fn read_teams(teams_dir: &Path, warnings: &mut Vec<Warning>) -> Vec<TeamNode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tail::CHECK;
 
     fn meta(tool_use_id: Option<&str>, team_name: Option<&str>) -> SubagentMeta {
         SubagentMeta {

@@ -377,6 +377,100 @@ fn a_restart_reads_no_indexed_bytes() {
     engine.stop();
 }
 
+/// Runs an engine to live over `s-alpha` and stops it, then applies `sql`
+/// to its store: what an older build, or an exit mid catch-up, left behind.
+fn left_behind(temp: &Temp, sql: &str) -> PathBuf {
+    let session = temp.write("s-alpha.jsonl", &session_lines());
+    let engine = Engine::start(temp.config(None, None), || {}).expect("start");
+    let progress = engine.progress();
+    wait_for("live", || progress.status() == Status::Live);
+    engine.stop();
+    write_sql(temp, sql);
+    session
+}
+
+fn write_sql(temp: &Temp, sql: &str) {
+    rusqlite::Connection::open(temp.db())
+        .expect("db")
+        .execute_batch(sql)
+        .expect(sql);
+}
+
+/// Starts an engine whose store owes work that a trigger, `fail`, makes
+/// fail: `Engine::start` returns an engine only if it did not wait for that
+/// work. Once healed, the next record has the engine finish it, which
+/// `done` (SQL giving 1) sees.
+fn starts_without_waiting(temp: &Temp, session: &PathBuf, done: &str) {
+    let engine = Engine::start(temp.config(None, None), || {}).expect("start waited for the work");
+    let progress = engine.progress();
+    wait_for("live past the failure", || {
+        progress.status() == Status::Live
+    });
+    let reader = Store::open_reader(temp.db()).expect("reader");
+    let is_done = || {
+        reader
+            .query_row(done, [], |r| r.get::<_, i64>(0))
+            .expect(done)
+            == 1
+    };
+    assert!(!is_done(), "the work failed");
+
+    write_sql(temp, "DROP TRIGGER fail");
+    OpenOptions::new()
+        .append(true)
+        .open(session)
+        .expect("append")
+        .write_all(
+            line(serde_json::json!({"type": "user", "uuid": "u3",
+                "timestamp": "2026-10-08T10:01:00.000Z", "message": {"content": "Lorem."}}))
+            .as_bytes(),
+        )
+        .expect("write");
+    wait_for("the work done", is_done);
+    engine.stop();
+}
+
+/// A store an older build accounted owes a re-read of every event. The
+/// engine thread does it, not `Engine::start` (#228).
+#[test]
+fn start_does_not_wait_for_the_re_read_of_an_older_builds_store() {
+    let temp = Temp::new("start-older");
+    let session = left_behind(
+        &temp,
+        "UPDATE meta SET value = '0' WHERE key = 'rollup';
+         UPDATE events SET cost_usd = NULL, request_key = NULL, usage = NULL;
+         UPDATE sessions SET cost_usd = 99;
+         CREATE TRIGGER fail BEFORE UPDATE OF request_key ON events
+         BEGIN SELECT RAISE(ABORT, 'lorem'); END;",
+    );
+    // haiku: (1000 * 1 + 100 * 5) / 1e6 = $0.0015.
+    starts_without_waiting(
+        &temp,
+        &session,
+        "SELECT (SELECT abs(cost_usd - 0.0015) < 1e-9 FROM events WHERE uuid = 'u2') IS 1
+             AND (SELECT abs(cost_usd - 0.0015) < 1e-9 FROM sessions) IS 1",
+    );
+}
+
+/// The rollups an exit mid catch-up left stale are the engine thread's too
+/// (#228, edge-deck#98).
+#[test]
+fn start_does_not_wait_for_rollups_an_exit_left_stale() {
+    let temp = Temp::new("start-stale");
+    let session = left_behind(
+        &temp,
+        "INSERT INTO meta (key, value) VALUES ('rollup_stale:s-alpha', '');
+         UPDATE sessions SET cost_usd = 99;
+         CREATE TRIGGER fail BEFORE UPDATE OF run_ms ON sessions
+         BEGIN SELECT RAISE(ROLLBACK, 'lorem'); END;",
+    );
+    starts_without_waiting(
+        &temp,
+        &session,
+        "SELECT abs(cost_usd - 0.0015) < 1e-9 FROM sessions",
+    );
+}
+
 #[test]
 fn a_burst_of_batches_notifies_at_most_once_per_debounce() {
     let temp = Temp::new("burst");
