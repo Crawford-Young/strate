@@ -21,7 +21,10 @@ export type AgentKind = 'orchestrator' | 'subagent' | 'teammate'
 export interface Tab {
   id: number
   name: string
-  /** The name is the cwd/branch fallback, not a user-set name. */
+  /**
+   * Its orchestrator has no charge (Unlinked), so the name is not a charge key: it is the session's
+   * title or registry name, which you may have set, else its cwd and branch, else its session id.
+   */
   fallback: boolean
   /** Sum of priced requests; null with none. */
   costUsd: number | null

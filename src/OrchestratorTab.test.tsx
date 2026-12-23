@@ -58,11 +58,14 @@ describe.each([
 })
 
 describe('the tooltip', () => {
-  it('still says why a fallback name is one', () => {
-    const tab = renderTab({ fallback: true })
+  // `fallback` is a tab with no charge, whether you named it or its cwd and branch did.
+  it.each(['my-own-name', '/work/app @ main'])('says %s is unlinked, not unnamed', (name) => {
+    const tab = renderTab({ name, fallback: true })
     expect(tab.querySelector('[title]')?.getAttribute('title')).toBe(
-      'ticket-acme-12\nUnnamed: no /rename yet, so named from its cwd and branch',
+      `${name}\nUnlinked: its orchestrator is charged to no repo, epic, issue, PR or topic`,
     )
+    expect(tab).toHaveAccessibleName(expect.stringContaining(`${name} (unlinked)`))
+    expect(tab).not.toHaveAccessibleName(/unnamed/)
   })
 
   it('is just the name otherwise', () => {
