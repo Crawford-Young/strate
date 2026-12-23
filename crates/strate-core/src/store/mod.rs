@@ -18,6 +18,7 @@ mod ingest;
 mod live;
 mod migrate;
 mod model;
+mod names;
 mod transcript;
 pub mod views;
 
