@@ -29,7 +29,7 @@ use serde_json::Value;
 use reader::Limits;
 use worker::Worker;
 
-pub(crate) use checkpoint::{CHECK, check_hash};
+pub(crate) use checkpoint::{CHECK, CheckWindow};
 pub use checkpoint::{Checkpoint, FileIdentity, Offsets};
 pub use crossbeam_channel::Receiver;
 
