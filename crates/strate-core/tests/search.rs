@@ -3,11 +3,15 @@
 //! newest first, with a `/clear` chain as one result. Every db lives in a
 //! temp dir.
 
+use std::path::Path;
+use std::sync::Arc;
+
 use rusqlite::Connection;
 use strate_core::discovery::discover;
 use strate_core::registry::{RegistryEvent, parse_snapshot};
 use strate_core::store::Store;
 use strate_core::store::views::{SearchResult, search};
+use strate_core::tail::{Batch, TailEvent};
 use strate_core::time::parse_timestamp;
 
 mod common;
@@ -136,15 +140,35 @@ fn a_clear_chain_is_one_result_under_its_latest_name() {
         assert_eq!(chain.last_ms, ms("2026-12-10T10:05:00.000Z"));
     }
 
-    // The registry lists the process by its first session: its name is the
-    // latest link's, which has none of its own, and any it had still finds it.
+    // A registry row still naming the first session finds the chain, but the
+    // latest title is newer than that link's registry name.
     list(&mut store, 2, H1, "director_topic_sit-3", 6000);
     for query in ["sit-3", "lorem-1"] {
         let hits = find(&db, query);
         assert_eq!(hits.len(), 1, "{query}");
-        assert_eq!(hits[0].name.as_deref(), Some("director_topic_sit-3"));
+        assert_eq!(hits[0].name.as_deref(), Some("director_topic_dolor-2"));
         assert_eq!(hits[0].links, links);
     }
+    // The untitled last link's own registry name is the latest of all.
+    list(&mut store, 3, H3, "director_topic_amet-4", 7000);
+    let hits = find(&db, "lorem-1");
+    assert_eq!(hits[0].name.as_deref(), Some("director_topic_amet-4"));
+}
+
+#[test]
+fn an_empty_registry_name_is_no_name() {
+    let t = Temp::new("search-empty-name");
+    let (mut store, db) = build(&t, "UTC");
+    list(&mut store, 2, G, "", 6000);
+    let hits = find(&db, "2026-12-06 amet-registry");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name.as_deref(), Some("amet-registry"));
+    list(&mut store, 1, G, "", 7000);
+    let names: Vec<_> = find(&db, "2026-12-06")
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(names, [Some("director_topic_dolor-2".into()), None]);
 }
 
 #[test]
@@ -220,6 +244,41 @@ fn a_session_waiting_for_its_rollup_reads_right() {
         .expect("owed");
     assert_eq!(owed, 8, "no span is stored yet");
     assert_eq!(everything(&db), settled, "read from the records");
+}
+
+#[test]
+fn a_bookkeeping_record_is_not_part_of_a_span() {
+    let t = Temp::new("search-bookkeeping");
+    let (mut store, db) = build(&t, "UTC");
+    let before = everything(&db);
+    let path: Arc<Path> = transcripts(&fixture_home("search-home"))
+        .into_iter()
+        .find(|p| p.ends_with(format!("{T}.jsonl")))
+        .expect("T's transcript")
+        .into();
+    for (n, kind) in ["custom-title", "ai-title", "cost-state"]
+        .iter()
+        .enumerate()
+    {
+        let value = serde_json::json!({"type": kind, "sessionId": T,
+            "customTitle": "ticket_repo_ipsum-7", "aiTitle": "Lorem", "totalCostUSD": 0.5,
+            "modelUsage": {}, "timestamp": format!("2026-12-2{n}T10:00:00.000Z")});
+        let record = TailEvent::Record {
+            path: path.clone(),
+            offset: 1_000_000 + n as u64,
+            value,
+        };
+        store
+            .ingest_deferred(&Batch {
+                path: path.clone(),
+                events: vec![record],
+                checkpoint: None,
+            })
+            .expect("ingest");
+        assert_eq!(everything(&db), before, "{kind}, read from the records");
+        assert_eq!(store.roll_up(), Ok(1));
+        assert_eq!(everything(&db), before, "{kind}, rolled up");
+    }
 }
 
 #[test]

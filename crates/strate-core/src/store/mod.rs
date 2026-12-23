@@ -484,9 +484,6 @@ mod tests {
         }
     }
 
-    /// A roll-up records each session's outcome in its backoff (#173): a
-    /// failure backs it off, and a success forgets it, so a session that
-    /// recovers and fails again waits the first backoff, not a doubled one.
     #[test]
     fn a_store_from_before_the_agent_spans_opens_owing_them() {
         const SPANS: &str = "SELECT count(*) FROM agents WHERE last_ms IS NOT NULL";
@@ -512,6 +509,9 @@ mod tests {
         assert_eq!(found(&s1), want);
     }
 
+    /// A roll-up records each session's outcome in its backoff (#173): a
+    /// failure backs it off, and a success forgets it, so a session that
+    /// recovers and fails again waits the first backoff, not a doubled one.
     #[test]
     fn a_roll_up_records_each_sessions_outcome_in_its_backoff() {
         let mut s1 = S1::new("retry-wiring");
