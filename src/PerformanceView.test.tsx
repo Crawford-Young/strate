@@ -107,6 +107,19 @@ const numericHeaders = (name: string) => {
     .map((h) => squash(h.textContent))
 }
 
+describe('table padding', () => {
+  it.each(['Agents & models', 'Bottleneck'])('is 1rem in every header and cell of %s', (name) => {
+    show({ agents: [agentRow()], days: [bottleneckDay()] })
+    const visible = within(region(name))
+      .getAllByRole('table')
+      .filter((t) => t.closest('.sr-only') === null)
+    expect(visible).toHaveLength(1)
+    const shown = within(visible[0] as HTMLElement)
+    for (const h of shown.getAllByRole('columnheader')) expect(h).toHaveClass('px-4')
+    for (const c of shown.getAllByRole('cell')) expect(c).toHaveClass('px-4', '[&:is(td)]:py-4')
+  })
+})
+
 describe('KPI tiles', () => {
   it('show the four headline figures over the whole range, with no delta', () => {
     showKpis()
