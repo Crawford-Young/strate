@@ -851,27 +851,43 @@ pub(super) struct Run {
     pub(super) cat: Cat,
 }
 
+/// The runs of a timeline, cut at each local midnight in `tz`.
+fn runs(records: &[Timed], also: &[i64], tz: &TimeZone) -> Vec<time::Span> {
+    day_cuts(records, also, tz)
+        .and_then(|cuts| time::runs(records, also, IDLE_GAP_MS, &cuts))
+        .unwrap_or_default()
+}
+
+/// The orchestrator's runs alone, as [`session_runs`] has them.
+pub(super) fn main_runs(
+    conn: &Connection,
+    session_id: &str,
+    tz: &TimeZone,
+) -> Result<Vec<time::Span>> {
+    let lines = Lines::load(conn, session_id)?;
+    Ok(runs(&lines.main, &lines.also(), tz))
+}
+
 /// The runs of `session_id`'s timelines in `tz`, cut where [`rollup`]
 /// cuts its cells, so each lies in one cell's (agent, day) and a cell's
 /// time is the sum of its runs.
 pub(super) fn session_runs(conn: &Connection, session_id: &str, tz: &TimeZone) -> Result<Vec<Run>> {
     let lines = Lines::load(conn, session_id)?;
-    let runs = |records: &[Timed], also: &[i64]| {
-        day_cuts(records, also, tz)
-            .and_then(|all| time::runs(records, also, IDLE_GAP_MS, &all))
-            .unwrap_or_default()
-    };
     let mut out = Vec::new();
     for (agent, records) in &lines.agents {
-        out.extend(runs(records, &[]).into_iter().map(|(start, end, cat)| Run {
-            agent: Some(agent.clone()),
-            day: time::local_day(tz, start),
-            start,
-            end,
-            cat,
-        }));
+        out.extend(
+            runs(records, &[], tz)
+                .into_iter()
+                .map(|(start, end, cat)| Run {
+                    agent: Some(agent.clone()),
+                    day: time::local_day(tz, start),
+                    start,
+                    end,
+                    cat,
+                }),
+        );
     }
-    let main = runs(&lines.main, &lines.also());
+    let main = runs(&lines.main, &lines.also(), tz);
     out.extend(main.into_iter().map(|(start, end, cat)| Run {
         agent: None,
         day: time::local_day(tz, start),

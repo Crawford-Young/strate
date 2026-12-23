@@ -423,7 +423,7 @@ describe('bottleneck', () => {
     expect(tile('Blocked (proxy)', b)).toEqual([
       '0.5 h',
       '3 blocked reports',
-      'NEEDS_CONTEXT → next prompt or dispatch',
+      'NEEDS_CONTEXT → next prompt or dispatch, less other waits',
     ])
   })
 
@@ -527,8 +527,11 @@ describe('bottleneck', () => {
     expect(headers('Per day, hours')).not.toContain('Permission prompts')
   })
 
-  it('notes that the wait share can pass 100%', () => {
+  it('notes that waits at the same time count once and the wait share can pass 100%', () => {
     show({ days })
+    expect(region('Per repo')).toHaveTextContent(
+      'Waits at the same time in one session count once: as questions or prompt wait, then permission, then blocked.',
+    )
     expect(region('Per repo')).toHaveTextContent(
       "Wait share can pass 100%: blocked and subagent permission time fall outside the main agent's active time.",
     )

@@ -12,7 +12,8 @@
 //!   blocked proxy (a blocked dispatch's last record to its parent's next
 //!   typed prompt or Agent/SendMessage dispatch, on the day it went quiet),
 //!   and the permission waits the hooks recorded (#52), on the day each
-//!   started, in its agent's charge's repo.
+//!   started, in its agent's charge's repo. A minute of a session is one of
+//!   these waits only ([`TreeWaits`]).
 //!
 //! The repo of anything an agent did is its effective charge's (#107); a
 //! topic or no charge is in none (`""` in the repo filter).
@@ -23,6 +24,7 @@
 //! whenever it runs.
 
 use std::cmp::Reverse;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use jiff::ToSpan;
@@ -35,7 +37,7 @@ use super::cells::{self, Cell, Cells};
 use super::gh::Gh;
 use super::{AuditFilter, Tokens, role_key};
 use crate::store::{Result, account};
-use crate::time::{USER_TOOLS, local_day, parse_timestamp};
+use crate::time::{Cat, USER_TOOLS, local_day, parse_timestamp};
 
 /// A dispatch never notified is running while its last record is this
 /// close to the store's newest.
@@ -141,12 +143,14 @@ pub struct BottleneckDay {
     pub ask_ms: i64,
     /// From the last reply to your next prompt.
     pub prompt_wait_ms: i64,
-    /// The blocked proxy, on the day the blocked dispatch went quiet.
+    /// The blocked proxy, on the day the blocked dispatch went quiet, less
+    /// the time its session spent in another wait.
     pub blocked_ms: i64,
     /// The main agent's active time.
     pub active_ms: i64,
     pub blocked_reports: i64,
-    /// Permission prompts that started this day: answered ones' waits.
+    /// Permission prompts that started this day: answered ones' waits,
+    /// less the time their session waited for you anyway.
     pub permission_ms: i64,
     /// Those prompts, open ones included.
     pub permission_prompts: i64,
@@ -342,6 +346,56 @@ impl AgentInfo {
         }
         Ok(out)
     }
+}
+
+/// A `permission_waits` row; `end` is `None` while it is open.
+struct Permission {
+    id: i64,
+    agent: AgentKey,
+    start: i64,
+    end: Option<i64>,
+}
+
+/// What each wait of one session's agents (the main agent and its
+/// dispatches) adds to the time you were waited on, in ms. They can wait at
+/// the same time, so a minute goes to the first that has it of the main
+/// agent's questions and prompt waits (as its cells have them), then the
+/// permission waits, then the blocked dispatches, each of those in order of
+/// start.
+#[derive(Default)]
+struct TreeWaits {
+    /// By `permission_waits.id`; answered ones only.
+    permission: HashMap<i64, i64>,
+    /// By blocked dispatch, once its parent acted.
+    blocked: HashMap<AgentKey, i64>,
+}
+
+/// Every session's waits, grouped once: a session's own are found without a
+/// pass over the whole store's.
+struct Trees<'a> {
+    /// The permission waits, first to last.
+    permissions: HashMap<&'a str, Vec<&'a Permission>>,
+    /// The blocked dispatches, in no order.
+    blocked: HashMap<&'a str, Vec<(&'a AgentKey, &'a AgentInfo)>>,
+    /// The sessions read so far.
+    waits: HashMap<&'a str, TreeWaits>,
+}
+
+/// The ms of `[start, end)` that no span of `counted` has, now counted:
+/// `counted` stays disjoint.
+fn count_once(counted: &mut Vec<(i64, i64)>, start: i64, end: i64) -> i64 {
+    let end = end.max(start);
+    let (mut from, mut to, mut shared) = (start, end, 0);
+    counted.retain(|&(a, b)| {
+        let apart = b <= start || end <= a;
+        if !apart {
+            shared += b.min(end) - a.max(start);
+            (from, to) = (from.min(a), to.max(b));
+        }
+        apart
+    });
+    counted.push((from, to));
+    end - start - shared
 }
 
 /// How a dispatch ended, as far as the store knows.
@@ -570,66 +624,156 @@ impl Read<'_> {
             row.prompt_wait_ms += t.wait_ms - t.ask_ms;
             row.active_ms += t.active_ms;
         }
+        let permissions = self.permissions()?;
+        let mut trees = self.trees(&permissions);
+        let permission_waits = self.permission_waits(&mut days, cells, &permissions, &mut trees)?;
         for d in dispatches.iter().filter(|d| d.status == Status::Blocked) {
-            let Some((info, (stored, last))) = d.info.and_then(|i| Some((i, i.last.as_ref()?)))
-            else {
+            let Some((_, last)) = d.info.and_then(|i| i.last.as_ref()) else {
                 continue;
             };
             let Some(day) = self.day_in_range(*last) else {
                 continue;
             };
-            let answered = match &info.parent {
-                Some(parent) => self.next_answer(parent, stored)?,
-                None => None,
-            };
+            let waits = self.tree(&mut trees, &d.key.0)?;
             let row = day_row(&mut days, &day, d.repo.clone());
             row.blocked_reports += 1;
-            row.blocked_ms += answered.map_or(0, |at| (at - last).max(0));
+            row.blocked_ms += waits.blocked.get(&d.key).copied().unwrap_or(0);
         }
-        let permission_waits = self.permission_waits(&mut days, cells)?;
         Ok(Bottleneck {
             days: days.into_values().collect(),
             permission_waits,
         })
     }
 
-    /// Adds each recorded permission wait in the range and filter to its
-    /// start day's row, in its agent's charge's repo. An open wait (no answer
-    /// stored yet) counts as a prompt with no time: its end is unknown, and
-    /// the live needs-you view already shows a current one. A question or
-    /// plan approval is left out: the time model counts it as ask time.
-    fn permission_waits(
-        &self,
-        days: &mut BTreeMap<DayKey, BottleneckDay>,
-        cells: &Cells,
-    ) -> Result<PermissionWaits> {
+    /// Every recorded permission wait, first to last, less the questions and
+    /// plan approvals: the time model counts those as ask time.
+    fn permissions(&self) -> Result<Vec<Permission>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT a.session_id, a.agent_id, w.start_ms, w.end_ms, w.tool_name
-             FROM permission_waits AS w JOIN agents AS a ON a.id = w.agent",
+            "SELECT w.id, a.session_id, a.agent_id, w.start_ms, w.end_ms, w.tool_name
+             FROM permission_waits AS w JOIN agents AS a ON a.id = w.agent
+             ORDER BY w.start_ms, w.id",
         )?;
         let mut rows = stmt.query([])?;
-        let mut open = 0;
+        let mut out = Vec::new();
         while let Some(r) = rows.next()? {
-            let session: String = r.get(0)?;
-            let agent_id: Option<String> = r.get(1)?;
-            let start: i64 = r.get(2)?;
-            let tool: Option<String> = r.get(4)?;
+            let tool: Option<String> = r.get(5)?;
             if tool.is_some_and(|t| USER_TOOLS.contains(&t.as_str())) {
                 continue;
             }
-            let Some(day) = self.day_in_range(start) else {
+            out.push(Permission {
+                id: r.get(0)?,
+                agent: (r.get(1)?, r.get(2)?),
+                start: r.get(3)?,
+                end: r.get(4)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// `permissions` and the blocked dispatches by session, none read yet.
+    fn trees<'a>(&'a self, permissions: &'a [Permission]) -> Trees<'a> {
+        let mut trees = Trees {
+            permissions: HashMap::new(),
+            blocked: HashMap::new(),
+            waits: HashMap::new(),
+        };
+        for p in permissions {
+            trees.permissions.entry(&p.agent.0).or_default().push(p);
+        }
+        for (key, info) in &self.agents {
+            if self.status(info) == Status::Blocked {
+                trees.blocked.entry(&key.0).or_default().push((key, info));
+            }
+        }
+        trees
+    }
+
+    /// The waits of `session`'s agents, read once.
+    fn tree<'t, 'a>(&self, trees: &'t mut Trees<'a>, session: &'a str) -> Result<&'t TreeWaits> {
+        Ok(match trees.waits.entry(session) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let permissions = trees
+                    .permissions
+                    .get(session)
+                    .map_or(&[][..], Vec::as_slice);
+                let blocked = trees.blocked.get(session).map_or(&[][..], Vec::as_slice);
+                e.insert(self.tree_waits(session, permissions, blocked)?)
+            }
+        })
+    }
+
+    /// Splits the time `session`'s agents waited, each minute once, over all
+    /// of them and all days: what a wait is left with does not depend on the
+    /// filter.
+    fn tree_waits(
+        &self,
+        session: &str,
+        permissions: &[&Permission],
+        blocked: &[(&AgentKey, &AgentInfo)],
+    ) -> Result<TreeWaits> {
+        let mut counted: Vec<(i64, i64)> = account::main_runs(self.conn, session, &self.tz)?
+            .into_iter()
+            .filter(|(.., cat)| matches!(cat, Cat::Ask | Cat::Wait))
+            .map(|(start, end, _)| (start, end))
+            .collect();
+        let mut out = TreeWaits::default();
+        for p in permissions {
+            if let Some(end) = p.end {
+                out.permission
+                    .insert(p.id, count_once(&mut counted, p.start, end));
+            }
+        }
+        let mut blocked: Vec<(i64, &AgentKey, &AgentInfo, &str)> = blocked
+            .iter()
+            .filter_map(|&(key, info)| {
+                let (stored, last) = info.last.as_ref()?;
+                Some((*last, key, info, stored.as_str()))
+            })
+            .collect();
+        blocked.sort_by_key(|&(last, key, ..)| (last, key));
+        for (last, key, info, stored) in blocked {
+            let answered = match &info.parent {
+                Some(parent) => self.next_answer(parent, stored)?,
+                None => None,
+            };
+            if let Some(at) = answered {
+                out.blocked
+                    .insert(key.clone(), count_once(&mut counted, last, at));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Adds each recorded permission wait in the range and filter to its
+    /// start day's row, in its agent's charge's repo. An open wait (no answer
+    /// stored yet) counts as a prompt with no time: its end is unknown, and
+    /// the live needs-you view already shows a current one.
+    fn permission_waits<'a>(
+        &self,
+        days: &mut BTreeMap<DayKey, BottleneckDay>,
+        cells: &Cells,
+        permissions: &'a [Permission],
+        trees: &mut Trees<'a>,
+    ) -> Result<PermissionWaits> {
+        let mut open = 0;
+        for p in permissions {
+            let (session, agent_id) = &p.agent;
+            let Some(day) = self.day_in_range(p.start) else {
                 continue;
             };
-            let repo = cells.repo_of(&session, agent_id.as_deref());
+            let repo = cells.repo_of(session, agent_id.as_deref());
             if !self.wanted(repo) {
                 continue;
             }
             let row = day_row(days, &day, repo.map(str::to_string));
             row.permission_prompts += 1;
-            match r.get::<_, Option<i64>>(3)? {
-                Some(end) => row.permission_ms += end - start,
-                None => open += 1,
+            if p.end.is_none() {
+                open += 1;
+                continue;
             }
+            let waits = self.tree(trees, session)?;
+            row.permission_ms += waits.permission.get(&p.id).copied().unwrap_or(0);
         }
         let first: Option<i64> =
             self.conn

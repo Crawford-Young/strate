@@ -378,7 +378,7 @@ function BottleneckSection({ bottleneck }: { bottleneck: Bottleneck }) {
           label="Blocked (proxy)"
           value={hours(t.blockedMs)}
           delta={{ label: `${t.blockedReports} blocked reports` }}
-          hint="NEEDS_CONTEXT → next prompt or dispatch"
+          hint="NEEDS_CONTEXT → next prompt or dispatch, less other waits"
         />
         <PermissionTile sums={t} waits={bottleneck.permissionWaits} />
       </Tiles>
@@ -401,8 +401,9 @@ function BottleneckSection({ bottleneck }: { bottleneck: Bottleneck }) {
             getRowId={repoRowId}
           />
           <p className="mt-2 text-xs text-muted-foreground">
-            Wait share can pass 100%: blocked and subagent permission time fall outside the main
-            agent&apos;s active time.
+            Waits at the same time in one session count once: as questions or prompt wait, then
+            permission, then blocked. Wait share can pass 100%: blocked and subagent permission time
+            fall outside the main agent&apos;s active time.
           </p>
         </Panel>
       </div>
