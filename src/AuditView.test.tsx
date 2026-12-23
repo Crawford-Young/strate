@@ -592,6 +592,8 @@ describe('performance', () => {
     // Capped, so it cannot fill the window; scrolled, so nothing of it is lost.
     expect(list).toHaveClass('max-h-24', 'overflow-y-auto')
     expect(list).toHaveAttribute('tabindex', '0')
+    // The description is a <p>, which cannot hold a list.
+    expect(list.closest('p')).toBeNull()
   })
 })
 

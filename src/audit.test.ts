@@ -264,15 +264,15 @@ describe('groupGithubErrors', () => {
 
   it('groups messages that differ only by the repo they name, and keeps the owner', () => {
     const cannot = (name: string) =>
-      `Could not resolve to a Repository with the name '${name}'. See github.com/${name}`
+      `Could not resolve to a Repository with the name '${name}'. See github.com/${name}.`
     expect(
       groupGithubErrors([
-        failed('web', cannot('acme/web')),
-        failed('api.v2', cannot('acme/api.v2')),
+        failed('web', cannot('acme-labs/web')),
+        failed('api.v2', cannot('acme-labs/api.v2')),
         failed('cli', cannot('other-org/cli')),
       ]),
     ).toEqual([
-      { who: '2 repos (web, api.v2)', error: cannot('acme/<repo>') },
+      { who: '2 repos (web, api.v2)', error: cannot('acme-labs/<repo>') },
       { who: 'cli', error: cannot('other-org/cli') },
     ])
   })

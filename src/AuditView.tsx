@@ -338,7 +338,7 @@ function GithubBanner({ errors }: { errors: GithubError[] }) {
       <ul
         aria-label="GitHub errors"
         tabIndex={0}
-        className="-mx-1 max-h-24 overflow-y-auto rounded px-1 text-sm whitespace-pre-wrap text-muted-foreground outline-none [overflow-wrap:anywhere] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        className="-mx-1 max-h-24 overflow-y-auto rounded px-1 text-sm whitespace-pre-wrap text-foreground outline-none [overflow-wrap:anywhere] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       >
         {groupGithubErrors(errors).map((group) => (
           <li key={group.who}>
