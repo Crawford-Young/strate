@@ -83,17 +83,15 @@ impl Store {
     /// rollup recomputed. Fails, opening nothing, on a zone jiff cannot load.
     pub fn open_in(path: impl AsRef<Path>, zone: &str) -> Result<Self> {
         let mut store = Self::open_pending_in(path, zone)?;
-        // One `now` for every slice, so a session that fails is not due again.
-        let now = Instant::now();
-        while store.settle(OPEN_SLICE, now)? {}
+        store.settle_all(OPEN_SLICE)?;
         Ok(store)
     }
 
-    /// [`Store::open`] without the re-read and the rollups: the store owes
-    /// them, on disk, until [`Store::roll_up_for`] returns false. Until then
-    /// its rollups are those of the last run, or of another build, and only
-    /// [`Store::ingest_deferred`] may store batches. A model of another
-    /// version is rebuilt here, or by the re-read when one is owed.
+    /// [`Store::open`] without the re-read, the model's rebuild and the
+    /// rollups: the store owes them, on disk, until [`Store::roll_up_for`]
+    /// returns false. Until then its rollups and agent model are those of
+    /// the last run, or of another build, and only
+    /// [`Store::ingest_deferred`] may store batches.
     pub(crate) fn open_pending(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_pending_in(path, &account::system_zone())
     }
@@ -122,12 +120,7 @@ impl Store {
         }
         // A store from before v3 or v6, or accounted with another price list,
         // in another zone or at another rollup version.
-        let rereading = account::owe(&tx.tx, zone)?;
-        // A store from before v21, or built by another model version. The
-        // model reads the event fields, so a re-read rebuilds it at its end.
-        if !rereading {
-            model::refresh(&tx.tx)?;
-        }
+        account::owe(&tx.tx, zone)?;
         tx.commit()?;
         Ok(store)
     }
@@ -211,10 +204,11 @@ impl Store {
     }
 
     /// One slice of what the store owes, in one transaction: a part of the
-    /// re-read [`Store::open_pending`] left (#228) or, once that is done, of
+    /// re-read [`Store::open_pending`] left (#228), once that is done the
+    /// rebuild of a model of another version (#244), then a part of
     /// [`Store::roll_up`] (#227). Starts no event's re-read or session's
-    /// recompute once `budget` is spent, but always does one; returns
-    /// whether any is left.
+    /// recompute once `budget` is spent, but always does one; the model's
+    /// rebuild is one step, however long. Returns whether any is left.
     pub(crate) fn roll_up_for(&mut self, budget: Duration) -> Result<bool> {
         self.settle(budget, Instant::now())
     }
@@ -222,9 +216,20 @@ impl Store {
     /// [`Self::roll_up_for`], with the sessions due at `now`.
     fn settle(&mut self, budget: Duration, now: Instant) -> Result<bool> {
         let tx = self.transaction()?;
-        let more = account::reread(&tx.tx, budget)? || tx.roll_up_for(budget, now)?.1;
+        // The model reads the event fields a re-read fills.
+        let more = account::reread(&tx.tx, budget)?
+            || model::refresh(&tx.tx)?
+            || tx.roll_up_for(budget, now)?.1;
         tx.commit()?;
         Ok(more)
+    }
+
+    /// Settles all the store owes, a `slice` per transaction.
+    fn settle_all(&mut self, slice: Duration) -> Result<()> {
+        // One `now` for every slice, so a session that fails is not due again.
+        let now = Instant::now();
+        while self.settle(slice, now)? {}
+        Ok(())
     }
 
     /// Backs a session's first failed rollup off for `first` instead of 1 s.
@@ -633,6 +638,25 @@ mod tests {
         assert_eq!(s1.store.roll_up_for(Duration::ZERO), Ok(false), "all done");
     }
 
+    /// An open that takes several slices fails a session once, not once per
+    /// slice its backoff ran out in: each failure doubles the wait (#244).
+    #[test]
+    fn a_failing_session_is_tried_once_however_many_slices_settling_takes() {
+        const FIRST: Duration = Duration::from_nanos(1);
+        let mut s1 = S1::new("settle-one-now");
+        s1.store.set_retry_after(FIRST);
+        s1.stale(0);
+        s1.sql(
+            "INSERT INTO sessions (session_id, path) VALUES ('s2', '/p/s2'), ('s3', '/p/s3');
+             INSERT INTO meta (key, value) VALUES ('rollup_stale:s2', ''), ('rollup_stale:s3', '');",
+        );
+        s1.fail("ABORT");
+        s1.store.settle_all(Duration::ZERO).expect("settled");
+        assert_eq!(s1.one(STALE), 1, "s1 alone is left");
+        let retries = s1.store.retries.borrow();
+        assert_eq!(retries.wait("s1"), Some(FIRST), "failed once");
+    }
+
     /// A re-read another build left part-way read other fields or prices,
     /// so none of it counts.
     #[test]
@@ -699,6 +723,45 @@ mod tests {
             s1.one("SELECT dispatch_result = 'answered' FROM agents WHERE id = 9"),
             1
         );
+    }
+
+    /// A new model version alone is owed too: opening rebuilds nothing, so
+    /// an engine's start does not wait for it, and it survives a stop before
+    /// a slice did it (#244).
+    #[test]
+    fn a_new_model_version_waits_for_a_slice_and_survives_a_stop() {
+        const OLD_ROLES: &str = "SELECT count(*) FROM agents WHERE role = 'marker'";
+        let mut s1 = S1::new("remodel-pending");
+        s1.stale(0);
+        assert_eq!(s1.store.roll_up(), Ok(1));
+        let outdate = "UPDATE meta SET value = '0' WHERE key = 'model';
+                       UPDATE agents SET role = 'marker';";
+        s1.sql(outdate);
+        for _ in 0..2 {
+            s1.reopen_pending();
+            assert_eq!(s1.one(OLD_ROLES), 1, "left for a slice");
+        }
+        assert_eq!(s1.store.roll_up_for(Duration::ZERO), Ok(true), "its own");
+        assert_eq!(s1.one(OLD_ROLES), 0, "rebuilt");
+        assert_eq!(s1.store.roll_up_for(Duration::ZERO), Ok(false), "once");
+
+        s1.sql(outdate);
+        s1.store = Store::open(s1.dir.join("strate.db")).expect("open");
+        assert_eq!(s1.one(OLD_ROLES), 0, "Store::open finishes it");
+    }
+
+    /// What a re-read does after its last event, the edges and the stale
+    /// marks, waits for the next slice once the budget is spent (#244).
+    #[test]
+    fn the_end_of_a_re_read_starts_no_later_than_its_budget() {
+        let mut s1 = S1::outdated("re-read-end");
+        s1.reopen_pending();
+        for left in [2, 1, 0] {
+            assert_eq!(s1.store.roll_up_for(Duration::ZERO), Ok(true));
+            assert_eq!((s1.one(UNREAD), s1.one(STALE)), (left, 0));
+        }
+        assert_eq!(s1.store.roll_up_for(Duration::ZERO), Ok(true));
+        assert_eq!(s1.one(STALE), 1, "the end is a slice of its own");
     }
 
     #[test]

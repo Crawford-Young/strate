@@ -37,7 +37,9 @@ impl Reader {
     }
 }
 
-/// `indexing` until the initial scan is stored, then `live`.
+/// `indexing` until the initial scan is stored and what it, an upgrade or an
+/// earlier run left owed (a re-read, rollups) is done or has failed, then
+/// `live` ([`Status`]).
 #[tauri::command(async)]
 pub fn status(progress: State<'_, Arc<Progress>>) -> Status {
     progress.status()

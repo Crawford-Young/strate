@@ -444,6 +444,85 @@ fn the_graph_with_done_keeps_finished_workers_under_their_dispatchers() {
     );
 }
 
+/// The same read past a `/clear` and into a spawned unit (#244): p1 then p2
+/// are one live process, whose p2 spawned the live unit u and whose
+/// finished worker w2 spawned the live unit v. Of the drawn links it keeps
+/// a finished teammate (its lead is p1's orchestrator), one that rests, and
+/// each unit's finished worker; of p1, not drawn, nothing.
+#[test]
+fn the_graph_with_done_keeps_teammates_and_unit_workers_but_no_earlier_links() {
+    let temp = Temp::new("with-done-tree");
+    let (_store, reader) = temp.open();
+    Connection::open(temp.db())
+        .expect("db")
+        .execute_batch(
+            r"INSERT INTO sessions (session_id, process_root, started_at) VALUES
+                  ('p1', 'p1', '2026-10-07T10:00:00.000Z'),
+                  ('p2', 'p1', '2026-10-07T11:00:00.000Z'),
+                  ('u', 'u', '2026-10-07T11:10:00.000Z'),
+                  ('v', 'v', '2026-10-07T11:20:00.000Z');
+              INSERT INTO agents (id, session_id, agent_id, kind, hook_state, hook_at_ms,
+                      finished) VALUES
+                  (1, 'p1', NULL, 'orchestrator', NULL, NULL, NULL),
+                  (2, 'p2', NULL, 'orchestrator', NULL, NULL, NULL),
+                  (3, 'p1', 'w1', 'subagent', NULL, NULL, 1),
+                  (4, 'p2', 'w2', 'subagent', NULL, NULL, 1),
+                  (5, 'p2', 'm1', 'teammate', NULL, NULL, 1),
+                  (6, 'p2', 'm2', 'teammate', 'idle', 1791374400000, NULL),
+                  (7, 'u', NULL, 'orchestrator', NULL, NULL, NULL),
+                  (8, 'u', 'w3', 'subagent', NULL, NULL, 1),
+                  (9, 'v', NULL, 'orchestrator', NULL, NULL, NULL);
+              INSERT INTO edges (kind, parent, child, tool_use_id) VALUES
+                  ('dispatch', 1, 3, 't1'), ('dispatch', 2, 4, 't2'),
+                  ('teammate', 1, 5, NULL), ('teammate', 2, 6, NULL),
+                  ('message', 2, 7, NULL), ('dispatch', 7, 8, 't3'), ('message', 4, 9, NULL);
+              INSERT INTO registry (key, kind, session_id, cwd, started_at_ms, status,
+                      first_seen_ms, last_seen_ms) VALUES
+                  ('pid:1:1', 'interactive', 'p2', '/work/x', 1, 'busy', 1, 1),
+                  ('pid:2:1', 'interactive', 'u', '/work/x', 1, 'busy', 1, 1),
+                  ('pid:3:1', 'interactive', 'v', '/work/x', 1, 'busy', 1, 1);
+              INSERT INTO events (session_id, agent_id, type, timestamp, file, byte_offset, raw)
+              VALUES ('p1', NULL, NULL, NULL, 'p1', 0, '{}'),
+                  ('p2', NULL, NULL, NULL, 'p2', 0, '{}'), ('u', NULL, NULL, NULL, 'u', 0, '{}'),
+                  ('v', NULL, NULL, NULL, 'v', 0, '{}'),
+                  ('p2', 'm2', 'assistant', '2026-10-07T11:05:00.000Z', 'm2', 0, '{}');",
+        )
+        .expect("seed");
+
+    type Drawn = (i64, AgentState, Option<i64>);
+    let drawn = |graph: views::LiveGraph| -> Vec<Drawn> {
+        let agents = graph.agents.iter();
+        agents.map(|a| (a.id, a.state, a.parent)).collect()
+    };
+    let with_done = views::live_graph_with_done(&reader, 1)
+        .expect("query")
+        .expect("a graph");
+    assert_eq!(with_done.session_id, "p2");
+    assert_eq!(
+        drawn(with_done),
+        [
+            (2, AgentState::Working, None),
+            (4, AgentState::Done, Some(2)),
+            (5, AgentState::Done, Some(2)),
+            (6, AgentState::Done, Some(2)),
+            (7, AgentState::Working, Some(2)),
+            (8, AgentState::Done, Some(7)),
+            (9, AgentState::Working, Some(4)),
+        ]
+    );
+    let live = views::live_graph(&reader, 1)
+        .expect("query")
+        .expect("a graph");
+    assert_eq!(
+        drawn(live),
+        [
+            (2, AgentState::Working, None),
+            (7, AgentState::Working, Some(2)),
+            (9, AgentState::Working, Some(2)),
+        ]
+    );
+}
+
 #[test]
 fn a_tab_with_no_live_link_draws_its_latest_link_as_done() {
     let temp = Temp::new("ended");

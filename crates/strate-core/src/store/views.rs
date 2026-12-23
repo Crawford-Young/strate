@@ -49,7 +49,8 @@
 //! A worker hangs under its dispatcher or team lead (dispatch and teammate
 //! edges); a chain's orchestrator under its spawner (kind `directs` for a
 //! `message` spawn, else the spawn's own kind). A worker that reads done is
-//! not drawn (#81): finished workers are the Audit's. A teammate reads done
+//! not drawn (#81): finished workers are the Audit's, or a host's through
+//! [`live_graph_with_done`] (#245). A teammate reads done
 //! while it rests (#83): its newest turn end, an idle notice in its lead's
 //! transcript or a TeammateIdle hook, is at or after its own last user or
 //! assistant record. A worker that hangs under an earlier link's

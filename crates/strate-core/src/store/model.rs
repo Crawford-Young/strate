@@ -67,8 +67,9 @@ use crate::charge::{Charge, ChargeKind, NameForm, ParsedName, parse_agent_name};
 use crate::discovery::launches;
 
 /// What the stored model was built by, under meta `model`: a store at
-/// another version (one from before v21 too) is rebuilt on open. Bump it
-/// when resolution changes. v2 (#108) derives the launches and dispatch
+/// another version (one from before v21 too) owes a rebuild from its open
+/// on ([`super::Store::roll_up_for`], #244). Bump it when resolution
+/// changes. v2 (#108) derives the launches and dispatch
 /// results; v3 (#133) refuses a message edge from a younger chain.
 const MODEL_VERSION: &str = "3";
 

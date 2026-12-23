@@ -365,6 +365,13 @@ impl Retries {
         Self { log, ..self }
     }
 
+    /// The wait `id`'s last failure backed it off for; `None` when it is
+    /// not failing.
+    #[cfg(test)]
+    pub(super) fn wait(&self, id: &str) -> Option<Duration> {
+        self.failing.get(id).map(|r| r.after)
+    }
+
     /// Whether a roll-up at `now` recomputes `id`: it is not failing, its
     /// events moved since it failed, or its backoff ran out.
     pub(super) fn due(&self, id: &str, now: Instant) -> bool {
@@ -465,22 +472,19 @@ const ROLLUP_VERSION: &str = "6";
 /// the first three a re-read of every event ([`reread`]), which leaves every
 /// session stale, the others the stale marks alone. It does none of that
 /// work. The marks and meta commit together, so a stop at any point leaves
-/// the rest owed (#228). Returns whether a re-read is owed, from here or
-/// from an earlier run.
-pub(super) fn owe(conn: &Connection, zone: &str) -> Result<bool> {
+/// the rest owed (#228).
+pub(super) fn owe(conn: &Connection, zone: &str) -> Result<()> {
     let differs =
         |key, want: &str| -> Result<bool> { Ok(meta(conn, key)?.as_deref() != Some(want)) };
     let repriced = differs("prices", cost::PRICES_JSON)?
         || differs("pricing_logic", cost::PRICING_LOGIC_VERSION)?;
-    let mut owed = reread_from(conn)?.is_some();
-    if repriced || (!owed && differs("rollup", ROLLUP_VERSION)?) {
+    if repriced || (reread_from(conn)?.is_none() && differs("rollup", ROLLUP_VERSION)?) {
         let newest: i64 =
             conn.query_row("SELECT ifnull(max(id), 0) FROM events", [], |r| r.get(0))?;
         set_reread_from(conn, newest)?;
         set_meta(conn, "prices", cost::PRICES_JSON)?;
         set_meta(conn, "pricing_logic", cost::PRICING_LOGIC_VERSION)?;
-        owed = newest > 0;
-        if !owed {
+        if newest == 0 {
             // A new store: with nothing to read, the re-read ends here.
             reread(conn, Duration::ZERO)?;
         }
@@ -492,7 +496,7 @@ pub(super) fn owe(conn: &Connection, zone: &str) -> Result<bool> {
         set_meta(conn, "tz", zone)?;
         set_meta(conn, "windows", cost::WINDOWS_JSON)?;
     }
-    Ok(owed)
+    Ok(())
 }
 
 /// The newest event a re-read has yet to read; `None` with none under way
@@ -520,8 +524,9 @@ const REREAD_PAGE: i64 = 100;
 /// always one, and writes down where it stopped. Returns whether one was
 /// owed. It goes from the newest event to the oldest, so it never reaches
 /// one stored since it began, which has this build's fields. After the
-/// oldest it rebuilds what reads those fields: the message edges, or the
-/// whole model if another version built it. It leaves every session stale.
+/// oldest, in a call of its own if `budget` is spent by then, it rebuilds
+/// what reads those fields: the message edges, or the whole model if
+/// another version built it. It leaves every session stale.
 pub(super) fn reread(conn: &Connection, budget: Duration) -> Result<bool> {
     let Some(mut from) = reread_from(conn)? else {
         return Ok(false);
@@ -538,6 +543,10 @@ pub(super) fn reread(conn: &Connection, budget: Duration) -> Result<bool> {
             .query_map([from, REREAD_PAGE], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_>>()?;
         if rows.is_empty() {
+            if any && started.elapsed() >= budget {
+                set_reread_from(conn, from)?;
+                return Ok(true);
+            }
             if !model::refresh(conn)? {
                 model::messages(conn)?;
             }

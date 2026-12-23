@@ -7,7 +7,10 @@ import { openUrl } from '@tauri-apps/plugin-opener'
 
 export const STORE_CHANGED = 'store-changed'
 
-/** `indexing` until the initial scan is stored, then `live`. */
+/**
+ * `indexing` until the initial scan is stored and what it, an upgrade or an earlier run left
+ * owed (a re-read, rollups) is done or has failed, then `live`.
+ */
 export type Status = 'indexing' | 'live'
 
 export type AgentState = 'working' | 'needs_you' | 'idle' | 'done'
