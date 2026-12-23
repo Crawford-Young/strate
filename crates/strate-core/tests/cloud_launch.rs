@@ -1,19 +1,20 @@
 //! Cloud sessions started with `claude --cloud` (#113): the agent under its
 //! launcher, what its result and the roster say of it, and what draws
-//! nothing. Synthetic records and rosters go into a store in a temp dir.
+//! nothing. Synthetic records and rosters, and the fixture home
+//! `launch-home`, go into a store in a temp dir.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use strate_core::cloud::{self, Status};
-use strate_core::discovery::{AgentRef, Graph, Link, SubagentMeta, SubagentNode};
+use strate_core::discovery::{AgentRef, Graph, Link, SubagentMeta, SubagentNode, discover};
 use strate_core::store::Store;
 use strate_core::store::views::{self, AgentState, GraphAgent, Lane, LiveGraph};
 use strate_core::tail::{Batch, TailEvent};
 
 mod common;
-use common::Temp;
+use common::{Temp, batch, fixture_home, transcripts};
 
 /// `2026-12-03T10:01:00Z`, a minute after the rosters are written.
 const NOW_MS: i64 = 1_796_292_060_000;
@@ -203,6 +204,31 @@ fn the_launches_of_one_command_pair_with_its_sessions_in_order() {
     assert_eq!(titles("claunch-same", two, a), ["session_a1"]);
 }
 
+/// `git log` prints the session link of a commit trailer beside the
+/// launch's own output.
+#[test]
+fn a_session_the_result_only_mentions_is_not_taken_for_the_launch() {
+    let command = "git log -1; claude --cloud 'Lorem'";
+    let log = "Claude-Session: https://claude.ai/code/session_old";
+    assert_eq!(
+        titles("claunch-log", command, &format!("{log}\n{PRINTED}")),
+        ["Lorem"],
+        "the CLI's own answer says which"
+    );
+    let bare = format!("{log}\n{PAGE}");
+    assert_eq!(titles("claunch-bare", command, &bare), [""; 0], "a guess");
+    let g = {
+        let t = Temp::new("claunch-log-id");
+        let lines = [
+            shell("t1", command),
+            result("t1", &format!("{log}\n{PRINTED}")),
+        ];
+        feed(&mut open(&t), &t, None, 0, &lines);
+        graph(&t)
+    };
+    assert_eq!(cloud_of(&g)[0].session_id, "session_lorem1");
+}
+
 #[test]
 fn a_subagents_launch_hangs_off_the_subagent() {
     let t = Temp::new("claunch-sub");
@@ -300,4 +326,60 @@ fn a_v28_store_derives_its_cloud_launches_on_upgrade() {
     store.rebuild_model().expect("rebuild");
     let g = graph(&t);
     assert_eq!((cloud_of(&g).len(), format!("{:?}", g.agents)), (2, want));
+}
+
+/// `launch-home`: a main agent and its subagent each start one session. The
+/// main agent's failed launch, and its message to a running session, start
+/// none.
+#[test]
+fn the_fixture_home_draws_each_launch_under_the_agent_that_ran_it() {
+    let t = Temp::new("claunch-fixture");
+    let home = fixture_home("launch-home");
+    let mut store = open(&t);
+    store
+        .ingest_graph(&discover(&home).expect("discover"))
+        .expect("graph");
+    for path in transcripts(&home) {
+        store.ingest(&batch(&path)).expect("ingest");
+    }
+    let db = Store::open_reader(t.db()).expect("reader");
+    let main = views::workstreams(&db).expect("tabs")[0].id;
+    let g = views::live_graph_with_done(&db, main)
+        .expect("graph")
+        .expect("some");
+    let name_of = |id: Option<i64>| {
+        let a = g.agents.iter().find(|a| Some(a.id) == id).expect("parent");
+        a.agent_id.as_deref()
+    };
+    let mut drawn: Vec<_> = cloud_of(&g)
+        .into_iter()
+        .map(|a| {
+            let c = a.cloud.as_ref().expect("cloud");
+            assert_eq!((c.status, &c.updated_at), (None, &None));
+            (
+                a.session_id.as_str(),
+                a.name.as_deref().expect("name"),
+                c.url.as_deref().expect("url"),
+                name_of(a.parent),
+            )
+        })
+        .collect();
+    drawn.sort_unstable();
+    assert_eq!(
+        drawn,
+        [
+            (
+                "session_launch1",
+                "Lorem ipsum dolor.",
+                "https://claude.ai/code/session_launch1",
+                None
+            ),
+            (
+                "session_launch2",
+                "Dolor title",
+                "https://claude.ai/code/session_launch2",
+                Some("a9200000000000001")
+            ),
+        ]
+    );
 }

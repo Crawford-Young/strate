@@ -74,14 +74,18 @@ export type Lane = 'subagent' | 'background-session' | 'interactive' | 'cloud' |
 /** A cloud session's status as claude.ai buckets it; `blocked` waits on you. */
 export type CloudStatus = 'working' | 'blocked' | 'review_ready' | 'completed' | 'failed'
 
-/** What the roster says of a cloud session beyond the graph's fields (#178). */
+/**
+ * What is known of a cloud session beyond the graph's fields: its roster entry (#178), or only its
+ * link when the roster doesn't list a session a local agent launched (#113).
+ */
 export interface CloudAgent {
-  status: CloudStatus
-  /** Its claude.ai/code page; null when the roster gives none. */
+  /** Null (unknown) for a launched session the roster doesn't list. */
+  status: CloudStatus | null
+  /** Its claude.ai/code page; null when neither the roster nor its launch gives one. */
   url: string | null
   tags: string[]
-  /** When the roster last saw it change (RFC 3339, as written). */
-  updatedAt: string
+  /** When the roster last saw it change (RFC 3339, as written); null as `status` is. */
+  updatedAt: string | null
 }
 
 /** How fresh the cloud roster is, and whether its last read failed. */
@@ -148,8 +152,9 @@ export interface GraphAgent {
   /** The git branch it works on; null when unrecorded. */
   gitBranch: string | null
   /**
-   * A cloud session's roster entry; null on a local agent. A cloud agent's cost, context and
-   * transcript are unknown (null, never 0): they stay on the server.
+   * A cloud session's roster entry, or what its launch says of it (#113); null on a local agent.
+   * A cloud agent's cost, context and transcript are unknown (null, never 0): they stay on the
+   * server. So does the state of one with a null `status`: its `state` is only a neutral dot.
    */
   cloud: CloudAgent | null
 }
@@ -178,7 +183,10 @@ export interface LiveGraph {
   pid: number | null
   /** That registry row's process start (ms since the epoch); null with no row. */
   startedAtMs: number | null
-  /** On a cloud tab's graph, the roster's freshness; null on a local one. */
+  /**
+   * The roster's freshness, on a cloud tab's graph and on a local one that draws a launched session
+   * the roster lists (#113); else null.
+   */
   roster: CloudRoster | null
 }
 

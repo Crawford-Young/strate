@@ -7,7 +7,7 @@ import { AgentNodeCharge, ContextGauge, StatusDot } from '@crawfordyoung/ui'
 import { Cpu, Folder, GitBranch } from 'lucide-react'
 import type { ButtonHTMLAttributes } from 'react'
 import type { AgentState, GraphAgent } from './api'
-import { CLOUD_STATUS_LABEL, STATE_LABEL, laneLabel, money, nodeState } from './format'
+import { STATE_LABEL, cloudStatusLabel, laneLabel, money, nodeState } from './format'
 
 export const agentName = (a: GraphAgent) => a.name ?? a.agentType ?? a.kind
 
@@ -70,7 +70,8 @@ function BranchChip({ branch }: { branch: string | null }) {
   )
 }
 
-function ModelChip({ model }: { model: string | null }) {
+/** `absent` is what it says with no model: none, or not known. */
+function ModelChip({ model, absent }: { model: string | null; absent: string }) {
   return (
     <span
       data-slot="model-chip"
@@ -78,7 +79,7 @@ function ModelChip({ model }: { model: string | null }) {
       className={`${CHIP} min-w-0 shrink ${model === null ? ABSENT : ''}`}
     >
       <Cpu aria-hidden="true" className="size-3 shrink-0" />
-      <span className="truncate">{model ?? 'no model'}</span>
+      <span className="truncate">{model ?? absent}</span>
     </span>
   )
 }
@@ -124,7 +125,7 @@ export function AgentCard({ agent: a, selected, className, ...props }: AgentCard
           <span data-slot="cost" className="mr-1 font-normal tabular-nums text-muted-foreground">
             {money(a.costUsd)}
           </span>{' '}
-          {a.cloud ? CLOUD_STATUS_LABEL[a.cloud.status] : STATE_LABEL[a.state]}
+          {a.cloud ? cloudStatusLabel(a.cloud.status) : STATE_LABEL[a.state]}
         </span>
       </span>
       <span
@@ -136,7 +137,10 @@ export function AgentCard({ agent: a, selected, className, ...props }: AgentCard
       </span>
       <span data-slot="chips" className="flex min-w-0 gap-1">
         {a.cloud ? (
-          <ModelChip model={a.model} />
+          <ModelChip
+            model={a.model}
+            absent={a.cloud.status === null ? 'model unknown' : 'no model'}
+          />
         ) : (
           <>
             <PathChip path={a.cwd} />

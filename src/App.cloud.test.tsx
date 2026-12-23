@@ -224,7 +224,7 @@ describe("a cloud agent's console", () => {
     expect(agentTranscript).not.toHaveBeenCalled()
   })
 
-  it('says the session left the roster once it is no longer drawn', async () => {
+  it('says the session is no longer shown once it is no longer drawn', async () => {
     render(<App />)
     await drawn()
     fireEvent.click(screen.getByRole('button', { name: /Ipsum repo director/ }))
@@ -233,8 +233,77 @@ describe("a cloud agent's console", () => {
     act(() => storeChanged())
     await settle()
     expect(
-      within(consolePanel()).getByText('This cloud session left the roster.'),
+      within(consolePanel()).getByText('This cloud session is no longer shown here.'),
     ).toBeInTheDocument()
+    expect(agentTranscript).not.toHaveBeenCalled()
+  })
+})
+
+describe('a cloud session launched from a local tab (#113)', () => {
+  // The core's id range for a launch: below every roster id.
+  const LAUNCHED = -(2 ** 40) - 1
+  const lead = cloudAgent({ id: 7, name: 'Local lead', lane: 'interactive', cloud: null })
+  const launch = cloudAgent({
+    id: LAUNCHED,
+    name: 'Lorem task',
+    parent: 7,
+    state: 'idle',
+    cloud: {
+      status: null,
+      url: 'https://claude.ai/code/session_lorem9',
+      tags: [],
+      updatedAt: null,
+    },
+  })
+  const local: LiveGraph = {
+    ...graph,
+    sessionId: 'local',
+    agents: [lead, launch],
+    edges: [{ kind: 'directs', parent: 7, child: LAUNCHED }],
+    roster: null,
+  }
+
+  async function openLaunch() {
+    vi.mocked(workstreams).mockResolvedValue([
+      {
+        ...director,
+        id: 7,
+        name: 'Local lead',
+        state: 'working',
+        needsYou: 0,
+        sessionId: 'local',
+        cloud: false,
+      },
+    ])
+    vi.mocked(liveGraph).mockResolvedValue(local)
+    render(<App />)
+    const id = `node-${LAUNCHED}`
+    for (let i = 0; i < 200 && !screen.queryByTestId(id); i++)
+      await act(() => vi.advanceTimersByTimeAsync(1))
+    fireEvent.click(screen.getByRole('button', { name: /Lorem task/ }))
+    await settle()
+  }
+
+  it('hangs under its launcher, reads as unknown and opens on claude.ai', async () => {
+    await openLaunch()
+    expect(screen.getByTestId(`edge-7-${LAUNCHED}`)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Lorem task/ })).toHaveTextContent('unknown')
+    expect(screen.getByRole('tab', { name: /Local lead/ })).not.toHaveTextContent('needs you')
+    const panel = consolePanel()
+    expect(panel).toHaveTextContent('Started from this session; its state is only on claude.ai.')
+    fireEvent.click(within(panel).getByRole('button', { name: 'Open in claude.ai' }))
+    expect(openCloudSession).toHaveBeenCalledWith('https://claude.ai/code/session_lorem9')
+    expect(agentTranscript).not.toHaveBeenCalled()
+  })
+
+  it('says it is no longer shown once it is no longer drawn, and blames no roster', async () => {
+    await openLaunch()
+    vi.mocked(liveGraph).mockResolvedValue({ ...local, agents: [lead], edges: [] })
+    act(() => storeChanged())
+    await settle()
+    const panel = consolePanel()
+    expect(within(panel).getByText('This cloud session is no longer shown here.')).toBeVisible()
+    expect(panel).not.toHaveTextContent(/roster/)
     expect(agentTranscript).not.toHaveBeenCalled()
   })
 })

@@ -6,7 +6,9 @@
 //! `Session ID:` line or a JSON `session_id`. An error, or a result that
 //! names none, draws nothing. The launches of one command pair with the
 //! distinct sessions of its result in order; when the counts differ, which
-//! is whose is a guess, so the name and task are left out of the title.
+//! is whose is a guess, so the name and task are left out of the title. A
+//! link alone may be one the output only mentions (a commit trailer, say),
+//! so with more sessions than launches only the CLI's own answers count.
 //!
 //! Nothing local says how the session is doing. While the roster
 //! ([`super::cloud`]) lists it, the roster's facts are drawn; else its
@@ -37,6 +39,8 @@ struct Named {
     session_id: String,
     title: Option<String>,
     url: Option<String>,
+    /// By JSON or its label, as the CLI answers; not by a link alone.
+    answered: bool,
 }
 
 fn blocks(value: &Value) -> &[Value] {
@@ -117,7 +121,10 @@ fn result(conn: &Connection, id: &str, value: &Value, block: &Value) -> Result<(
         return Ok(());
     }
     let mentions: Vec<String> = serde_json::from_str(&launches[0].3).unwrap_or_default();
-    let found = named(&result_text(value, block), &mentions);
+    let mut found = named(&result_text(value, block), &mentions);
+    if found.len() > launches.len() {
+        found.retain(|s| s.as_ref().is_some_and(|s| s.answered));
+    }
     let paired = found.len() == launches.len();
     for ((row, name, task, _), session) in launches.into_iter().zip(found) {
         let Some(session) = session else { continue };
@@ -160,13 +167,16 @@ fn linked(url: &str) -> Option<(&str, &str)> {
 /// `mentions`; `None` for each JSON answer that says its launch failed.
 fn named(text: &str, mentions: &[String]) -> Vec<Option<Named>> {
     let mut out: Vec<Option<Named>> = Vec::new();
-    let mut add = |id: &str, title: Option<&str>, url: Option<&str>| {
+    let mut add = |id: &str, title: Option<&str>, url: Option<&str>, answered: bool| {
         if mentions.iter().any(|m| m == id) {
             return;
         }
         let url = url.map(str::to_string);
         match out.iter_mut().flatten().find(|n| n.session_id == id) {
-            Some(known) => known.url = known.url.take().or(url),
+            Some(known) => {
+                known.url = known.url.take().or(url);
+                known.answered |= answered;
+            }
             None => out.push(Some(Named {
                 session_id: id.to_string(),
                 title: title
@@ -174,6 +184,7 @@ fn named(text: &str, mentions: &[String]) -> Vec<Option<Named>> {
                     .filter(|t| !t.is_empty())
                     .map(str::to_string),
                 url,
+                answered,
             })),
         }
     };
@@ -194,7 +205,7 @@ fn named(text: &str, mentions: &[String]) -> Vec<Option<Named>> {
                 if let Some(id) = id.filter(|id| id_at(id) == Some(id)) {
                     let url = value["url"].as_str().and_then(linked);
                     let url = url.filter(|(of, _)| *of == id).map(|(_, page)| page);
-                    add(id, value["title"].as_str(), url);
+                    add(id, value["title"].as_str(), url, true);
                     at += json.byte_offset();
                     continue;
                 }
@@ -204,7 +215,7 @@ fn named(text: &str, mentions: &[String]) -> Vec<Option<Named>> {
                 .find(|c: char| c.is_whitespace() || c.is_control() || "\"'`<>()[]{}".contains(c))
                 .unwrap_or(rest.len());
             if let Some((id, page)) = linked(rest[..end].trim_end_matches(['.', ',', ';', ':'])) {
-                add(id, None, Some(page));
+                add(id, None, Some(page), false);
             }
             at += end;
             continue;
@@ -212,7 +223,7 @@ fn named(text: &str, mentions: &[String]) -> Vec<Option<Named>> {
             .strip_prefix("Session ID:")
             .and_then(|r| id_at(r.trim_start()))
         {
-            add(id, None, None);
+            add(id, None, None, true);
         }
         at += 1;
     }
@@ -354,11 +365,12 @@ mod tests {
     const S1: &str = "session_lorem1";
     const PAGE1: &str = "https://claude.ai/code/session_lorem1";
 
-    fn one(title: Option<&str>, url: Option<&str>) -> Vec<Option<Named>> {
+    fn one(title: Option<&str>, url: Option<&str>, answered: bool) -> Vec<Option<Named>> {
         vec![Some(Named {
             session_id: S1.into(),
             title: title.map(Into::into),
             url: url.map(Into::into),
+            answered,
         })]
     }
 
@@ -392,7 +404,8 @@ mod tests {
                 None,
             ),
         ] {
-            assert_eq!(named(text, &[]), one(title, url), "{text}");
+            let answered = !text.starts_with("Lorem (");
+            assert_eq!(named(text, &[]), one(title, url, answered), "{text}");
         }
     }
 
