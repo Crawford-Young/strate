@@ -34,6 +34,7 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 use crate::discovery::Graph;
+use crate::health::CostsBehind;
 use crate::hooks::Hook;
 use crate::registry::RegistryEvent;
 use crate::tail::{Batch, Checkpoint, FileIdentity, Offsets};
@@ -262,6 +263,26 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn set_retry_after(&mut self, first: Duration) {
         self.retries = RefCell::new(account::Retries::new(first));
+    }
+
+    /// The sessions whose rollup is failing (#273).
+    pub(crate) fn costs_behind(&self) -> Option<CostsBehind> {
+        self.retries.borrow().behind()
+    }
+
+    /// When the first of them is due again.
+    pub(crate) fn next_retry(&self) -> Option<Instant> {
+        self.retries.borrow().next()
+    }
+
+    /// Runs `pragma` on the writer's connection, for a test to make the
+    /// store take no writes: `query_only` (read-only), `max_page_count` (full).
+    #[cfg(test)]
+    pub(crate) fn pragma(&self, pragma: &str, value: i64) {
+        self.conn
+            .pragma_update_and_check(None, pragma, value, |_| Ok(()))
+            .or_else(|_| self.conn.pragma_update(None, pragma, value))
+            .expect("pragma");
     }
 
     /// Stores a discovery graph's sessions, agents and edges in one

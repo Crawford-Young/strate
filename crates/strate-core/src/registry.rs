@@ -273,6 +273,16 @@ fn now_ms() -> i64 {
 
 struct Stopped;
 
+/// What is wrong with an answer, without serde's own words: they can quote
+/// the names and folders it holds.
+fn not_a_list(e: &serde_json::Error) -> String {
+    format!(
+        "its answer is not the list expected (line {}, column {})",
+        e.line(),
+        e.column()
+    )
+}
+
 /// Runs until stopped or the consumer hangs up.
 fn poll_loop(
     mut runner: Runner,
@@ -292,10 +302,14 @@ fn poll_loop(
         let at_ms = now_ms();
         let polled = runner()
             .map_err(|e| e.to_string())
-            .and_then(|bytes| parse_snapshot(&bytes).map_err(|e| e.to_string()));
+            .and_then(|bytes| parse_snapshot(&bytes).map_err(|e| not_a_list(&e)));
         let events = match polled {
             Ok(entries) => listing.good_poll(entries, at_ms),
-            Err(message) => vec![RegistryEvent::Error { message, at_ms }],
+            Err(message) => {
+                // So the next good poll is told even with nothing new (#273).
+                listing.trailing = listing.trailing.max(1);
+                vec![RegistryEvent::Error { message, at_ms }]
+            }
         };
         for event in events {
             if send(event).is_err() {
@@ -312,7 +326,8 @@ fn poll_loop(
 /// How many good polls after one that sent something also end with
 /// [`RegistryEvent::Polled`]. What ended can have run until that poll's
 /// listing, after its start: the first of these vouches for that start, the
-/// second for a time past the listing.
+/// second for a time past the listing. The first good poll after a failed one
+/// ends with it too, so the engine hears the failure is over (#273).
 const TRAILING_POLLS: u8 = 2;
 
 /// The entries listed by key, as the good polls so far tell them.

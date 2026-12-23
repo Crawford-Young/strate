@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use super::{Result, model, transcript};
 use crate::cost::{self, SYNTHETIC, Usage, truthy};
+use crate::health::CostsBehind;
 use crate::time::{self, Cat, IDLE_GAP_MS, Record, Split, Timed};
 
 /// The accounting columns of one event (see `0003_cost_time.sql`,
@@ -255,6 +256,8 @@ pub(super) fn roll_up_stale(
 ) -> Result<(usize, bool)> {
     let started = Instant::now();
     let ids = stale(conn)?;
+    // One no longer stale has nothing left to retry.
+    retries.failing.retain(|id, _| ids.contains(id));
     let due: Vec<&str> = ids
         .iter()
         .map(String::as_str)
@@ -300,6 +303,7 @@ pub(super) fn rollup<'a>(
             }
             Err(e) => {
                 let starts = retries.failed(id, now);
+                retries.error = e.to_string();
                 // A failure that rolled back the whole transaction took the
                 // savepoint with it; its "no such savepoint" would hide `e`.
                 if conn.execute_batch("ROLLBACK TO rollup").is_err() {
@@ -340,6 +344,8 @@ const RETRY_CAP: Duration = Duration::from_secs(300);
 pub(super) struct Retries {
     first: Duration,
     failing: HashMap<String, Retry>,
+    /// The latest failure's error.
+    error: String,
     /// Where a failure is logged: stderr outside tests.
     log: fn(&str),
 }
@@ -366,6 +372,7 @@ impl Retries {
         Self {
             first,
             failing: HashMap::new(),
+            error: String::new(),
             log: |line| eprintln!("{line}"),
         }
     }
@@ -418,6 +425,19 @@ impl Retries {
         }
         retry.at = Some(now + retry.after);
         starts
+    }
+
+    /// How many sessions are failing, and the latest error; `None` with none.
+    pub(super) fn behind(&self) -> Option<CostsBehind> {
+        (!self.failing.is_empty()).then(|| CostsBehind {
+            sessions: self.failing.len(),
+            error: self.error.clone(),
+        })
+    }
+
+    /// When the first backoff runs out.
+    pub(super) fn next(&self) -> Option<Instant> {
+        self.failing.values().filter_map(|r| r.at).min()
     }
 
     pub(super) fn succeeded(&mut self, id: &str) {

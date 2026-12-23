@@ -11,19 +11,20 @@
 //! the thread, which also does what an upgrade or an exit mid catch-up left
 //! the store owing (#228).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cloud::{self, Roster, Source};
 use crate::discovery::{Graph, Link, Scanner};
 use crate::github::{self, Fetched, Target};
+use crate::health::{Cause, Health, Part, WriteError};
 use crate::history::History;
 use crate::hooks::{Hook, HookOptions, HookReceiver};
 use crate::registry::{PollOptions, RegistryEvent, RegistryPoller, Runner};
@@ -50,6 +51,8 @@ const HOLD_CAP: Duration = Duration::from_secs(2);
 /// with each failure in a row, up to [`INSERT_RETRY_MAX`] (#192).
 const INSERT_RETRY: Duration = Duration::from_secs(1);
 const INSERT_RETRY_MAX: Duration = Duration::from_secs(30);
+/// The most writes kept while the store takes none; past it the oldest goes.
+const OWED_MAX: usize = 10_000;
 
 /// How long a batch's insert may keep failing before the batch is dropped,
 /// so one the store never takes cannot stall ingest for good (#192).
@@ -165,6 +168,7 @@ pub enum Status {
 pub struct Progress {
     live: AtomicBool,
     bytes_read: AtomicU64,
+    health: Mutex<Health>,
 }
 
 impl Progress {
@@ -184,6 +188,15 @@ impl Progress {
     /// Transcript bytes this run's tailer has read.
     pub fn bytes_read(&self) -> u64 {
         self.bytes_read.load(Ordering::Relaxed)
+    }
+
+    /// What the engine can't read or write right now. A change to it is
+    /// notified as one to the store is.
+    pub fn health(&self) -> Health {
+        self.health
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -319,6 +332,10 @@ impl Engine {
             pending: false,
             waiters: Vec::new(),
             registry_error: None,
+            owed: VecDeque::new(),
+            again: None,
+            writes: BTreeMap::new(),
+            listed: false,
             cloud_source,
             cloud_error: None,
             on_change,
@@ -668,6 +685,38 @@ enum Settling {
     Failed,
 }
 
+/// A write the store refused as a whole ([`crate::health::Cause::blocks`]).
+enum Write {
+    Registry(Vec<RegistryEvent>),
+    Hook(Hook),
+    GitHub(Vec<Fetched>, i64),
+    Cloud(Result<Roster, String>, i64),
+    Links(Graph),
+}
+
+impl Write {
+    fn part(&self) -> Part {
+        match self {
+            Self::Registry(_) => Part::Registry,
+            Self::Hook(_) => Part::Hooks,
+            Self::GitHub(..) => Part::GitHub,
+            Self::Cloud(..) => Part::Cloud,
+            Self::Links(_) => Part::Links,
+        }
+    }
+
+    /// Whether a later one of its part holds all it does.
+    fn superseded(&self) -> bool {
+        matches!(self, Self::Cloud(..) | Self::Links(_))
+    }
+}
+
+/// When what the store refused is tried again.
+struct Again {
+    after: Duration,
+    at: Instant,
+}
+
 struct Ingest<F> {
     root: PathBuf,
     /// `Config::history_since`, shared with the tailer.
@@ -699,6 +748,14 @@ struct Ingest<F> {
     /// once, and the poll that recovers logs once (edge-deck#16).
     registry_error: Option<String>,
     /// The cloud roster's source; `None` with cloud off.
+    /// The writes the store refused, in order; a later one waits behind them.
+    owed: VecDeque<Write>,
+    /// Set while a write is owed or the last roll-up failed.
+    again: Option<Again>,
+    /// What could not be stored ([`Health::writes`]).
+    writes: BTreeMap<Part, WriteError>,
+    /// This run stored a listing.
+    listed: bool,
     cloud_source: Option<Source>,
     /// The last cloud read error logged, as `registry_error`.
     cloud_error: Option<String>,
@@ -732,6 +789,7 @@ impl<F: FnMut()> Ingest<F> {
                 self.discovery.wait(now),
                 cap,
                 retry,
+                self.again_wait(now),
                 settling.then_some(Duration::ZERO),
             ]
             .into_iter()
@@ -757,6 +815,7 @@ impl<F: FnMut()> Ingest<F> {
                     }
                     Err(_) => {
                         registry = never();
+                        self.registry_error = Some("strate's poll of it stopped".into());
                         if let Some(history) = &self.history {
                             history.registry_answered();
                         }
@@ -795,6 +854,9 @@ impl<F: FnMut()> Ingest<F> {
             if self.unstored.as_ref().is_some_and(|u| now >= u.at) {
                 self.retry_insert(now, !batches.is_empty());
             }
+            if self.again_wait(now) == Some(Duration::ZERO) {
+                self.try_again(now);
+            }
             if settling {
                 self.settle();
             }
@@ -802,6 +864,7 @@ impl<F: FnMut()> Ingest<F> {
                 self.discover(now);
             }
             self.lift_hold(Instant::now());
+            self.publish();
             if self.notify.take(Instant::now()) {
                 (self.on_change)();
             }
@@ -834,6 +897,7 @@ impl<F: FnMut()> Ingest<F> {
                 "strate: ingest of {} failed, retrying: {e}",
                 batch.path.display()
             );
+            self.refused(Part::Transcripts, &e);
             let now = Instant::now();
             self.unstored = Some(Unstored {
                 batch: batch.clone(),
@@ -861,11 +925,13 @@ impl<F: FnMut()> Ingest<F> {
             }
             Ok(false) => {
                 self.settling = Settling::Idle;
+                self.writes.remove(&Part::Costs);
                 self.notify.held = None;
             }
             Err(e) => {
                 eprintln!("strate: rollup failed: {e}");
                 self.settling = Settling::Failed;
+                self.costs_refused(&e);
                 self.hold();
             }
         }
@@ -890,12 +956,20 @@ impl<F: FnMut()> Ingest<F> {
         match self.store.ingest_deferred(&unstored.batch) {
             Ok(()) => {
                 eprintln!("strate: ingest of {path} recovered");
+                if let Some(again) = &mut self.again {
+                    again.at = now;
+                }
                 self.stored(more);
             }
-            Err(e) if now >= unstored.since + INSERT_GIVE_UP => {
+            Err(e) if !Cause::of(&e).blocks() && now >= unstored.since + INSERT_GIVE_UP => {
                 eprintln!("strate: ingest of {path} gave up, dropping a batch: {e}");
+                self.refused(Part::Transcripts, &e);
             }
-            Err(_) => {
+            Err(e) => {
+                if Cause::of(&e).blocks() {
+                    unstored.since = now; // Not the batch's own failure.
+                }
+                self.refused(Part::Transcripts, &e);
                 unstored.after = (unstored.after * 2).min(INSERT_RETRY_MAX);
                 unstored.at = now + unstored.after;
                 self.unstored = Some(unstored);
@@ -907,6 +981,7 @@ impl<F: FnMut()> Ingest<F> {
     /// change and, once live, rolls up or holds the signal ([`Self::batch`]).
     fn stored(&mut self, more: bool) {
         self.notify.mark();
+        self.writes.remove(&Part::Transcripts);
         let live = self.progress.live.load(Ordering::Acquire);
         if live && more {
             self.hold();
@@ -955,10 +1030,147 @@ impl<F: FnMut()> Ingest<F> {
         if self.settling != Settling::Idle {
             return self.settle();
         }
-        self.store
-            .roll_up()
-            .inspect_err(|e| eprintln!("strate: rollup failed: {e}"))
-            .is_ok()
+        match self.store.roll_up() {
+            Ok(_) => {
+                self.writes.remove(&Part::Costs);
+                true
+            }
+            Err(e) => {
+                eprintln!("strate: rollup failed: {e}");
+                self.costs_refused(&e);
+                false
+            }
+        }
+    }
+
+    /// `part` could not be stored, until its next good write.
+    fn refused(&mut self, part: Part, e: &rusqlite::Error) {
+        self.writes.insert(part, e.into());
+    }
+
+    /// The roll-up as a whole failed: tried again on the clock, so its
+    /// trouble ends without waiting for a batch.
+    fn costs_refused(&mut self, e: &rusqlite::Error) {
+        self.refused(Part::Costs, e);
+        self.wait_again();
+    }
+
+    fn wait_again(&mut self) {
+        self.again.get_or_insert_with(|| Again {
+            after: INSERT_RETRY,
+            at: Instant::now() + INSERT_RETRY,
+        });
+    }
+
+    /// How long until the owed writes or a failing session's rollup are due.
+    fn again_wait(&self, now: Instant) -> Option<Duration> {
+        let at = match &self.again {
+            Some(again) => Some(again.at),
+            None if self.settling == Settling::Running => None,
+            None => self.store.next_retry(),
+        };
+        at.map(|at| at.saturating_duration_since(now))
+    }
+
+    /// Stores what is owed, in order, then rolls up what is stale. What is
+    /// still refused waits twice as long.
+    fn try_again(&mut self, now: Instant) {
+        let before = self.again.take();
+        while let Some(write) = self.owed.pop_front() {
+            if let Some(refused) = self.store_now(write) {
+                self.owed.push_front(refused);
+                break;
+            }
+        }
+        if self.owed.is_empty() {
+            self.roll_up();
+        }
+        if self.owed.is_empty() && !self.writes.contains_key(&Part::Costs) {
+            self.again = None;
+            if let Some(unstored) = &mut self.unstored
+                && before.is_some()
+            {
+                unstored.at = unstored.at.min(now);
+            }
+            return;
+        }
+        let after = before.map_or(INSERT_RETRY, |b| (b.after * 2).min(INSERT_RETRY_MAX));
+        self.again = Some(Again {
+            after,
+            at: Instant::now() + after,
+        });
+    }
+
+    /// Stores `write`, or keeps it behind what the store refused before it.
+    fn write(&mut self, write: Write) {
+        let refused = if self.owed.is_empty() {
+            self.store_now(write)
+        } else {
+            Some(write)
+        };
+        let Some(write) = refused else {
+            return;
+        };
+        if write.superseded() {
+            self.owed.retain(|owed| owed.part() != write.part());
+        }
+        if self.owed.len() == OWED_MAX {
+            self.owed.pop_front();
+        }
+        self.owed.push_back(write);
+        self.wait_again();
+    }
+
+    /// Stores `write` now; gives it back when the store takes no write. One
+    /// refused for what is in it is logged and dropped.
+    fn store_now(&mut self, write: Write) -> Option<Write> {
+        let part = write.part();
+        let stored = match &write {
+            Write::Registry(events) => self.store.apply_registry(events),
+            Write::Hook(hook) => self.store.apply_hook(hook),
+            Write::GitHub(fetched, at) => github::store_fetched(&mut self.store, fetched, *at),
+            Write::Cloud(read, at) => match &self.cloud_source {
+                Some(source) => cloud::store_fetched(&mut self.store, source, read, *at),
+                None => Ok(()),
+            },
+            Write::Links(graph) => self.store.ingest_graph(graph),
+        };
+        match stored {
+            Ok(()) => {
+                self.listed |= part == Part::Registry;
+                self.writes.remove(&part);
+                self.notify.mark();
+                None
+            }
+            Err(e) => {
+                let first = !self.writes.contains_key(&part);
+                self.refused(part, &e);
+                let blocked = Cause::of(&e).blocks();
+                if first || !blocked {
+                    eprintln!("strate: storing {part:?} failed: {e}");
+                }
+                blocked.then_some(write)
+            }
+        }
+    }
+
+    /// Tells the host what stands, signalling a change to it.
+    fn publish(&mut self) {
+        let health = Health {
+            registry_error: self.registry_error.clone(),
+            listed: self.listed,
+            writes: self.writes.clone(),
+            costs_behind: self.store.costs_behind(),
+        };
+        let mut told = self
+            .progress
+            .health
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *told != health {
+            *told = health;
+            self.notify.mark();
+        }
     }
 
     fn registry(&mut self, events: &[RegistryEvent]) {
@@ -972,10 +1184,7 @@ impl<F: FnMut()> Ingest<F> {
         if !changes {
             return;
         }
-        match self.store.apply_registry(events) {
-            Ok(()) => self.notify.mark(),
-            Err(e) => eprintln!("strate: registry update failed: {e}"),
-        }
+        self.write(Write::Registry(events.to_vec()));
     }
 
     /// Has the history bound keep each session these events list as not
@@ -1006,10 +1215,7 @@ impl<F: FnMut()> Ingest<F> {
     }
 
     fn hook(&mut self, hook: &Hook) {
-        match self.store.apply_hook(hook) {
-            Ok(()) => self.notify.mark(),
-            Err(e) => eprintln!("strate: hook update failed: {e}"),
-        }
+        self.write(Write::Hook(hook.clone()));
     }
 
     /// Hands the fetch thread the repos of the stored windows, unless
@@ -1048,10 +1254,7 @@ impl<F: FnMut()> Ingest<F> {
     /// then runs the one requested meanwhile, or tells the waiters.
     fn fetched(&mut self, fetched: &[Fetched]) {
         self.fetching = false;
-        match github::store_fetched(&mut self.store, fetched, now_ms()) {
-            Ok(()) => self.notify.mark(),
-            Err(e) => eprintln!("strate: storing GitHub failed: {e}"),
-        }
+        self.write(Write::GitHub(fetched.to_vec(), now_ms()));
         if std::mem::take(&mut self.pending) {
             self.refresh();
         } else {
@@ -1065,12 +1268,8 @@ impl<F: FnMut()> Ingest<F> {
         if let Some(line) = cloud_error_line(&mut self.cloud_error, read) {
             eprintln!("{line}");
         }
-        let Some(source) = &self.cloud_source else {
-            return;
-        };
-        match cloud::store_fetched(&mut self.store, source, read, now_ms()) {
-            Ok(()) => self.notify.mark(),
-            Err(e) => eprintln!("strate: storing the cloud roster failed: {e}"),
+        if self.cloud_source.is_some() {
+            self.write(Write::Cloud(read.clone(), now_ms()));
         }
     }
 
@@ -1140,10 +1339,7 @@ impl<F: FnMut()> Ingest<F> {
         if graph.sessions.is_empty() && graph.subagents.is_empty() && graph.teams.is_empty() {
             return; // Nothing to store, so no change to signal.
         }
-        match self.store.ingest_graph(&graph) {
-            Ok(()) => self.notify.mark(),
-            Err(e) => eprintln!("strate: storing discovery failed: {e}"),
-        }
+        self.write(Write::Links(graph));
     }
 }
 
@@ -1311,6 +1507,10 @@ mod tests {
             pending: false,
             waiters: Vec::new(),
             registry_error: None,
+            owed: VecDeque::new(),
+            again: None,
+            writes: BTreeMap::new(),
+            listed: false,
             cloud_source: None,
             cloud_error: None,
             on_change,
@@ -2435,5 +2635,112 @@ mod tests {
             discovery.wait(t0 + Duration::from_millis(500)),
             Some(Duration::from_millis(1500))
         );
+    }
+
+    /// Runs the real loop over one stored session and hands `check` its
+    /// progress and home.
+    fn with_live_s1(name: &'static str, prepare: impl Fn(&Path), check: impl Fn(&Progress, &Path)) {
+        let mut ingest = ingest(name, None);
+        ingest.store.set_retry_after(Duration::from_millis(50));
+        let root = ingest.root.clone();
+        ingest.batch(&caught_up(&root), false);
+        prepare(&root);
+        let progress = ingest.progress.clone();
+        let (feed, batches) = unbounded();
+        feed.send(s1_batch(&root, 0, "00:00")).expect("queued");
+        let (stop, worker) = run_loop(ingest, &root, batches);
+        check(&progress, &root);
+        drop(stop);
+        worker.join().expect("loop");
+    }
+
+    #[track_caller]
+    fn until(progress: &Progress, what: &str, holds: impl Fn(&Health) -> bool) {
+        let started = Instant::now();
+        while !holds(&progress.health()) {
+            let waited = started.elapsed();
+            assert!(waited < Duration::from_secs(20), "never: {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// One session's failed cost update is said, and ends by itself: no
+    /// batch wakes the loop for its retry (#273).
+    #[test]
+    fn a_sessions_failed_cost_update_is_said_until_its_retry_is_good() {
+        with_live_s1("costs-said", fail_s1_rollups, |progress, root| {
+            until(progress, "behind", |h| {
+                h.costs_behind.as_ref().is_some_and(|c| c.sessions == 1)
+            });
+            heal_s1_rollups(root);
+            until(progress, "caught up", |h| *h == Health::default());
+        });
+    }
+
+    /// A roll-up that failed as a whole is retried without a batch too.
+    #[test]
+    fn a_failed_roll_up_is_said_until_a_good_one() {
+        let fail = |root: &Path| fail_s1_rollups_with(root, "ROLLBACK");
+        with_live_s1("rollup-said", fail, |progress, root| {
+            until(progress, "failed", |h| h.writes.contains_key(&Part::Costs));
+            heal_s1_rollups(root);
+            until(progress, "good", |h| *h == Health::default());
+        });
+    }
+
+    /// While the store takes no write, each kind is kept in order, the
+    /// latest roster or graph only; the first good try stores them all.
+    #[test]
+    fn a_read_only_store_owes_its_writes_until_it_takes_them() {
+        let mut ingest = ingest("owed", None);
+        let root = ingest.root.clone();
+        ingest.batch(&caught_up(&root), false);
+        ingest.store.pragma("query_only", 1);
+        ingest.registry(&[appeared()]);
+        for _ in 0..2 {
+            ingest.write(Write::Links(Graph::default()));
+        }
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+        ingest.publish();
+        let writes = ingest.progress.health().writes;
+        for part in [Part::Registry, Part::Transcripts] {
+            assert_eq!(writes[&part].cause, Cause::ReadOnly, "{part:?}");
+        }
+        assert_eq!(ingest.owed.len(), 2, "one graph");
+        assert!(!ingest.progress.health().listed);
+
+        let now = Instant::now();
+        ingest.try_again(now);
+        let again = ingest.again.as_ref().expect("still owed");
+        assert_eq!(again.after, INSERT_RETRY * 2, "backs off");
+        // Not the batch's fault, however long it lasts.
+        ingest.retry_insert(now + INSERT_GIVE_UP * 2, false);
+        assert!(ingest.unstored.is_some(), "never dropped for it");
+
+        ingest.store.pragma("query_only", 0);
+        ingest.try_again(now);
+        assert!(ingest.owed.is_empty() && ingest.again.is_none());
+        let due = ingest.unstored.as_ref().expect("kept").at;
+        assert!(due <= now, "the batch is due with them");
+        ingest.retry_insert(now, false);
+        ingest.publish();
+        let health = ingest.progress.health();
+        assert!(health.writes.is_empty(), "{health:?}");
+        assert!(health.listed);
+        assert!(ingest.notify.take(Instant::now()), "signalled");
+    }
+
+    #[test]
+    fn a_full_store_is_said_as_full() {
+        let mut ingest = ingest("full", None);
+        let root = ingest.root.clone();
+        ingest.store.pragma("max_page_count", 1);
+        let mut from = 0;
+        while ingest.unstored.is_none() {
+            assert!(from < 5_000, "never full");
+            ingest.batch(&s1_batch(&root, from, "00:00"), false);
+            from += 1;
+        }
+        assert_eq!(ingest.writes[&Part::Transcripts].cause, Cause::Full);
     }
 }
