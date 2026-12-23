@@ -260,8 +260,10 @@ pub(super) fn hook(conn: &Connection, hook: &Hook) -> Result<()> {
 /// is no name. The views match an idle notice to every teammate of its name,
 /// where each one's own last record decides whether it rests; a hook marks
 /// one row, so of several it takes the one with the newest user or assistant
-/// record (then the newest row). A teammate not ingested yet is not found;
-/// the idle notice in its lead's transcript covers that turn end (#83).
+/// record (then the newest row). A teammate not ingested yet is not found:
+/// it then rests by the idle notice in its lead's transcript (#83). So does
+/// one whose hook carries its own session id; the docs do not say whose id a
+/// name-only hook carries.
 fn teammate_named(conn: &Connection, session_id: &str, name: Option<&str>) -> Result<Option<i64>> {
     let Some(name) = name.filter(|n| !n.is_empty()) else {
         return Ok(None);

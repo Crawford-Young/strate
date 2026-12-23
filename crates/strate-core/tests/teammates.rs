@@ -406,13 +406,15 @@ fn a_name_only_idle_hook_marks_the_named_teammate_not_the_orchestrator() {
 fn a_name_only_idle_hook_that_names_no_teammate_writes_nothing() {
     let t = Temp::new("teams-name-drop");
     let (mut store, db) = build(&t, unnoticed());
-    // A plain subagent of the lead with a name, a teammate of another
-    // session, and an open wait on the lead's orchestrator.
+    // A plain subagent of the lead with a name, a teammate stored with an
+    // empty one, a teammate of another session, and an open wait on the
+    // lead's orchestrator.
     Connection::open(t.db())
         .expect("writer")
         .execute_batch(&format!(
             "INSERT INTO agents (session_id, agent_id, kind, name)
-                 VALUES ('{TL}', 'sub1', 'subagent', 'sit-sub');
+                 VALUES ('{TL}', 'sub1', 'subagent', 'sit-sub'),
+                     ('{TL}', 'm0', 'teammate', '');
              INSERT INTO sessions (session_id) VALUES ('s-other');
              INSERT INTO agents (session_id, agent_id, kind, name)
                  VALUES ('s-other', 'm9', 'teammate', 'elit-mate');"
@@ -491,6 +493,22 @@ fn a_shared_name_marks_the_teammate_with_the_newest_record() {
             [agent_id(2), agent_id(3)],
         )
         .expect("renamed");
+    // Neither newer bookkeeping on dolor-mate nor a teammate with no record
+    // of its own, the newest row, counts.
+    writer
+        .execute(
+            "INSERT INTO events (session_id, agent_id, type, timestamp, file, byte_offset, raw)
+             VALUES (?1, ?2, 'system', '2026-10-09T10:09:00.000Z', 'synthetic', 0, '{}')",
+            [TL, &agent_id(3)],
+        )
+        .expect("bookkeeping");
+    writer
+        .execute(
+            "INSERT INTO agents (session_id, agent_id, kind, name)
+             VALUES (?1, 'm8', 'teammate', 'sit-mate')",
+            [TL],
+        )
+        .expect("silent");
     let older: bool = db
         .query_row(
             "SELECT (SELECT id FROM agents WHERE agent_id = ?1)
@@ -505,4 +523,5 @@ fn a_shared_name_marks_the_teammate_with_the_newest_record() {
         .expect("idle");
     assert_eq!(hook_state(&db, Some(&agent_id(2))).as_deref(), Some("idle"));
     assert_eq!(hook_state(&db, Some(&agent_id(3))), None);
+    assert_eq!(hook_state(&db, Some("m8")), None);
 }
