@@ -205,6 +205,21 @@ pub(super) fn touched(
 /// its rollup: `rollup_stale:<session_id>` (#114).
 const STALE: &str = "rollup_stale:";
 
+/// The meta key marking `session_id` stale.
+pub(super) fn stale_key(session_id: &str) -> String {
+    format!("{STALE}{session_id}")
+}
+
+/// Whether any session is stale: some rollup is behind its stored events.
+pub(super) fn any_stale(conn: &Connection) -> Result<bool> {
+    // Every key with the prefix: `;` follows `:`. A range uses meta's key.
+    conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM meta
+             WHERE key >= 'rollup_stale:' AND key < 'rollup_stale;')",
+    )?
+    .query_row([], |r| r.get(0))
+}
+
 /// Marks the given sessions stale, for [`roll_up_stale`]: a catch-up
 /// batch leaves its rollups to the end of the burst. The mark commits with
 /// the batch, so one left by an exit is rolled up on the next open.
@@ -212,7 +227,7 @@ pub(super) fn defer<'a>(conn: &Connection, ids: impl IntoIterator<Item = &'a str
     let mut stmt =
         conn.prepare_cached("INSERT OR IGNORE INTO meta (key, value) VALUES (?1, '')")?;
     for id in ids {
-        stmt.execute([format!("{STALE}{id}")])?;
+        stmt.execute([stale_key(id)])?;
     }
     Ok(())
 }
@@ -270,7 +285,7 @@ pub(super) fn rollup<'a>(
         conn.execute_batch("SAVEPOINT rollup")?;
         let recomputed = session(conn, id, &tz).and_then(|()| {
             conn.prepare_cached("DELETE FROM meta WHERE key = ?1")?
-                .execute([format!("{STALE}{id}")])
+                .execute([stale_key(id)])
                 .map(drop)
         });
         match recomputed {
