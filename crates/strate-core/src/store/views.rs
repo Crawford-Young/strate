@@ -65,6 +65,8 @@
 //! console open on an earlier link follows the chain to the one drawn
 //! after a `/clear` (#133).
 
+mod search;
+
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension};
@@ -87,6 +89,7 @@ pub use super::transcript::{
 };
 use crate::charge::Charge;
 use crate::time::parse_timestamp;
+pub use search::{SearchResult, search};
 
 /// An agent's state, as the canvas and tabs show it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
