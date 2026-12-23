@@ -119,9 +119,9 @@ impl Config {
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     /// The initial scan is still running, or what it or an earlier run left
-    /// to do: after an upgrade that is a re-read of every stored event and
-    /// a rollup of every session (#228). Until it ends the views read each
-    /// session's last rollup.
+    /// to do: after an upgrade that is a re-read of every stored event, a
+    /// rebuild of the agent model and a rollup of every session (#228).
+    /// Until it ends the views read each session's last rollup.
     Indexing,
     /// Caught up and rolled up; changes arrive as they happen. The first
     /// discovery pass starts here, so its dispatch and teammate edges come
@@ -205,8 +205,8 @@ impl Engine {
     /// (#228): the thread does them once caught up, in slices, with registry
     /// polls and hooks stored between them, and [`Progress::status`] reads
     /// [`Status::Indexing`] until then. If they fail, that is logged, not
-    /// returned here. What it does wait for is the migrations and, when only
-    /// the agent model's version changed, that model's rebuild.
+    /// returned here. The rebuild a new agent-model version owes goes with
+    /// them, as one slice (#244). What it does wait for is the migrations.
     /// `on_change` runs on the engine thread after the store changed, at
     /// most once per `config.debounce`.
     pub fn start(config: Config, on_change: impl FnMut() + Send + 'static) -> io::Result<Self> {
@@ -786,8 +786,8 @@ impl<F: FnMut()> Ingest<F> {
     }
 
     /// Does one slice of what the store owes: the re-read of an older
-    /// build's store (#228), then what the catch-up or an earlier run left
-    /// stale. That is seconds of work on a large config dir, so registry
+    /// build's store (#228) or the rebuild of its model (#244), then what
+    /// the catch-up or an earlier run left stale. That is seconds of work on a large config dir, so registry
     /// polls and hooks land between the slices (#227). With none left, or on
     /// a failure, which holds the signal, the engine is live and the first
     /// discovery is due. Returns whether none is left.
@@ -1477,6 +1477,41 @@ mod tests {
         ingest.lift_hold(Instant::now() + HOLD_CAP);
         assert_eq!(rolled(), 1, "one slice");
         assert!(ingest.notify.take(Instant::now()), "the signal goes");
+    }
+
+    /// Settling that failed holds the signal until the last slice is done,
+    /// then lets it go without waiting for the cap; a live batch's rollup
+    /// that leaves work owed releases nothing. The first discovery is due
+    /// once, not again when that settling ends (#244).
+    #[test]
+    fn a_failed_settling_holds_the_signal_until_its_last_slice_and_discovers_once() {
+        let mut ingest = ingest("settle-holds", None);
+        ingest.slice = Duration::ZERO;
+        ingest.store.set_retry_after(Duration::ZERO);
+        let root = ingest.root.clone();
+        for sid in ["s1", "s2", "s3"] {
+            ingest.batch(&session_batch(&root, sid, 0, "00:00"), false);
+        }
+        fail_s1_rollups(&root);
+        assert!(!ingest.discovery.due, "not before it settles");
+        ingest.batch(&caught_up(&root), false);
+        assert_eq!(ingest.settling, Settling::Failed);
+        assert!(ingest.discovery.due, "live: the first pass is due");
+        ingest.discovery.due = false; // As the pass starting leaves it.
+        heal_s1_rollups(&root);
+
+        let now = Instant::now();
+        ingest.batch(&s1_batch(&root, 10, "00:30"), false);
+        assert_eq!(ingest.settling, Settling::Running, "s2 and s3 are left");
+        assert!(!ingest.notify.take(now), "held with two stale");
+        assert!(!ingest.settle(), "s3 is left");
+        assert!(!ingest.notify.take(now), "held with one stale");
+        assert!(ingest.settle(), "none is left");
+        assert!(
+            ingest.notify.take(now),
+            "the signal goes, no cap waited for"
+        );
+        assert!(!ingest.discovery.due, "no second first pass");
     }
 
     /// Runs `ingest`'s real loop on its own thread over `batches`, with no
