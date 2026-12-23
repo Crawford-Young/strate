@@ -54,6 +54,8 @@ describe('a full header', () => {
     )
     const strip = screen.getByRole('tablist', { name: 'Orchestrators' })
     expect(strip).toHaveClass('min-w-0', 'overflow-x-auto')
+    // The four scroll-shadow layers (#274): two covers, two shadows. happy-dom drops the gradients.
+    expect(strip.style.backgroundSize).toBe('40px 100%, 40px 100%, 16px 100%, 16px 100%')
     const chip = screen.getByRole('button', { name: /3 need you/ })
     expect(chip).toHaveClass('whitespace-nowrap')
     expect(chip.parentElement).toHaveClass('flex-none')
