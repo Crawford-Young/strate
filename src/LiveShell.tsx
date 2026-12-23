@@ -259,8 +259,12 @@ export function LiveShell({ hidden, auditButtonRef, onOpenAudit }: LiveShellProp
                   labelledBy={HEADING_ID}
                 />
               ) : viewed < 0 ? (
-                // A cloud id names no agent row: there is no transcript to read.
-                <IconEmptyState icon={CloudOff} message="This cloud session left the roster." />
+                // A cloud id names no agent row: there is no transcript to read. It left the
+                // roster, or its launch (#113) left the canvas.
+                <IconEmptyState
+                  icon={CloudOff}
+                  message="This cloud session is no longer shown here."
+                />
               ) : (
                 // Its own instance per agent, so each starts at its own newest entry; and gone
                 // while the console is closed, so a reopen reads afresh.

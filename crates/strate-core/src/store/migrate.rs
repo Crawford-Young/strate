@@ -31,6 +31,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     include_str!("0026_peer_messages.sql"),
     include_str!("0027_offset_check.sql"),
     include_str!("0028_agent_spans.sql"),
+    include_str!("0029_cloud_launches.sql"),
 ];
 
 /// Applies every migration past the db's `user_version`, each in its own

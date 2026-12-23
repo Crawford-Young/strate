@@ -1,11 +1,12 @@
-// The console body for a cloud session (#178): what the company's roster says of it, read-only.
+// The console body for a cloud session (#178): what the company's roster says of it, read-only. One
+// the roster doesn't list was launched by a local agent (#113): only its title and link are known.
 // A cloud session's transcript, cost and context stay on claude.ai, so they read as unknown, never
 // 0; its page opens in the browser, strate's only way to it (strate never controls an agent).
 import { Alert, AlertDescription, Badge, Button } from '@crawfordyoung/ui'
 import { ExternalLink } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 import { openCloudSession, type CloudAgent, type CloudRoster, type GraphAgent } from './api'
-import { CLOUD_STATUS_LABEL, clockTime, isStale, rosterAge } from './format'
+import { clockTime, cloudStatusLabel, isStale, rosterAge } from './format'
 import { useClock } from './hooks'
 
 interface CloudConsoleProps {
@@ -20,7 +21,8 @@ interface CloudConsoleProps {
 const UNKNOWN = <span className="italic text-muted-foreground">unknown</span>
 
 export function CloudConsole({ agent, cloud, roster, labelledBy }: CloudConsoleProps) {
-  const { url } = cloud
+  const { url, updatedAt } = cloud
+  const listed = cloud.status !== null
   const written = roster?.writtenAtMs ?? null
   // Ticks on the roster's own minute, so its age changes exactly when its number does.
   const now = useClock(written ?? 0)
@@ -31,16 +33,19 @@ export function CloudConsole({ agent, cloud, roster, labelledBy }: CloudConsoleP
   }
   const rows: [string, ReactNode][] = [
     ['Title', agent.name ?? <span className="italic text-muted-foreground">untitled</span>],
-    ['Status', CLOUD_STATUS_LABEL[cloud.status]],
+    ['Status', listed ? cloudStatusLabel(cloud.status) : UNKNOWN],
     ['Model', agent.model ?? UNKNOWN],
-    ['Tags', cloud.tags.length > 0 ? cloud.tags.join(', ') : 'none'],
-    [
+  ]
+  if (listed) rows.push(['Tags', cloud.tags.length > 0 ? cloud.tags.join(', ') : 'none'])
+  if (updatedAt !== null)
+    rows.push([
       'Updated',
-      <time dateTime={cloud.updatedAt} title={cloud.updatedAt} className="font-mono tabular-nums">
-        {clockTime(cloud.updatedAt)}
+      <time dateTime={updatedAt} title={updatedAt} className="font-mono tabular-nums">
+        {clockTime(updatedAt)}
       </time>,
-    ],
-    [
+    ])
+  if (listed)
+    rows.push([
       'Roster',
       written === null ? (
         'not read yet'
@@ -54,15 +59,16 @@ export function CloudConsole({ agent, cloud, roster, labelledBy }: CloudConsoleP
           )}
         </span>
       ),
-    ],
+    ])
+  rows.push(
     ['Cost', UNKNOWN],
     ['Context', UNKNOWN],
     [
       'Transcript',
       <span className="italic text-muted-foreground">unknown: it stays on claude.ai</span>,
     ],
-  ]
-  if (url === null) rows.push(['Link', 'none in the roster'])
+  )
+  if (url === null) rows.push(['Link', listed ? 'none in the roster' : 'none in the launch output'])
   return (
     // A stop of its own, so the keyboard can scroll it, as the transcript's is.
     <section
@@ -78,7 +84,12 @@ export function CloudConsole({ agent, cloud, roster, labelledBy }: CloudConsoleP
           </div>
         ))}
       </dl>
-      {roster?.error != null && (
+      {!listed && (
+        <p className="mt-3 text-xs text-muted-foreground">
+          Started by an agent on this tab; its state is only on claude.ai.
+        </p>
+      )}
+      {listed && roster?.error != null && (
         <Alert variant="warning" className="mt-3">
           <AlertDescription>Last roster read failed: {roster.error}</AlertDescription>
         </Alert>

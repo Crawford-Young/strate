@@ -139,6 +139,20 @@ const graph: LiveGraph = {
         updatedAt: '2026-10-12T10:00:00Z',
       },
     }),
+    agent({
+      id: -13,
+      parent: 9,
+      name: 'launched',
+      lane: 'cloud',
+      model: null,
+      state: 'idle',
+      cloud: {
+        status: null,
+        url: 'https://claude.ai/code/session_y',
+        tags: [],
+        updatedAt: null,
+      },
+    }),
   ],
   edges: [{ kind: 'dispatch', parent: 9, child: 11 }],
 }
@@ -297,6 +311,13 @@ describe('Console', () => {
     await showLive()
     const panel = await openNode(/remote/)
     within(panel).getByRole('button', { name: 'Open in claude.ai' })
+    expect(await violations(panel)).toEqual([])
+  })
+
+  it('has no violations on a cloud launch no roster lists', async () => {
+    await showLive()
+    const panel = await openNode(/launched/)
+    within(panel).getByText(/Started by an agent on this tab/)
     expect(await violations(panel)).toEqual([])
   })
 

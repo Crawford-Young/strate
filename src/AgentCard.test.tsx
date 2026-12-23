@@ -400,4 +400,25 @@ describe('AgentCard for a cloud session', () => {
       expect(screen.getByRole('button')).toHaveTextContent(words)
     }
   })
+
+  it('says a launch no roster lists has an unknown status and model, never idle or done', () => {
+    render(
+      <AgentCard
+        agent={cloudAgent({
+          model: null,
+          cloud: { status: null, url: null, tags: [], updatedAt: null },
+        })}
+        selected={false}
+      />,
+    )
+    const card = screen.getByRole('button', { name: /Lorem director/ })
+    expect(card).toHaveTextContent(/\$— unknown/)
+    expect(card).not.toHaveTextContent(/idle|done|needs you|no model/)
+    expect(card).not.toHaveClass('agent-card-glow')
+    expect(card.querySelector('[data-slot="dot"]')).not.toHaveClass('agent-dot-breathe')
+    const model = card.querySelector('[data-slot="model-chip"]') as HTMLElement
+    expect(model).toHaveTextContent('model unknown')
+    expect(model).toHaveClass('border-dashed')
+    expect(screen.queryByRole('meter')).not.toBeInTheDocument()
+  })
 })

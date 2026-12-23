@@ -290,7 +290,7 @@ fn a_store_from_before_the_spans_gets_them() {
     drop((store, db));
     let old = Connection::open(t.db()).expect("old");
     old.execute_batch(
-        "ALTER TABLE agents DROP COLUMN first_ms; ALTER TABLE agents DROP COLUMN last_ms;
+        "DROP TABLE cloud_launches; ALTER TABLE agents DROP COLUMN first_ms; ALTER TABLE agents DROP COLUMN last_ms;
          PRAGMA user_version = 27;",
     )
     .expect("a v27 store");

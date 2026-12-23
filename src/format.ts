@@ -55,6 +55,11 @@ export const CLOUD_STATUS_LABEL = {
   failed: 'failed',
 } as const satisfies Record<CloudStatus, string>
 
+/** A cloud status in words; null (a launch the roster doesn't list) is unknown, never idle. */
+export function cloudStatusLabel(status: CloudStatus | null): string {
+  return status === null ? 'unknown' : CLOUD_STATUS_LABEL[status]
+}
+
 /** How long ago the roster was written, in whole minutes; a clock behind the writer's reads as just now. */
 export function rosterAge(writtenAtMs: number, nowMs: number): string {
   const ms = nowMs - writtenAtMs
