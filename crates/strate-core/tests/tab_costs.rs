@@ -10,7 +10,7 @@ use rusqlite::Connection;
 use serde_json::json;
 use strate_core::discovery::discover;
 use strate_core::store::{Store, views};
-use strate_core::tail::{Batch, TailEvent};
+use strate_core::tail::{Batch, ResetReason, TailEvent};
 
 mod common;
 
@@ -177,4 +177,59 @@ fn a_tab_whose_rollup_is_owed_shows_its_newest_request() {
     assert_eq!((owed["a"], owed["b"]), (twice, (Some(one), Some(one))));
     store.roll_up().expect("roll up");
     assert_eq!(shown(&db), owed);
+}
+
+/// An unpriced request is a request: its tab reads as unpriced, not as a tab
+/// that has spent nothing.
+#[test]
+fn a_tab_with_only_unpriced_requests_counts_them_once_rolled_up() {
+    let t = Temp::new("tab-costs-unpriced");
+    let (mut store, db) = t.open();
+    let mut batch = request("a", 0);
+    if let TailEvent::Record { value, .. } = &mut batch.events[0] {
+        value["message"]["model"] = json!("lorem-1");
+    }
+    store.ingest_deferred(&batch).expect("a");
+    for what in ["stale", "rolled up"] {
+        let costs = check(&db, what);
+        assert_eq!(costs.into_values().collect::<Vec<_>>(), [(None, 1)]);
+        store.roll_up().expect("roll up");
+    }
+}
+
+/// Session a's copy of a request is the fuller one, so it is charged there.
+/// Once a's file is rewritten without it, b's copy is, though b's own file
+/// did not move. (A rewrite only removes records without a uuid.)
+#[test]
+fn a_request_lost_to_a_rewritten_file_is_charged_to_the_session_still_holding_it() {
+    let t = Temp::new("tab-costs-reset");
+    let (mut store, db) = t.open();
+    store.ingest(&request("a", 100)).expect("a's own");
+    let own = shown(&db)["a"].0;
+    let mut fuller = request("a", 0);
+    if let TailEvent::Record { value, .. } = &mut fuller.events[0] {
+        value.as_object_mut().expect("record").remove("uuid");
+        value["requestId"] = json!("b-r0");
+        value["message"]["usage"]["output_tokens"] = json!(200);
+    }
+    store.ingest(&fuller).expect("a");
+    store.ingest(&request("b", 0)).expect("b");
+    let before = shown(&db);
+    assert!(before["a"].0 > own, "{before:?}");
+    assert_eq!(before["b"], (None, None), "charged to a");
+
+    let path = fuller.path.clone();
+    let rewritten = Batch {
+        path: path.clone(),
+        events: vec![TailEvent::Reset {
+            path,
+            reason: ResetReason::Truncated,
+        }],
+        checkpoint: None,
+    };
+    store.ingest(&rewritten).expect("reset");
+    let after = shown(&db);
+    // Both requests now have the same usage.
+    assert_eq!((after["a"], after["b"]), ((own, own), (own, own)));
+    check(&db, "after the reset");
 }

@@ -1443,8 +1443,9 @@ mod tests {
     }
 
     /// While a session is stale `workstreams()` sums every request on each
-    /// call, so that cost lookup reads events from `events_requests` alone: one pass over the index,
-    /// one search per request for a fuller copy, and no row read (#79).
+    /// call, so that cost lookup reads events from `events_requests` alone:
+    /// one pass over the index, one search per request for a fuller copy,
+    /// and no row read (#79).
     #[test]
     fn a_tabs_cost_is_read_from_the_request_index() {
         let dir = crate::tail::test_dir("tab-costs-plan");
@@ -1465,6 +1466,20 @@ mod tests {
             ],
             "{plan:?}"
         );
+        drop(conn);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// With every rollup current, a poll's cost lookup is one pass over the
+    /// sessions and reads no event (#143).
+    #[test]
+    fn a_rolled_up_tabs_cost_is_read_from_the_sessions_alone() {
+        let dir = crate::tail::test_dir("tab-costs-rollup-plan");
+        let db = dir.join("strate.db");
+        drop(super::super::Store::open(&db).expect("open"));
+        let conn = super::super::Store::open_reader(&db).expect("reader");
+        let plan = super::super::query_plan(&conn, CHAIN_COSTS_SQL);
+        assert_eq!(plan, ["SCAN sessions", "USE TEMP B-TREE FOR GROUP BY"]);
         drop(conn);
         std::fs::remove_dir_all(dir).expect("cleanup");
     }

@@ -477,11 +477,12 @@ const ROLLUP_VERSION: &str = "6";
 /// with another price list, [`cost::PRICING_LOGIC_VERSION`] or
 /// [`ROLLUP_VERSION`] (or by none), in another zone than `zone` (an IANA
 /// name), or under another context-window table ([`cost::WINDOWS_JSON`]):
-/// the first three a re-read of every event ([`reread`]), which leaves every
-/// session stale, the others the stale marks alone. It does none of that
-/// work. The marks and meta commit together, so a stop at any point leaves
-/// the rest owed (#228). Returns whether a re-read is owed, from here or
-/// from an earlier run.
+/// the first three a re-read of every event ([`reread`]) and the stale
+/// marks, the others the stale marks alone. A re-read marks every session
+/// from its start, since each slice moves stored $ under the rollups
+/// (#143). It does none of that work. The marks and meta commit together,
+/// so a stop at any point leaves the rest owed (#228). Returns whether a
+/// re-read is owed, from here or from an earlier run.
 pub(super) fn owe(conn: &Connection, zone: &str) -> Result<bool> {
     let differs =
         |key, want: &str| -> Result<bool> { Ok(meta(conn, key)?.as_deref() != Some(want)) };
@@ -499,6 +500,10 @@ pub(super) fn owe(conn: &Connection, zone: &str) -> Result<bool> {
             // A new store: with nothing to read, the re-read ends here.
             reread(conn, Duration::ZERO)?;
         }
+    }
+    // Also one an earlier build began, which marked them only at its end.
+    if owed {
+        defer_all(conn)?;
     }
     // context_pct and the context peaks divide by the window table, so a new
     // table needs the rollups again but not a re-read of the events (#156).
