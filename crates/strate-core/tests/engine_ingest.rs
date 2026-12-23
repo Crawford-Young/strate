@@ -68,6 +68,7 @@ impl Temp {
             },
             hooks,
             cloud: None,
+            history_since: None,
             tail: TailOptions {
                 rescan_every: Duration::from_millis(100),
                 ..TailOptions::default()

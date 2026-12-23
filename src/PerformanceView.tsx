@@ -191,11 +191,17 @@ function OutcomeSection({ headline: h, outcome: o }: { headline: Headline; outco
   )
 }
 
-/** A whole percent as a small bar and its number. */
+/** A whole percent as a small bar and its number; over 100% the bar is full and the number true. */
 function Meter({ label, pct, text = `${pct}%` }: { label: string; pct: number; text?: string }) {
   return (
     <span className="inline-flex items-center gap-1.5">
-      <Progress aria-label={label} value={pct} size="sm" className="w-14" />
+      <Progress
+        aria-label={label}
+        aria-valuetext={text}
+        value={Math.min(pct, 100)}
+        size="sm"
+        className="w-14"
+      />
       {text}
     </span>
   )

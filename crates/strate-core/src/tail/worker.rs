@@ -12,10 +12,13 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher, WatcherKind};
 use super::reader::{Limits, Stopped, tail_file};
 use super::{Batch, Offsets, TailEvent};
 use crate::discovery::{is_transcript, parse_line, transcript_paths};
+use crate::history::History;
 use crate::time::parse_timestamp;
 
 pub(super) struct Worker {
     pub root: PathBuf,
+    /// `Some` reads only the transcripts it keeps.
+    pub history: Option<Arc<History>>,
     /// `root` with every symlink resolved, when that differs from `root`.
     /// macOS FSEvents reports resolved paths (`/private/var/...` for a root
     /// under `/var/...`), so an event path is mapped back under `root` before
@@ -44,7 +47,14 @@ impl Worker {
     }
 
     fn serve(&mut self) -> Result<(), Stopped> {
-        let paths = read_order(transcript_paths(&self.root), &self.offsets);
+        if let Some(history) = &self.history {
+            select! {
+                recv(self.stop) -> _ => return Err(Stopped),
+                recv(history.answered()) -> _ => {}
+                default(history.patience) => {}
+            }
+        }
+        let paths = read_order(self.keep(transcript_paths(&self.root)), &self.offsets);
         self.scan(paths)?;
         self.send(Batch {
             path: self.root.as_path().into(),
@@ -90,7 +100,7 @@ impl Worker {
                             Err(_) => lost = true,
                         }
                     }
-                    for path in dirty {
+                    for path in self.keep(dirty.into_iter().collect()) {
                         self.tail(&path)?;
                     }
                     if lost {
@@ -106,7 +116,23 @@ impl Worker {
     /// last pass. Directory listings and metadata only: an unchanged file is
     /// not opened, nor is one rewritten to the same size (see `tail_file`).
     fn rescan(&mut self) -> Result<(), Stopped> {
-        self.scan(transcript_paths(&self.root))
+        let mut paths = self.keep(transcript_paths(&self.root));
+        if self.history.is_some() {
+            // Sessions this rescan finds listed together are read as at the
+            // start. Ones a poll lists but two rescans pick up are not.
+            paths = read_order(paths, &self.offsets);
+        }
+        self.scan(paths)
+    }
+
+    /// `paths` less those the history bound leaves out. One it left out is
+    /// asked about again on every rescan, so a session resumed, or listed by
+    /// the registry, after the start is read from then on.
+    fn keep(&self, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+        match &self.history {
+            Some(history) => history.keep(paths),
+            None => paths,
+        }
     }
 
     /// Tails each of `paths`, in order, whose size moved since the last pass
@@ -210,9 +236,9 @@ fn transcripts_under(root: &Path, dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// The order of the first scan, which keeps a replayed uuid (a resume
-/// re-recording its original) with the original whatever the file names
-/// sort to, as claude-config's audit-lib does (3ee4b2e): the store keeps
+/// The order of the first scan, and of a bounded rescan, which keeps a
+/// replayed uuid (a resume re-recording its original) with the original
+/// whatever the file names sort to, as claude-config's audit-lib does (3ee4b2e): the store keeps
 /// the first copy it reads. Files already part-read come first, as listed:
 /// their earlier records are stored. Unread main transcripts follow, oldest
 /// first by the (earliest, latest) stamp they hold, then path; one with no
@@ -353,6 +379,7 @@ mod tests {
         let worker = Worker {
             real_root: fs::canonicalize(&root).ok().filter(|real| *real != root),
             root: root.clone(),
+            history: None,
             offsets: Offsets::new(),
             limits: Limits {
                 chunk_bytes: 64 * 1024,
