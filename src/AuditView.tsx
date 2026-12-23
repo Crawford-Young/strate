@@ -108,6 +108,8 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
   // What is on screen may not be this filter's: still being read, or its read failed.
   const outdated = main.pending || main.error !== null
   const perf = usePerformance(filter, !hidden, version)
+  // The performance figures alone are behind; while the rollup is too, main's mark covers them.
+  const perfBehind = perf.pending && !main.pending
   const chart = useMemo(
     () => main.audit && dailyChart(main.audit, controls.measure, days.from, days.to),
     [main.audit, controls.measure, days.from, days.to],
@@ -236,7 +238,12 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
                     className="space-y-3"
                   >
                     {perf.performance && (
-                      <KpiTiles headline={main.audit.headline} outcome={perf.performance.outcome} />
+                      <div aria-busy={perfBehind} className="space-y-3 aria-busy:opacity-70">
+                        <KpiTiles
+                          headline={main.audit.headline}
+                          outcome={perf.performance.outcome}
+                        />
+                      </div>
                     )}
                     {chart && (
                       <section aria-label="Per day" className="space-y-2">
@@ -274,7 +281,8 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
                     value="performance"
                     forceMount
                     hidden={tab !== 'performance'}
-                    className="space-y-4"
+                    aria-busy={perfBehind}
+                    className="space-y-4 aria-busy:opacity-70"
                   >
                     {perf.performance && (
                       <PerformanceView
