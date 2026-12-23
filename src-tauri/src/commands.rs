@@ -9,8 +9,8 @@ use rusqlite::Connection;
 use strate_core::engine::{Progress, Refresher, Status};
 use strate_core::store::Store;
 use strate_core::store::views::{
-    self, Audit, AuditFilter, LiveGraph, NeedsYou, NodeKind, Performance, TimelineDay,
-    TranscriptPage, Workstream, WorkstreamCost,
+    self, Audit, AuditFilter, LiveGraph, NeedsYou, NodeKind, Performance, SearchResult,
+    TimelineDay, TranscriptPage, Workstream, WorkstreamCost,
 };
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
@@ -67,6 +67,18 @@ pub fn needs_you(reader: State<'_, Reader>) -> Result<Vec<NeedsYou>, String> {
 #[tauri::command(async)]
 pub fn live_graph(reader: State<'_, Reader>, workstream: i64) -> Result<Option<LiveGraph>, String> {
     reader.read(|conn| views::live_graph(conn, workstream))
+}
+
+/// The agents and `/clear` chains matching all of `query`'s words (names,
+/// registry names, tasks, `YYYY-MM-DD` days and `..` ranges), newest
+/// first, at most `limit`; none for a blank query.
+#[tauri::command(async)]
+pub fn search(
+    reader: State<'_, Reader>,
+    query: String,
+    limit: usize,
+) -> Result<Vec<SearchResult>, String> {
+    reader.read(|conn| views::search(conn, &query, limit))
 }
 
 /// What agent row `agent`'s own records gained after event `cursor` (all of
@@ -181,6 +193,10 @@ mod tests {
         let reader = Reader::open(&db).expect("reader");
         assert_eq!(reader.read(views::workstreams), Ok(vec![]));
         assert_eq!(reader.read(|conn| views::live_graph(conn, 1)), Ok(None));
+        assert_eq!(
+            reader.read(|conn| views::search(conn, "lorem", 50)),
+            Ok(vec![])
+        );
         let err = reader
             .read(|conn| conn.execute("DELETE FROM events", []))
             .expect_err("read-only");

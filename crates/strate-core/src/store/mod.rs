@@ -366,6 +366,7 @@ pub(crate) fn query_plan(conn: &Connection, sql: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::tail::{TailEvent, test_dir};
+    use crate::time;
     use std::sync::Arc;
 
     /// The first wait in the retry tests: long enough that only a roll-up
@@ -482,6 +483,31 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn a_store_from_before_the_agent_spans_opens_owing_them() {
+        const SPANS: &str = "SELECT count(*) FROM agents WHERE last_ms IS NOT NULL";
+        let mut s1 = S1::new("spans-owed");
+        s1.stale(0);
+        assert_eq!(s1.store.roll_up(), Ok(1));
+        let found = |s1: &S1| {
+            let hits = views::search(&s1.store.conn, "2026-10-03", 5).expect("search");
+            hits.iter().map(|h| h.last_ms).collect::<Vec<_>>()
+        };
+        let want = vec![time::parse_timestamp("2026-10-03T10:00:00.000Z")];
+        assert_eq!((found(&s1), s1.one(SPANS)), (want.clone(), 1));
+        s1.sql(
+            "ALTER TABLE agents DROP COLUMN first_ms; ALTER TABLE agents DROP COLUMN last_ms;
+             PRAGMA user_version = 27;",
+        );
+
+        s1.reopen_pending();
+        assert_eq!((s1.one(SPANS), s1.one(STALE)), (0, 1), "opening did not");
+        assert_eq!(found(&s1), want, "a search reads the records meanwhile");
+        assert_eq!(s1.store.roll_up_for(Duration::ZERO), Ok(false));
+        assert_eq!((s1.one(SPANS), s1.one(STALE)), (1, 0));
+        assert_eq!(found(&s1), want);
     }
 
     /// A roll-up records each session's outcome in its backoff (#173): a

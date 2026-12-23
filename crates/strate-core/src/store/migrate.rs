@@ -30,6 +30,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     include_str!("0025_cloud.sql"),
     include_str!("0026_peer_messages.sql"),
     include_str!("0027_offset_check.sql"),
+    include_str!("0028_agent_spans.sql"),
 ];
 
 /// Applies every migration past the db's `user_version`, each in its own
@@ -185,6 +186,35 @@ mod tests {
             .expect("row");
         assert_eq!(check, None, "trusted once, then given one");
         assert_eq!(version(&conn), 27);
+    }
+
+    #[test]
+    fn v28_leaves_the_agents_spans_to_a_rollup_of_every_session() {
+        let mut conn = Connection::open_in_memory().expect("db");
+        migrate(&mut conn, &MIGRATIONS[..27]).expect("v27");
+        conn.execute_batch(
+            "INSERT INTO sessions (session_id) VALUES ('s1'), ('s2');
+             INSERT INTO agents (session_id, kind) VALUES ('s1', 'orchestrator');
+             INSERT INTO meta (key, value) VALUES ('rollup_stale:s2', '');",
+        )
+        .expect("v27 rows");
+        migrate(&mut conn, &MIGRATIONS[..28]).expect("v28");
+        let span: (Option<i64>, Option<i64>) = conn
+            .query_row("SELECT first_ms, last_ms FROM agents", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .expect("agent");
+        assert_eq!(span, (None, None));
+        let stale: String = conn
+            .query_row(
+                "SELECT group_concat(key, ' ') FROM
+                     (SELECT key FROM meta WHERE key LIKE 'rollup_stale:%' ORDER BY key)",
+                [],
+                |r| r.get(0),
+            )
+            .expect("marks");
+        assert_eq!(stale, "rollup_stale:s1 rollup_stale:s2");
+        assert_eq!(version(&conn), 28);
     }
 
     #[test]

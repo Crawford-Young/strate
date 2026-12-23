@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerates the synthetic fixtures (claude-home/ for discovery, workstreams-home/ for #13, cost-home/ for #14, audit-home/ and github/audit-home.json for #26, nest-home/ and github/nest-home.json for #47, perf-home/ and github/perf-home.json for #51, directs-home/ for #53, chain-home/ for #63, teams-home/ for #83, model-home/ and github/model-home.json for #107, lanes-home/ for #108, peers-home/ for #133, sender-home/ for #119, peer-home/ for #138, cloud/ for #178). Field names come from
+# Regenerates the synthetic fixtures (claude-home/ for discovery, workstreams-home/ for #13, cost-home/ for #14, audit-home/ and github/audit-home.json for #26, nest-home/ and github/nest-home.json for #47, perf-home/ and github/perf-home.json for #51, directs-home/ for #53, chain-home/ for #63, teams-home/ for #83, model-home/ and github/model-home.json for #107, lanes-home/ for #108, peers-home/ for #133, sender-home/ for #119, peer-home/ for #138, search-home/ for #20, cloud/ for #178). Field names come from
 # the "~/.claude format, as observed" comment on strate #10; every value is a placeholder.
 set -eu
 cd "$(dirname "$0")/.."
@@ -1088,6 +1088,42 @@ aat $P5 /work/ipsum '"isSidechain":false'
   pmeta 2026-12-03T09:00:10 p5-02 "\"Lorem preamble.\\n\\n$PCROSS\\n\\n$PMATE\"" "$(porigin ipsum-lead)"
   areply 2026-12-03T09:00:20 p5-03 req_p5a $OPUS "$UO" "$TEXT"
 } > "$PH/projects/-work-ipsum/$P5.jsonl"
+# ---- search-home: finding a past agent (#20); hand values in tests/search.rs ----
+# Z times. H is one process across three /clear links: H1 (director_topic_lorem-1,
+# 12-05), H2 (director_topic_dolor-2, 12-08 into 12-09 in Paris) and H3 (unnamed,
+# 12-10). T is ticket_repo_ipsum-7 (12-07). H1, H2 and T each dispatched a
+# subagent. G (12-06) has no name of its own; its test gives it a registry row.
+SH=fixtures/search-home
+H1=5e55f0f0-0000-4000-8000-0000000000a1
+H2=5e55f0f0-0000-4000-8000-0000000000a2
+H3=5e55f0f0-0000-4000-8000-0000000000a3
+T1=5e55f0f0-0000-4000-8000-0000000000b1
+G1=5e55f0f0-0000-4000-8000-0000000000c1
+rm -rf "$SH"
+mkdir -p "$SH/projects"
+swork() { # sessionId root cwd dir uuid-prefix first last [title]: an orchestrator dispatching once
+  mkdir -p "$SH/projects/$4"
+  aat "$1" "$3" "\"isSidechain\":false,\"session_id\":\"$2\""
+  { if [ -n "${8:-}" ]; then atitle "$8"; fi
+    aprompt "$6" "$5-01"
+    areply "$6" "$5-02" "req_$5" $OPUS "$UO" "$(ktool "toolu_$5" Agent '{"subagent_type":"implementer","description":"Lorem","prompt":"Lorem ipsum."}')"
+    aresult "$7" "$5-03" "toolu_$5"
+  } > "$SH/projects/$4/$1.jsonl"
+}
+ssub() { # sessionId cwd dir agentId uuid-prefix first last description: the subagent of `swork` uuid-prefix
+  mkdir -p "$SH/projects/$3/$1/subagents"
+  aat "$1" "$2" "\"isSidechain\":true,\"agentId\":\"$4\""
+  { atask "$6" "$5-s1"; areply "$7" "$5-s2" "req_$5-s" $SONNET "$US" "$TEXT"; } > "$SH/projects/$3/$1/subagents/agent-$4.jsonl"
+  echo "{\"agentType\":\"implementer\",\"description\":\"$8\",\"toolUseId\":\"toolu_$5\",\"spawnDepth\":1}" > "$SH/projects/$3/$1/subagents/agent-$4.meta.json"
+}
+swork $H1 $H1 /work/hub -work-hub h1 2026-12-05T09:00:00 2026-12-05T09:10:00 director_topic_lorem-1
+swork $H2 $H1 /work/hub -work-hub h2 2026-12-08T22:30:00 2026-12-08T23:30:00 director_topic_dolor-2
+swork $H3 $H1 /work/hub -work-hub h3 2026-12-10T10:00:00 2026-12-10T10:05:00
+swork $T1 $T1 /work/ipsum -work-ipsum t1 2026-12-07T08:00:00 2026-12-07T12:00:00 ticket_repo_ipsum-7
+swork $G1 $G1 /work/ipsum -work-ipsum g1 2026-12-06T08:00:00 2026-12-06T08:20:00
+ssub $H1 /work/hub -work-hub a9000000000000001 h1 2026-12-05T09:02:00 2026-12-05T09:05:00 'Lorem index sit'
+ssub $H2 /work/hub -work-hub a9000000000000002 h2 2026-12-08T22:50:00 2026-12-08T23:20:00 'Dolor layout amet'
+ssub $T1 /work/ipsum -work-ipsum a9000000000000003 t1 2026-12-07T09:00:00 2026-12-07T09:10:00 'Amet INDEX elit'
 # The cloud roster (#178; cloud/): issue comments as `gh api
 # repos/{o}/{r}/issues/{n}/comments?per_page=100&page=N` returns them.
 # page1.json is a full page of 100: 97 plain comments, an older roster, a
