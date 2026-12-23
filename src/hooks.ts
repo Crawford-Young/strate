@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState } from 'react'
+import { useEffect, useEffectEvent, useRef, useState, type RefObject } from 'react'
 import { onStoreChanged } from './api'
 
 /**
@@ -23,6 +23,39 @@ export function useStoreVersion(paused = false): number {
   const [held, setHeld] = useState(version)
   if (!paused && held !== version) setHeld(version)
   return paused ? held : version
+}
+
+/** The Escs a tooltip took that still count, by event. */
+const passed = new WeakSet<Event>()
+
+/** Lets `useEscape` act on an Esc a tooltip takes: hiding a hint is not what the key was for. */
+export const passEscape = (e: Event) => void passed.add(e)
+
+/**
+ * Closes `panel` on Esc while `active`, unless something on top took the key first: an open
+ * dialog, menu, popover or hovered tooltip handles it on the way down and prevents its default,
+ * so this listens last, on the window. A held key counts once, so it can't close two things.
+ *
+ * `close` is told whether to move focus to what the panel showed. That is for focus the panel would
+ * take with it, or focus that is nowhere; anywhere else, focus and the scroll position stay put.
+ */
+export function useEscape(
+  active: boolean,
+  panel: RefObject<HTMLElement | null>,
+  close: (moveFocus: boolean) => void,
+) {
+  const escape = useEffectEvent(() => {
+    const from = document.activeElement
+    close(from === document.body || (panel.current as HTMLElement).contains(from))
+  })
+  useEffect(() => {
+    if (!active) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.repeat && (!e.defaultPrevented || passed.has(e))) escape()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [active])
 }
 
 type Loaded<T> = { target: string; value: T } | { target: string; error: string }

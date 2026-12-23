@@ -1,7 +1,7 @@
 // Pure helpers for the Audit performance view: range means, and the bottleneck's sums.
 import type { StackedBarDatum, StackedBarSeries, TrendChartDatum } from '@crawfordyoung/ui'
 import type { AgentRow, BottleneckDay, OutcomeDay } from './api'
-import { shortDay } from './audit'
+import { hoursLabel, shortDay } from './audit'
 
 const HOUR = 3_600_000
 
@@ -25,8 +25,11 @@ export function rangeMean(
   return n === 0 ? null : sum / n
 }
 
-/** Ms as hours: `1.5 h`. */
-export const hours = (ms: number, digits = 1) => `${(ms / HOUR).toFixed(digits)} h`
+/** Ms as hours, whatever the size: `0.72 h`. For a label that says hours; else `timeLabel`. */
+export const hours = (ms: number) => `${(ms / HOUR).toFixed(2)} h`
+
+/** Ms as the charts label them: `15s`, `22.8m`, `1.5h`. */
+export const timeLabel = (ms: number) => hoursLabel(ms / HOUR)
 
 /** `part` as a whole percent of `whole`; null when `whole` is 0. */
 export const share = (part: number, whole: number) =>

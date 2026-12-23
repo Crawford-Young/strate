@@ -88,11 +88,33 @@ describe('numbers', () => {
     expect(compact(3_400_000)).toBe('3.4M')
   })
 
-  it('shows hours to one decimal', () => {
-    expect(hoursLabel(0)).toBe('0h')
-    expect(hoursLabel(1.25)).toBe('1.3h')
+  it('shows time in one unit, to three digits', () => {
+    expect(hoursLabel(0)).toBe('0m')
+    expect(hoursLabel(0.0005)).toBe('1.8s')
+    expect(hoursLabel(0.0095)).toBe('34.2s')
+    expect(hoursLabel(0.019)).toBe('1.14m')
+    expect(hoursLabel(0.38)).toBe('22.8m')
+    expect(hoursLabel(1.05)).toBe('1.05h')
     expect(hoursLabel(12)).toBe('12h')
+    expect(hoursLabel(1155)).toBe('1155h')
   })
+
+  it('carries a value that rounds up to the next unit', () => {
+    expect(hoursLabel(59.97 / 3600)).toBe('1m')
+    expect(hoursLabel(59.97 / 60)).toBe('1h')
+  })
+
+  // Steps as recharts picks them: multiples of 0.05 of the step's power of ten.
+  it.each([
+    0.0005, 0.0095, 0.019, 0.035, 0.0495, 0.095, 0.19, 0.285, 0.35, 0.6, 1.05, 2.85, 28.5, 350,
+  ])(
+    'keeps the labels of an axis stepping by %d hours apart, and short enough for one line',
+    (step) => {
+      const labels = [0, 1, 2, 3, 4].map((i) => hoursLabel(i * step))
+      expect(new Set(labels).size).toBe(labels.length)
+      for (const label of labels) expect(label).toMatch(/^[\d.]{1,4}[smh]$/)
+    },
+  )
 })
 
 describe('the daily chart', () => {

@@ -56,8 +56,27 @@ export function compact(n: number): string {
   return String(n)
 }
 
-/** Hours to at most one decimal: `1.3h`, `12h`. */
-export const hoursLabel = (h: number) => `${Number(h.toFixed(1))}h`
+const HOUR_S = 3600
+const HOUR_MIN = 60
+const MINUTE_S = 60
+
+/** To three digits, or whole from 100 up. */
+const threeDigits = (n: number) => (n < 100 ? Number(n.toPrecision(3)) : Math.round(n))
+
+/**
+ * Hours in the unit that fits: `34.2s`, `22.8m`, `10.5h`. It labels chart axes, so neighbouring
+ * ticks have to stay apart (hours to one decimal read `0h` on all of a small one) and each has to
+ * fit on one line there: one unit, not `22m 48s`.
+ */
+export function hoursLabel(h: number): string {
+  if (h === 0) return '0m'
+  const seconds = threeDigits(h * HOUR_S)
+  if (seconds < MINUTE_S) return `${seconds}s`
+  // At least 1: 59.97s rounds up out of the seconds, but is 0.9995m.
+  const minutes = Math.max(1, threeDigits(h * HOUR_MIN))
+  if (minutes < HOUR_MIN) return `${minutes}m`
+  return `${Math.max(1, threeDigits(h))}h`
+}
 
 /** Whether `root` holds a node at `path` (its `[kind, key]` steps down from `root`). */
 export function hasPath(root: AuditNode, path: AuditPath): boolean {
