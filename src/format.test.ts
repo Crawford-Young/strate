@@ -4,6 +4,7 @@ import {
   CLOUD_STATUS_LABEL,
   clockTime,
   cloudLine,
+  cloudStatusLabel,
   daySpan,
   duration,
   isStale,
@@ -201,6 +202,11 @@ describe('cloud status and roster freshness', () => {
       completed: 'completed',
       failed: 'failed',
     })
+  })
+
+  it('labels a status in words, and no status as unknown', () => {
+    expect(cloudStatusLabel('review_ready')).toBe('review ready')
+    expect(cloudStatusLabel(null)).toBe('unknown')
   })
 
   it('says how long ago the roster was written, in whole minutes', () => {
