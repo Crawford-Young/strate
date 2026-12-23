@@ -1,5 +1,6 @@
 // Display formatting for the shell, following the mockup's copy.
 import type { AgentNodeState } from '@crawfordyoung/ui'
+import { localDay } from './audit'
 import type { AgentState, CloudRoster, CloudStatus, Lane, LiveGraph, Workstream } from './api'
 
 /** Dollars to the cent; a dash when nothing is priced. */
@@ -36,6 +37,13 @@ export function clockTime(iso: string): string {
   const t = new Date(iso)
   if (Number.isNaN(t.getTime())) return iso
   return `${pad(t.getHours())}:${pad(t.getMinutes())}:${pad(t.getSeconds())}`
+}
+
+/** The local days a span of ms times covers, `2026-10-12` or `2026-10-12 to 2026-10-14`. */
+export function daySpan(firstMs: number | null, lastMs: number | null): string | null {
+  if (firstMs === null || lastMs === null) return null
+  const [first, last] = [localDay(new Date(firstMs)), localDay(new Date(lastMs))]
+  return first === last ? first : `${first} to ${last}`
 }
 
 /** Each state in words. */

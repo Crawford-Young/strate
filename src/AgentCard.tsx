@@ -9,7 +9,8 @@ import type { ButtonHTMLAttributes } from 'react'
 import type { AgentState, GraphAgent } from './api'
 import { STATE_LABEL, cloudStatusLabel, laneLabel, money, nodeState } from './format'
 
-export const agentName = (a: GraphAgent) => a.name ?? a.agentType ?? a.kind
+export const agentName = (a: Pick<GraphAgent, 'name' | 'agentType' | 'kind'>) =>
+  a.name ?? a.agentType ?? a.kind
 
 /** A path cut at its last separator (`/` or `\`, a trailing one ignored): the head keeps its separator. */
 export function splitPath(path: string): { head: string; leaf: string } {
