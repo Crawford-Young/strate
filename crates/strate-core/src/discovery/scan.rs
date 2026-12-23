@@ -6,6 +6,7 @@ use std::time::SystemTime;
 
 use serde_json::{Map, Value};
 
+use crate::history::{History, session_of};
 use crate::tail::{CheckWindow, FileIdentity};
 
 use super::jsonl::parse_line;
@@ -58,7 +59,21 @@ impl Scanner {
 
     /// Discovers the graph under `root`, as [`super::discover`] documents.
     pub fn discover(&mut self, root: &Path) -> io::Result<Graph> {
+        self.discover_within(root, None)
+    }
+
+    /// [`Scanner::discover`], less the sessions `history` leaves out: their
+    /// transcripts are not opened and the graph does not hold them.
+    pub(crate) fn discover_within(
+        &mut self,
+        root: &Path,
+        history: Option<&History>,
+    ) -> io::Result<Graph> {
         fs::read_dir(root)?;
+        let kept: Option<HashSet<String>> = history.map(|h| {
+            let paths = h.keep(transcript_paths(root));
+            paths.iter().map(|p| session_of(p)).collect()
+        });
         let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         self.scope = (root.to_path_buf(), canon.clone());
         let mut g = Graph::default();
@@ -66,7 +81,7 @@ impl Scanner {
         for path in sorted_entries(&root.join("projects"), &mut g.warnings) {
             if path.is_dir() {
                 let dir_name = name_of(&path);
-                self.scan_project(&path, &dir_name, &mut g);
+                self.scan_project(&path, &dir_name, kept.as_ref(), &mut g);
                 g.projects.push(Project { dir_name, path });
             }
         }
@@ -77,7 +92,13 @@ impl Scanner {
         Ok(g)
     }
 
-    fn scan_project(&mut self, project: &Path, dir_name: &str, g: &mut Graph) {
+    fn scan_project(
+        &mut self,
+        project: &Path,
+        dir_name: &str,
+        kept: Option<&HashSet<String>>,
+        g: &mut Graph,
+    ) {
         let mut session_ids: Vec<String> = sorted_entries(project, &mut g.warnings)
             .iter()
             .filter_map(|p| {
@@ -89,6 +110,7 @@ impl Scanner {
                 }
             })
             .collect();
+        session_ids.retain(|id| kept.is_none_or(|kept| kept.contains(id)));
         session_ids.sort();
         session_ids.dedup();
         for session_id in session_ids {
