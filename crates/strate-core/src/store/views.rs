@@ -73,7 +73,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
 use super::Result;
-use super::account::{any_stale, stale_key};
+use super::account::stale_key;
 pub use super::audit::{
     AgentRow, Audit, AuditFilter, AuditNode, Bottleneck, BottleneckDay, GithubError, Headline,
     LaneCount, Metrics, NodeKind, Outcome, OutcomeDay, Peak, Performance, PermissionWaits,
@@ -695,31 +695,33 @@ fn fold_nested(rows: &mut [Workstream], nest: &Nest) {
     }
 }
 
-/// [`chain_costs`]' query: $ per process root (else session id) with any
-/// request, from the sessions' rollups. An unpriced request counts, so only
-/// a session with no request has neither figure.
-const CHAIN_COSTS_SQL: &str =
-    "SELECT ifnull(process_root, session_id), sum(cost_usd), sum(unpriced)
-     FROM sessions WHERE cost_usd IS NOT NULL OR unpriced > 0
-     GROUP BY 1";
+/// [`chain_costs`]' query: $ and unpriced requests per process root (else
+/// session id) with any request. A session's figures are its rollup's, or,
+/// while it is stale (a `rollup_stale:<session>` key in `meta`), the sum of
+/// its requests (#143, #255), so a poll reads only the stale sessions'. An
+/// unpriced request counts, so only a session with no request has neither
+/// figure.
+const CHAIN_COSTS_SQL: &str = "WITH stale(id) AS MATERIALIZED (
+         -- Every key with the prefix: `;` follows `:`. A range uses meta's key.
+         SELECT substr(key, length('rollup_stale:') + 1) FROM meta
+         WHERE key >= 'rollup_stale:' AND key < 'rollup_stale;')
+     SELECT root, sum(cost_usd), sum(unpriced) FROM (
+         SELECT ifnull(process_root, session_id) AS root, cost_usd, unpriced FROM sessions
+         WHERE (cost_usd IS NOT NULL OR unpriced > 0) AND session_id NOT IN stale
+         UNION ALL
+         SELECT ifnull(s.process_root, s.session_id), r.cost_usd, r.cost_usd IS NULL
+         -- `CROSS JOIN` keeps this order: a search per stale session.
+         FROM stale CROSS JOIN sessions AS s ON s.session_id = stale.id
+             CROSS JOIN requests AS r ON r.session_id = s.session_id
+     )
+     GROUP BY root";
 
-/// [`CHAIN_COSTS_SQL`]'s figures from the request index: it reads every
-/// request stored, most of a poll's time on a large store (#143).
-const CHAIN_REQUEST_COSTS_SQL: &str =
-    "SELECT ifnull(s.process_root, s.session_id), sum(r.cost_usd), count(*) - count(r.cost_usd)
-     FROM requests AS r JOIN sessions AS s ON s.session_id = r.session_id
-     GROUP BY 1";
-
-/// $ and unpriced requests per tab id: the sessions' rollups, or a sum over
-/// every request while any session is stale (indexing, a live burst, a
-/// failed rollup), so a tab's $ is current either way.
+/// $ and unpriced requests per tab id, current whether or not the rollups
+/// are: each session that is stale (indexing, a live burst, a failed
+/// rollup) is summed from its requests, the others are not.
 fn chain_costs(conn: &Connection, tabs: &Tabs) -> Result<HashMap<i64, (Option<f64>, i64)>> {
     let mut out = HashMap::new();
-    let mut stmt = conn.prepare_cached(if any_stale(conn)? {
-        CHAIN_REQUEST_COSTS_SQL
-    } else {
-        CHAIN_COSTS_SQL
-    })?;
+    let mut stmt = conn.prepare_cached(CHAIN_COSTS_SQL)?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?))))?;
     for row in rows {
         let (root, cost) = row?;
@@ -1451,44 +1453,35 @@ mod tests {
         assert!(!up.contains_key(&1));
     }
 
-    /// While a session is stale `workstreams()` sums every request on each
-    /// call, so that cost lookup reads events from `events_requests` alone:
-    /// one pass over the index, one search per request for a fuller copy,
-    /// and no row read (#79).
+    /// A poll's cost lookup is one pass over the sessions and, per stale
+    /// session, a search of its requests in `events_session_requests`: no
+    /// pass over the events and no event row read (#79, #143, #255).
     #[test]
-    fn a_tabs_cost_is_read_from_the_request_index() {
+    fn a_tabs_cost_reads_only_stale_sessions_requests() {
         let dir = crate::tail::test_dir("tab-costs-plan");
         let db = dir.join("strate.db");
         drop(super::super::Store::open(&db).expect("open"));
         let conn = super::super::Store::open_reader(&db).expect("reader");
-        let plan = super::super::query_plan(&conn, CHAIN_REQUEST_COSTS_SQL);
-        let events: Vec<&str> = plan
+        let plan = super::super::query_plan(&conn, CHAIN_COSTS_SQL);
+        let reads: Vec<&str> = plan
             .iter()
             .map(String::as_str)
-            .filter(|step| matches!(step.split(' ').nth(1), Some("e" | "o")))
+            .filter(|step| step.starts_with("SCAN ") || step.starts_with("SEARCH "))
             .collect();
         assert_eq!(
-            events,
+            reads,
             [
-                "SCAN e USING COVERING INDEX events_requests",
+                "SCAN sessions",
+                "SEARCH meta USING COVERING INDEX sqlite_autoindex_meta_1 (key>? AND key<?)",
+                "SCAN stale",
+                "SCAN stale",
+                "SEARCH s USING INDEX sqlite_autoindex_sessions_1 (session_id=?)",
+                "SEARCH e USING COVERING INDEX events_session_requests (session_id=?)",
                 "SEARCH o USING COVERING INDEX events_requests (request_key=?)",
+                "SCAN (subquery-4)",
             ],
             "{plan:?}"
         );
-        drop(conn);
-        std::fs::remove_dir_all(dir).expect("cleanup");
-    }
-
-    /// With every rollup current, a poll's cost lookup is one pass over the
-    /// sessions and reads no event (#143).
-    #[test]
-    fn a_rolled_up_tabs_cost_is_read_from_the_sessions_alone() {
-        let dir = crate::tail::test_dir("tab-costs-rollup-plan");
-        let db = dir.join("strate.db");
-        drop(super::super::Store::open(&db).expect("open"));
-        let conn = super::super::Store::open_reader(&db).expect("reader");
-        let plan = super::super::query_plan(&conn, CHAIN_COSTS_SQL);
-        assert_eq!(plan, ["SCAN sessions", "USE TEMP B-TREE FOR GROUP BY"]);
         drop(conn);
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
@@ -1565,6 +1558,209 @@ mod tests {
         assert_eq!(live_graph(&store.conn, 5).expect("query"), None);
         drop(store);
         std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// The request sum of every session, stale or not: what every tab's
+    /// figures must equal in every state.
+    const ALL_REQUEST_COSTS_SQL: &str =
+        "SELECT ifnull(s.process_root, s.session_id), sum(r.cost_usd), count(*) - count(r.cost_usd)
+         FROM requests AS r JOIN sessions AS s ON s.session_id = r.session_id
+         GROUP BY 1";
+
+    type Figures = Vec<(i64, Option<f64>, i64)>;
+
+    fn tab_figures(conn: &Connection) -> Figures {
+        workstream_costs(conn)
+            .expect("costs")
+            .into_iter()
+            .map(|c| (c.workstream, c.cost_usd, c.unpriced))
+            .collect()
+    }
+
+    /// [`ALL_REQUEST_COSTS_SQL`]'s figures by tab id.
+    fn request_figures(conn: &Connection) -> Figures {
+        let tabs = tabs(conn).expect("tabs");
+        let mut out: Figures = conn
+            .prepare(ALL_REQUEST_COSTS_SQL)
+            .expect("prepare")
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))
+            .expect("query")
+            .map(|row| row.expect("row"))
+            .filter_map(|(root, usd, unpriced)| {
+                let &at = tabs.by_root.get(&root)?;
+                Some((tabs.chains[at].id(), usd, unpriced))
+            })
+            .collect();
+        out.sort_by_key(|c| c.0);
+        out
+    }
+
+    /// The same tabs, unpriced counts and NULLs; $ within the rounding of
+    /// another summation order (per session first, then per chain).
+    fn assert_figures(got: &Figures, want: &Figures, case: &str) {
+        let shape = |f: &Figures| -> Vec<(i64, bool, i64)> {
+            f.iter().map(|c| (c.0, c.1.is_some(), c.2)).collect()
+        };
+        assert_eq!(shape(got), shape(want), "{case}");
+        for (g, w) in got.iter().zip(want) {
+            let (g_usd, w_usd) = (g.1.unwrap_or(0.0), w.1.unwrap_or(0.0));
+            assert!(
+                (g_usd - w_usd).abs() < 1e-9,
+                "{case}: tab {} {g_usd} != {w_usd}",
+                g.0
+            );
+        }
+    }
+
+    /// 40 sessions `s00`..`s39`, each with a tab (orchestrator id `i + 1`):
+    /// `s00`-`s02` and `s10`-`s11` are `/clear` chains. Each has two priced
+    /// requests, and every fifth also an unpriced one. All rolled up.
+    fn forty_sessions(name: &str) -> (std::path::PathBuf, super::super::Store) {
+        let mut sql = String::new();
+        for i in 0..40 {
+            let s = format!("s{i:02}");
+            let root = match i {
+                0..=2 => "'s00'".to_string(),
+                10..=11 => "'s10'".to_string(),
+                _ => "NULL".to_string(),
+            };
+            sql.push_str(&format!(
+                "INSERT INTO sessions (session_id, process_root, started_at)
+                     VALUES ('{s}', {root}, '2026-10-07T10:{i:02}:00.000Z');
+                 INSERT INTO agents (id, session_id, kind) VALUES ({}, '{s}', 'orchestrator');
+                 INSERT INTO events (session_id, file, byte_offset, raw, request_key, model,
+                         usage, output_tokens, cost_usd) VALUES
+                     ('{s}', '{s}', 0, '{{}}', '{s}-a', 'm', '{{}}', 1, {i} * 0.1 + 0.01),
+                     ('{s}', '{s}', 10, '{{}}', '{s}-b', 'm', '{{}}', 1, {i} * 0.007 + 0.3);",
+                i + 1
+            ));
+            if i % 5 == 0 {
+                sql.push_str(&format!(
+                    "INSERT INTO events (session_id, file, byte_offset, raw, request_key, model,
+                         usage, output_tokens, cost_usd)
+                     VALUES ('{s}', '{s}', 20, '{{}}', '{s}-c', 'm', '{{}}', 1, NULL);"
+                ));
+            }
+        }
+        sql.push_str("INSERT INTO meta SELECT 'rollup_stale:' || session_id, '' FROM sessions;");
+        let (dir, mut store) = seeded(name, &sql);
+        assert_eq!(store.roll_up().expect("roll up"), 40);
+        (dir, store)
+    }
+
+    #[test]
+    fn one_failing_session_leaves_every_tab_at_its_request_sum() {
+        let (dir, store) = forty_sessions("views-costs-one-stale");
+        let conn = &store.conn;
+        // s01, a middle link, is behind: a request its rollup never saw.
+        conn.execute_batch(
+            "INSERT INTO events (session_id, file, byte_offset, raw, request_key, model,
+                 usage, output_tokens, cost_usd)
+             VALUES ('s01', 's01', 30, '{}', 's01-d', 'm', '{}', 1, 5.0);
+             INSERT INTO meta VALUES ('rollup_stale:s01', '');",
+        )
+        .expect("stale");
+        let want = request_figures(conn);
+        assert_eq!(want.len(), 37, "40 sessions in two chains");
+        assert_figures(&tab_figures(conn), &want, "one stale");
+        let mut tabs: Figures = workstreams(conn)
+            .expect("workstreams")
+            .into_iter()
+            .map(|w| (w.id, w.cost_usd, w.unpriced))
+            .collect();
+        tabs.sort_by_key(|t| t.0);
+        assert_figures(&tabs, &want, "the tab list");
+        drop(store);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// A stale session does not put the fresh ones back on their requests:
+    /// their stored request $ are moved off their rollups, and their tabs
+    /// still show the rollups.
+    #[test]
+    fn one_stale_session_leaves_the_fresh_ones_on_their_rollups() {
+        let (dir, store) = forty_sessions("views-costs-fresh-rollups");
+        let conn = &store.conn;
+        let rolled_up = tab_figures(conn);
+        conn.execute_batch(
+            "UPDATE events SET cost_usd = cost_usd + 1000 WHERE session_id <> 's20';
+             INSERT INTO meta VALUES ('rollup_stale:s20', '');",
+        )
+        .expect("stale");
+        assert_figures(&tab_figures(conn), &rolled_up, "fresh tabs");
+        drop(store);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_tabs_cost_matches_its_requests_in_every_state() {
+        /// What happens to the session: a rollup that is behind.
+        const BEHIND: &str = "UPDATE sessions SET cost_usd = 999, unpriced = 9
+             WHERE session_id = 's00';
+             INSERT INTO meta VALUES ('rollup_stale:s00', '');";
+        let cases: [(&str, String); 9] = [
+            ("nothing stale", String::new()),
+            ("one stale", BEHIND.into()),
+            (
+                "all stale, first indexing",
+                "UPDATE sessions SET cost_usd = NULL, unpriced = NULL;
+                 INSERT INTO meta SELECT 'rollup_stale:' || session_id, '' FROM sessions;"
+                    .into(),
+            ),
+            (
+                "stale with no requests left",
+                format!("{BEHIND} DELETE FROM events WHERE session_id = 's00';"),
+            ),
+            (
+                "stale with no figures yet",
+                "UPDATE sessions SET cost_usd = NULL, unpriced = NULL WHERE session_id = 's05';
+                 INSERT INTO meta VALUES ('rollup_stale:s05', '');"
+                    .into(),
+            ),
+            (
+                "a chain with a stale and a fresh link",
+                "UPDATE sessions SET cost_usd = 999 WHERE session_id = 's11';
+                 INSERT INTO meta VALUES ('rollup_stale:s11', '');"
+                    .into(),
+            ),
+            (
+                "only unpriced requests, fresh",
+                "UPDATE events SET cost_usd = NULL WHERE session_id = 's07';
+                 UPDATE sessions SET cost_usd = NULL, unpriced = 2 WHERE session_id = 's07';"
+                    .into(),
+            ),
+            (
+                "only unpriced requests, stale",
+                "UPDATE events SET cost_usd = NULL WHERE session_id = 's07';
+                 INSERT INTO meta VALUES ('rollup_stale:s07', '');"
+                    .into(),
+            ),
+            (
+                "no request at all, one fresh and one stale",
+                "DELETE FROM events WHERE session_id IN ('s07', 's08') AND request_key <> '';
+                 INSERT INTO events (session_id, file, byte_offset, raw) VALUES
+                     ('s07', 's07', 40, '{}'), ('s08', 's08', 40, '{}');
+                 UPDATE sessions SET cost_usd = NULL, unpriced = 0
+                     WHERE session_id IN ('s07', 's08');
+                 INSERT INTO meta VALUES ('rollup_stale:s08', '');"
+                    .into(),
+            ),
+        ];
+        for (i, (case, sql)) in cases.iter().enumerate() {
+            let (dir, store) = forty_sessions(&format!("views-costs-state-{i}"));
+            store.conn.execute_batch(sql).expect("state");
+            let got = tab_figures(&store.conn);
+            assert_figures(&got, &request_figures(&store.conn), case);
+            let of = |tab| got.iter().find(|c| c.0 == tab).map(|c| (c.1, c.2));
+            if case.starts_with("only unpriced") {
+                assert_eq!(of(8), Some((None, 2)), "{case}: NULL, not 0.0");
+            }
+            if case.starts_with("no request") {
+                assert_eq!((of(8), of(9)), (None, None), "{case}");
+            }
+            drop(store);
+            std::fs::remove_dir_all(dir).expect("cleanup");
+        }
     }
 
     #[test]
