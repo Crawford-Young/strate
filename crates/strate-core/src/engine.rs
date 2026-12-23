@@ -747,7 +747,6 @@ struct Ingest<F> {
     /// The last registry poll error logged, so a failure that persists logs
     /// once, and the poll that recovers logs once (edge-deck#16).
     registry_error: Option<String>,
-    /// The cloud roster's source; `None` with cloud off.
     /// The writes the store refused, in order; a later one waits behind them.
     owed: VecDeque<Write>,
     /// Set while a write is owed or the last roll-up failed.
@@ -756,6 +755,7 @@ struct Ingest<F> {
     writes: BTreeMap<Part, WriteError>,
     /// This run stored a listing.
     listed: bool,
+    /// The cloud roster's source; `None` with cloud off.
     cloud_source: Option<Source>,
     /// The last cloud read error logged, as `registry_error`.
     cloud_error: Option<String>,

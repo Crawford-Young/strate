@@ -19,19 +19,29 @@ use strate_core::discovery::resolve_config_dir;
 use strate_core::engine::Config;
 use strate_core::github::{self, resolve_gh};
 use strate_core::hooks::HookOptions;
-use strate_core::registry::{cli_runner, resolve_claude};
+use strate_core::registry::{Runner, cli_runner, resolve_claude};
 
 pub const HOOK_PORT: &str = "STRATE_HOOK_PORT";
 pub const HOOK_TOKEN: &str = "STRATE_HOOK_TOKEN";
 pub const DB_PATH: &str = "STRATE_DB";
 pub const CLOUD_ROSTER: &str = "STRATE_CLOUD_ROSTER";
 
+/// The registry error while there is no `claude` to run.
+pub const NO_CLAUDE: &str = "claude was not found on PATH or in ~/.local/bin";
+
+/// The `PATH` value and the home dir [`resolve_claude`] searches.
+#[derive(Debug, Clone, Default)]
+pub struct ClaudeSearch {
+    pub path: Option<OsString>,
+    pub home: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     /// The Claude Code config dir.
     pub root: PathBuf,
-    /// The `claude` binary; `None` leaves the registry off.
-    pub claude: Option<PathBuf>,
+    /// Where the `claude` binary is looked for.
+    pub claude: ClaudeSearch,
     /// The `gh` binary; `None` makes every refresh record a per-repo error.
     pub gh: Option<PathBuf>,
     /// `Some` when the hook receiver is opted in.
@@ -55,7 +65,10 @@ impl Settings {
         };
         Ok(Self {
             root,
-            claude: resolve_claude(None, env("PATH"), home),
+            claude: ClaudeSearch {
+                path: env("PATH"),
+                home,
+            },
             gh: resolve_gh(env("PATH")),
             hooks,
             hooks_error,
@@ -67,7 +80,7 @@ impl Settings {
     pub fn engine(self, db: PathBuf) -> Config {
         let gh = |path: Option<PathBuf>| path.map_or_else(missing_gh, github::cli_runner);
         Config {
-            registry: self.claude.map(cli_runner),
+            registry: Some(claude_runner(self.claude)),
             cloud: self
                 .cloud
                 .map(|source| cloud::Options::new(source, gh(self.gh.clone()))),
@@ -76,6 +89,16 @@ impl Settings {
             ..Config::new(self.root, db)
         }
     }
+}
+
+/// Looks for `claude` at every poll, so one installed or moved while strate
+/// runs is found. Without one every poll fails, for a notice to say (#273).
+fn claude_runner(search: ClaudeSearch) -> Runner {
+    Box::new(move || {
+        let claude = resolve_claude(None, search.path.clone(), search.home.clone())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, NO_CLAUDE))?;
+        cli_runner(claude)()
+    })
 }
 
 /// The runner when `gh` is not installed: every call fails, so a refresh
@@ -272,7 +295,7 @@ mod tests {
     fn the_engine_config_debounces_to_four_hertz_and_polls_each_second() {
         let settings = Settings {
             root: PathBuf::from("/cfg"),
-            claude: None,
+            claude: ClaudeSearch::default(),
             gh: None,
             hooks: None,
             hooks_error: None,
@@ -281,7 +304,12 @@ mod tests {
         let config = settings.engine(PathBuf::from("/data/strate.db"));
         assert_eq!(config.debounce, Duration::from_millis(250));
         assert_eq!(config.poll.every, Duration::from_secs(1));
-        assert!(config.registry.is_none());
+        let mut claude = config
+            .registry
+            .expect("always on, so a missing claude is said");
+        let err = claude().expect_err("no claude");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(err.to_string(), NO_CLAUDE);
         let mut gh = config
             .github
             .expect("always on, so a refresh records its error");

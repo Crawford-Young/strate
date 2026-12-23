@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::Connection;
 use strate_core::engine::{Progress, Refresher, Status};
+use strate_core::health::Listing;
 use strate_core::store::Store;
 use strate_core::store::views::{
     self, Audit, AuditFilter, LiveGraph, NeedsYou, NodeKind, Performance, SearchResult, Tab,
@@ -49,6 +50,13 @@ impl Reader {
 #[tauri::command(async)]
 pub fn status(progress: State<'_, Arc<Progress>>) -> Status {
     progress.status()
+}
+
+/// Whether the live sessions are what `claude agents` lists: no tab means
+/// no live session only once it is `read` (#273).
+#[tauri::command(async)]
+pub fn listing(progress: State<'_, Arc<Progress>>) -> Listing {
+    progress.health().listing()
 }
 
 /// Every tab (a `/clear` chain) with its $, state, needs-you count and
