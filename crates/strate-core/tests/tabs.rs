@@ -2,7 +2,7 @@
 //! synthetic fixture in `tests/fixtures/workstreams-home`: each session's
 //! start and process root, the continuation edges linking a root's
 //! sessions, one tab per chain named by its latest link's charge
-//! (`views::workstreams`), and incremental ingest converging to a cold
+//! (`views::tabs`), and incremental ingest converging to a cold
 //! build. Every db lives in a temp dir.
 
 use std::collections::BTreeSet;
@@ -95,8 +95,8 @@ fn session_of(conn: &Connection, id: i64) -> String {
 /// Each tab, keyed by sessions (row ids differ between builds): its first
 /// link, drawn link, name, whether it is Unlinked, start and $.
 fn tabs(conn: &Connection) -> BTreeSet<String> {
-    views::workstreams(conn)
-        .expect("workstreams")
+    views::tabs(conn)
+        .expect("tabs")
         .into_iter()
         .map(|w| {
             format!(

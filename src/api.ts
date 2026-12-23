@@ -17,8 +17,8 @@ export type AgentState = 'working' | 'needs_you' | 'idle' | 'done'
 
 export type AgentKind = 'orchestrator' | 'subagent' | 'teammate'
 
-/** One orchestrator tab: a merge-resolved workstream. */
-export interface Workstream {
+/** One tab: a `/clear` chain. */
+export interface Tab {
   id: number
   name: string
   /** The name is the cwd/branch fallback, not a user-set name. */
@@ -31,9 +31,9 @@ export interface Workstream {
   /** The session liveGraph draws. */
   sessionId: string | null
   live: boolean
-  /** The latest segment start (ISO). */
+  /** The start of the chain's latest link (ISO). */
   startedAt: string | null
-  /** The live workstream whose tab this one nests under; null for a top-level tab. */
+  /** The live tab this one nests under; null for a top-level tab. */
   director: number | null
   /** The drawn session's registry process id; null with no row or a background session. */
   pid: number | null
@@ -50,8 +50,8 @@ export interface Workstream {
   cloud: boolean
 }
 
-export interface WorkstreamCost {
-  workstream: number
+export interface TabCost {
+  tab: number
   costUsd: number | null
   unpriced: number
 }
@@ -63,7 +63,7 @@ export interface NeedsYou {
   agentId: string | null
   waitingFor: string | null
   sinceMs: number | null
-  workstream: number | null
+  tab: number | null
   /** A parked background job's id in `claude agents --json`, for `claude attach <id>`; else null. */
   bgId: string | null
 }
@@ -134,7 +134,7 @@ export interface GraphAgent {
   parent: number | null
   /** The agent row's session. */
   sessionId: string
-  /** The role its name gives; null when it names none. */
+  /** Its role, null when unknown; not to be read from `name`, which can be an earlier link's title. */
   role: string | null
   lane: Lane
   /** Its effective charge; null when Unlinked. */
@@ -169,11 +169,11 @@ export interface GraphEdge {
   child: number
 }
 
-/** The live session of a workstream and its directed units, with their running workers. */
+/** The live session of a tab, or its latest one, and its directed units, with their running workers. */
 export interface LiveGraph {
   sessionId: string
   live: boolean
-  /** The priced requests of the drawn chain's links in this workstream that count toward it; null with none. */
+  /** The priced requests of the drawn link and the chain's links before it; null with none. */
   sessionCostUsd: number | null
   /** Those links' wall times summed, each first record to last, as of this read. */
   runMs: number | null
@@ -458,12 +458,12 @@ export interface BottleneckDay {
   askMs: number
   /** From the last reply to your next prompt. */
   promptWaitMs: number
-  /** Proxy: a blocked dispatch's last record to its parent's next prompt or dispatch. */
+  /** Proxy: a blocked dispatch's last record to its parent's next prompt or dispatch, less its session's other waits. */
   blockedMs: number
   /** The main agent's active time. */
   activeMs: number
   blockedReports: number
-  /** Permission prompts that started this day: the answered ones' waits. */
+  /** Permission prompts that started this day: the answered ones' waits, less the time their session waited for you anyway. */
   permissionMs: number
   /** Those prompts, open ones included. */
   permissionPrompts: number
@@ -553,9 +553,9 @@ export interface SearchResult {
 
 export const status = () => invoke<Status>('status')
 
-export const workstreams = () => invoke<Workstream[]>('workstreams')
+export const tabs = () => invoke<Tab[]>('tabs')
 
-export const workstreamCosts = () => invoke<WorkstreamCost[]>('workstream_costs')
+export const tabCosts = () => invoke<TabCost[]>('tab_costs')
 
 export const needsYou = () => invoke<NeedsYou[]>('needs_you')
 
@@ -563,9 +563,8 @@ export const needsYou = () => invoke<NeedsYou[]>('needs_you')
 export const search = (query: string, limit: number) =>
   invoke<SearchResult[]>('search', { query, limit })
 
-/** Null when the workstream has no session. */
-export const liveGraph = (workstream: number) =>
-  invoke<LiveGraph | null>('live_graph', { workstream })
+/** Null when `tab` is no tab's id. */
+export const liveGraph = (tab: number) => invoke<LiveGraph | null>('live_graph', { tab })
 
 /**
  * What the agent row's own transcript records gained after event `cursor` (null: from the start),

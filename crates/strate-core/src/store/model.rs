@@ -41,10 +41,11 @@
 //!   dispatch answered (`agents.dispatch_result`; a background dispatch's
 //!   `async_launched` launch result is no answer, and marks it
 //!   background); else its lead's process gone (#115): no live registry
-//!   row of its `/clear` chain started by its last record, and a poll since
-//!   that record. A process ends once, so this is terminal too: a later
-//!   process of the chain (a resume) started after the record, and an idle
-//!   notice never counts, because an idle teammate can be woken.
+//!   row of its `/clear` chain started by its last record, and the registry
+//!   vouched for that time or later (meta `registry_polled`). A process
+//!   ends once, so this is terminal too: a later process of the chain (a
+//!   resume) started after the record, and an idle notice never counts,
+//!   because an idle teammate can be woken.
 //! - Effective charge (view `agent_charges`): its own, else its nearest
 //!   spawn ancestor's own, else Unlinked.
 //!
@@ -63,6 +64,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::Result;
+use super::names::Names;
 use crate::charge::{Charge, ChargeKind, NameForm, ParsedName, parse_agent_name};
 use crate::discovery::launches;
 
@@ -116,9 +118,10 @@ pub struct ModelAgent {
     /// orchestrator | subagent | teammate.
     pub kind: String,
     pub lane: Lane,
-    /// The role its name gives, if any.
+    /// Its role, if known. Read it here, not from `name`: an earlier link's
+    /// title, shown for want of a better name, gives no role and no charge.
     pub role: Option<String>,
-    /// Its own name, else an orchestrator's registry name.
+    /// Its own name; an orchestrator's by the one order of `store/names.rs`.
     pub name: Option<String>,
     /// The effective charge; `None` is Unlinked.
     pub charge: Option<Charge>,
@@ -127,16 +130,15 @@ pub struct ModelAgent {
     pub parent: Option<i64>,
     /// dispatch | teammate | launch | message.
     pub parent_via: Option<String>,
-    /// A subagent or teammate has finished ([`FINISHED_SQL`]): its
-    /// meta.json says so, its task notification arrived, or its dispatch
-    /// was answered (a background dispatch's `async_launched` result is no
-    /// answer); else the process that ran it is gone: no live registry row
-    /// of its `/clear` chain started by its last record, and a poll since
-    /// then (#115). Never while such a row is live, never on an idle notice
+    /// A subagent or teammate has finished ([`FINISHED_SQL`]): its meta.json
+    /// says so, its task notification arrived, or its dispatch was answered (a
+    /// background dispatch's `async_launched` result is no answer); else the
+    /// process that ran it is gone: no live registry row of its `/clear` chain
+    /// started by its last record, and the registry vouched for that time or
+    /// later (#115). Never while such a row is live, never on an idle notice
     /// alone, never for an orchestrator. `false` is not running: a worker
-    /// with no record, or none since the registry's newest change, waits
-    /// for the next poll, and a resting teammate (`views.rs`
-    /// `session_agents`) is idle.
+    /// may have no record yet, or one later than the registry has vouched
+    /// for, and a resting teammate (`views.rs` `session_agents`) is idle.
     pub finished: bool,
     /// A worker dispatched in the background: its dispatch's tool_result
     /// is `async_launched`.
@@ -145,7 +147,8 @@ pub struct ModelAgent {
 
 /// The registry name of orchestrator `a`: of the newest row (a live one
 /// first) naming a session of its `/clear` chain (one process root) with a
-/// name. The process's name is every link's.
+/// name. The process's name is every link's. Roles and charges read it; what
+/// a view shows is [`Names`]'.
 const REGISTRY_NAME: &str = "(SELECT r.name FROM registry AS r
     JOIN sessions AS rs ON rs.session_id = r.session_id
     JOIN sessions AS s ON s.session_id = a.session_id
@@ -158,13 +161,15 @@ const REGISTRY_NAME: &str = "(SELECT r.name FROM registry AS r
 /// [`ModelAgent::finished`]). The signals first; only a worker none of them
 /// finished reads its last record (`w.last`, unix ms) for the registry
 /// check: no live row of its `/clear` chain's process started by then, and
-/// a poll at or after it (the newest row change) listed every running
-/// process. No record, or no such poll yet, is not finished.
+/// the registry vouched for that time or later (meta `registry_polled`), so
+/// a process running then has its row unless two good polls in a row
+/// omitted it. No record, or none vouched for yet, is not finished.
 pub(super) const FINISHED_SQL: &str = "(a.agent_id IS NOT NULL AND CASE
     WHEN a.finished IS 1 OR a.dispatch_result IS 'answered'
         OR EXISTS (SELECT 1 FROM events AS n
             WHERE n.session_id = a.session_id AND n.notification_task = a.agent_id) THEN 1
-    ELSE ifnull((SELECT w.last <= (SELECT max(p.last_seen_ms) FROM registry AS p)
+    ELSE ifnull((SELECT w.last <= (SELECT CAST(p.value AS INTEGER) FROM meta AS p
+                WHERE p.key = 'registry_polled')
             AND NOT EXISTS (SELECT 1 FROM registry AS r
                 JOIN sessions AS rs ON rs.session_id = r.session_id
                 JOIN sessions AS s ON s.session_id = a.session_id
@@ -178,9 +183,9 @@ pub(super) const FINISHED_SQL: &str = "(a.agent_id IS NOT NULL AND CASE
 
 /// Every agent of the model, by session, orchestrator first.
 pub fn agent_model(conn: &Connection) -> Result<Vec<ModelAgent>> {
+    let names = Names::load(conn)?;
     let mut stmt = conn.prepare(&format!(
-        "SELECT a.id, a.session_id, a.agent_id, a.kind, l.lane, a.role,
-             coalesce(a.name, CASE WHEN a.agent_id IS NULL THEN {REGISTRY_NAME} END),
+        "SELECT a.id, a.session_id, a.agent_id, a.kind, l.lane, a.role, a.name,
              c.kind, c.repo, c.number, c.topic, x.source, p.parent, p.kind,
              {FINISHED_SQL},
              a.dispatch_result IS 'async_launched'
@@ -192,14 +197,18 @@ pub fn agent_model(conn: &Connection) -> Result<Vec<ModelAgent>> {
          ORDER BY a.session_id, a.agent_id IS NOT NULL, a.agent_id"
     ))?;
     stmt.query_map([], |r| {
+        let (id, agent_id) = (r.get(0)?, r.get::<_, Option<String>>(2)?);
         Ok(ModelAgent {
-            id: r.get(0)?,
+            id,
             session_id: r.get(1)?,
-            agent_id: r.get(2)?,
+            name: match agent_id {
+                None => names.of(id),
+                Some(_) => r.get(6)?,
+            },
+            agent_id,
             kind: r.get(3)?,
             lane: lane(&r.get::<_, String>(4)?),
             role: r.get(5)?,
-            name: r.get(6)?,
             charge: charge_at(r, 7)?,
             charge_source: source(&r.get::<_, String>(11)?),
             parent: r.get(12)?,

@@ -140,16 +140,16 @@ fn a_clear_chain_is_one_result_under_its_latest_name() {
         assert_eq!(chain.last_ms, ms("2026-12-10T10:05:00.000Z"));
     }
 
-    // A registry row still naming the first session finds the chain, but the
-    // latest title is newer than that link's registry name.
+    // The drawn link has no title, so a registry row still naming the first
+    // session names the chain, ahead of the earlier links' titles.
     list(&mut store, 2, H1, "director_topic_sit-3", 6000);
     for query in ["sit-3", "lorem-1"] {
         let hits = find(&db, query);
         assert_eq!(hits.len(), 1, "{query}");
-        assert_eq!(hits[0].name.as_deref(), Some("director_topic_dolor-2"));
+        assert_eq!(hits[0].name.as_deref(), Some("director_topic_sit-3"));
         assert_eq!(hits[0].links, links);
     }
-    // The untitled last link's own registry name is the latest of all.
+    // The newest registry row is the chain's name, whichever link it names.
     list(&mut store, 3, H3, "director_topic_amet-4", 7000);
     let hits = find(&db, "lorem-1");
     assert_eq!(hits[0].name.as_deref(), Some("director_topic_amet-4"));

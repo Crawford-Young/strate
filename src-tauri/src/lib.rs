@@ -19,8 +19,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             commands::status,
-            commands::workstreams,
-            commands::workstream_costs,
+            commands::tabs,
+            commands::tab_costs,
             commands::needs_you,
             commands::live_graph,
             commands::search,

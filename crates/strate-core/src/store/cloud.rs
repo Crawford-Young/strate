@@ -23,7 +23,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 use super::model::{ChargeSource, Lane};
-use super::views::{AgentState, GraphAgent, GraphEdge, LiveGraph, NeedsYou, Workstream};
+use super::views::{AgentState, GraphAgent, GraphEdge, LiveGraph, NeedsYou, Tab};
 use super::{Result, Store};
 use crate::charge::parse_agent_name;
 use crate::cloud::{Roster, STALE_AFTER, Status};
@@ -402,7 +402,7 @@ fn utc(ms: i64) -> String {
 
 /// Every cloud tab, in roster order of its root. A tab's start is when
 /// strate first stored its root: a rewrite of the roster never moves it.
-pub(super) fn tabs(conn: &Connection) -> Result<Vec<Workstream>> {
+pub(super) fn tabs(conn: &Connection) -> Result<Vec<Tab>> {
     let forest = Forest::read(conn)?;
     Ok(forest
         .trees
@@ -411,7 +411,7 @@ pub(super) fn tabs(conn: &Connection) -> Result<Vec<Workstream>> {
             let root = &forest.rows[tree.members[0]];
             let rows = tree.members.iter().map(|&i| &forest.rows[i]);
             let needs_you = rows.clone().filter(|r| r.status == Status::Blocked).count() as i64;
-            Workstream {
+            Tab {
                 id: -root.id,
                 name: root.title.clone(),
                 fallback: false,
@@ -489,7 +489,7 @@ pub(super) fn waits(conn: &Connection) -> Result<Vec<NeedsYou>> {
             agent_id: None,
             waiting_for: Some(r.title.clone()),
             since_ms: r.updated_at_ms,
-            workstream: Some(-forest.rows[forest.root_of(at)].id),
+            tab: Some(-forest.rows[forest.root_of(at)].id),
             bg_id: None,
         })
         .collect())

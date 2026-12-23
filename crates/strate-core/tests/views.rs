@@ -11,7 +11,7 @@ use strate_core::discovery::{AgentRef, Graph, Link, SubagentMeta, SubagentNode, 
 use strate_core::hooks::{Hook, HookEvent};
 use strate_core::registry::{RegistryEvent, parse_snapshot};
 use strate_core::store::Store;
-use strate_core::store::views::{self, AgentState, GraphAgent, GraphEdge, Workstream};
+use strate_core::store::views::{self, AgentState, GraphAgent, GraphEdge, Tab};
 use strate_core::tail::{Batch, TailEvent};
 
 mod common;
@@ -209,7 +209,7 @@ fn fill(store: &mut Store) {
 const ALPHA: &str = "issue_alpha-1";
 const BETA: &str = "issue_beta-2";
 
-fn by_name<'a>(rows: &'a [Workstream], name: &str) -> &'a Workstream {
+fn by_name<'a>(rows: &'a [Tab], name: &str) -> &'a Tab {
     rows.iter()
         .find(|w| w.name == name)
         .unwrap_or_else(|| panic!("no tab {name}: {rows:?}"))
@@ -226,11 +226,11 @@ fn close(a: Option<f64>, b: f64) -> bool {
 
 #[test]
 fn tabs_carry_cost_state_needs_you_and_the_session_to_draw() {
-    let temp = Temp::new("workstreams");
+    let temp = Temp::new("tabs");
     let (mut store, reader) = temp.open();
     fill(&mut store);
 
-    let rows = views::workstreams(&reader).expect("workstreams");
+    let rows = views::tabs(&reader).expect("tabs");
     assert_eq!(rows.len(), 2, "{rows:?}");
     let alpha = by_name(&rows, ALPHA);
     let beta = by_name(&rows, BETA);
@@ -265,12 +265,9 @@ fn tabs_carry_cost_state_needs_you_and_the_session_to_draw() {
     assert_eq!(beta.needs_you, 1);
     assert!(close(beta.cost_usd, cost(10, 0)));
 
-    let costs = views::workstream_costs(&reader).expect("costs");
+    let costs = views::tab_costs(&reader).expect("costs");
     assert_eq!(costs.len(), 2);
-    let alpha_cost = costs
-        .iter()
-        .find(|c| c.workstream == alpha.id)
-        .expect("alpha $");
+    let alpha_cost = costs.iter().find(|c| c.tab == alpha.id).expect("alpha $");
     assert!(close(alpha_cost.cost_usd, alpha_usd));
 }
 
@@ -279,7 +276,7 @@ fn needs_you_rows_name_their_tab() {
     let temp = Temp::new("needs-you");
     let (mut store, reader) = temp.open();
     fill(&mut store);
-    let rows = views::workstreams(&reader).expect("workstreams");
+    let rows = views::tabs(&reader).expect("tabs");
     let (alpha, beta) = (by_name(&rows, ALPHA).id, by_name(&rows, BETA).id);
 
     let needs = views::needs_you(&reader).expect("needs_you");
@@ -291,7 +288,7 @@ fn needs_you_rows_name_their_tab() {
                 n.session_id.as_deref(),
                 n.agent_id.as_deref(),
                 n.waiting_for.as_deref(),
-                n.workstream,
+                n.tab,
             )
         })
         .collect();
@@ -322,7 +319,7 @@ fn the_live_graph_is_the_live_session_only_with_states_and_context() {
     let temp = Temp::new("live-graph");
     let (mut store, reader) = temp.open();
     fill(&mut store);
-    let rows = views::workstreams(&reader).expect("workstreams");
+    let rows = views::tabs(&reader).expect("tabs");
     let alpha = by_name(&rows, ALPHA).id;
 
     let graph = views::live_graph(&reader, alpha)
@@ -400,7 +397,7 @@ fn the_graph_with_done_keeps_finished_workers_under_their_dispatchers() {
             ..Graph::default()
         })
         .expect("graph");
-    let rows = views::workstreams(&reader).expect("workstreams");
+    let rows = views::tabs(&reader).expect("tabs");
     let alpha = by_name(&rows, ALPHA).id;
 
     let graph = views::live_graph_with_done(&reader, alpha)
@@ -550,7 +547,7 @@ fn a_tab_with_no_live_link_draws_its_latest_link_as_done() {
         ))
         .expect("a2 moves on");
 
-    let rows = views::workstreams(&reader).expect("workstreams");
+    let rows = views::tabs(&reader).expect("tabs");
     let alpha = by_name(&rows, ALPHA);
     assert!(!alpha.live);
     assert_eq!(alpha.state, AgentState::Done);
@@ -576,7 +573,7 @@ fn stale_and_finished_registry_entries_are_not_live() {
     let temp = Temp::new("not-live");
     let (mut store, reader) = temp.open();
     fill(&mut store);
-    // A new run's first poll lists beta-2 and a finished background run in
+    // A new run's first two polls list beta-2 and a finished background run in
     // alpha's session; alpha-1's process ended while nothing polled.
     let finished = appeared(
         r#"{"id":"bg-9","cwd":"/work/alpha","kind":"background","startedAt":1791000003000,
@@ -589,9 +586,9 @@ fn stale_and_finished_registry_entries_are_not_live() {
                 keys: vec!["id:bg-9".into(), "pid:4102:1791000000000".into()],
             },
         ])
-        .expect("first poll");
+        .expect("first polls");
 
-    let rows = views::workstreams(&reader).expect("workstreams");
+    let rows = views::tabs(&reader).expect("tabs");
     let alpha = by_name(&rows, ALPHA);
     assert!(!alpha.live);
     assert!(by_name(&rows, BETA).live);
@@ -636,7 +633,7 @@ fn a_listed_session_has_its_tab_before_its_transcript_is_ingested() {
         .expect("registry");
 
     let tabs = || {
-        let rows = views::workstreams(&reader).expect("workstreams");
+        let rows = views::tabs(&reader).expect("tabs");
         rows.into_iter()
             .map(|w| (w.session_id.expect("session"), (w.id, w.live, w.state)))
             .collect::<std::collections::BTreeMap<_, _>>()
@@ -655,7 +652,7 @@ fn a_listed_session_has_its_tab_before_its_transcript_is_ingested() {
     assert_eq!(graph.agents[0].name.as_deref(), Some("alpha-1"));
     let waits = views::needs_you(&reader).expect("needs_you");
     assert_eq!(waits.len(), 1);
-    assert_eq!(waits[0].workstream, Some(beta));
+    assert_eq!(waits[0].tab, Some(beta));
 
     store
         .ingest(&batch(
@@ -672,7 +669,7 @@ fn registry_states_map_to_agent_states() {
     let (mut store, reader) = temp.open();
     fill(&mut store);
     let alpha = |reader: &Connection| {
-        let rows = views::workstreams(reader).expect("workstreams");
+        let rows = views::tabs(reader).expect("tabs");
         let id = by_name(&rows, ALPHA).id;
         views::live_graph(reader, id)
             .expect("query")
@@ -746,7 +743,7 @@ fn a_tabs_header_with_its_latest_link_drawn_sums_the_whole_chain() {
     let temp = Temp::new("renamed");
     let (mut store, reader) = temp.open();
     load_workstreams_home(&mut store);
-    let rows = views::workstreams(&reader).expect("workstreams");
+    let rows = views::tabs(&reader).expect("tabs");
     assert_eq!(rows.len(), 4, "{rows:?}");
     for tab in &rows {
         let graph = views::live_graph(&reader, tab.id)
@@ -814,7 +811,7 @@ fn a_background_dispatch_runs_until_its_task_notification_not_its_launch_result(
         )])
         .expect("live");
     let workers = |reader: &Connection| -> Vec<String> {
-        let rows = views::workstreams(reader).expect("workstreams");
+        let rows = views::tabs(reader).expect("tabs");
         let graph = views::live_graph(reader, rows[0].id)
             .expect("query")
             .expect("a graph");

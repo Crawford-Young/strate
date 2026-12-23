@@ -5,12 +5,15 @@
 //! or assistant record reads done, so the live graph leaves it out (#81).
 //! Its next record makes it work again. Every db lives in a temp dir.
 
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rusqlite::Connection;
 use strate_core::discovery::discover;
-use strate_core::hooks::{Hook, HookEvent};
+use strate_core::hooks::{Hook, HookEvent, HookOptions, HookReceiver};
 use strate_core::registry::{RegistryEvent, parse_snapshot};
 use strate_core::store::Store;
 use strate_core::store::views::{self, AgentState, AuditFilter};
@@ -101,7 +104,7 @@ fn cold() -> Vec<Step> {
 
 /// The drawn teammates' names and states, by name.
 fn drawn(db: &Connection) -> Vec<(String, AgentState)> {
-    let rows = views::workstreams(db).expect("workstreams");
+    let rows = views::tabs(db).expect("tabs");
     let tab = rows
         .iter()
         .find(|w| w.name == "issue_team-repo-1")
@@ -311,4 +314,214 @@ fn a_notice_does_not_hide_a_teammate_with_no_record_yet() {
         drawn(&db),
         working(&["amet-mate", "dolor-mate", "ipsum-mate", "lorem-mate"])
     );
+}
+
+/// The fixture's TeammateIdle body, which names lorem-mate and no agent id,
+/// posted to the real receiver.
+fn posted_idle() -> Hook {
+    let body = std::fs::read_to_string(home().join("hooks/teammate-idle.json")).expect("fixture");
+    let (receiver, hooks) = HookReceiver::start(HookOptions::default()).expect("start");
+    let mut stream = TcpStream::connect(receiver.local_addr()).expect("connect");
+    write!(
+        stream,
+        "POST /hooks HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("post");
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).expect("answer");
+    assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
+    let hook = hooks.recv_timeout(Duration::from_secs(10)).expect("event");
+    receiver.stop();
+    hook
+}
+
+/// A name-only idle hook for `session`, received after every record.
+fn named_idle(session: &str, name: Option<&str>) -> Hook {
+    Hook {
+        received_ms: ms("2026-10-09T10:10:00.000Z"),
+        event: HookEvent::TeammateIdle {
+            session_id: session.into(),
+            agent_id: None,
+            teammate_name: name.map(Into::into),
+        },
+    }
+}
+
+/// No notice in the store (the lead's title and first turn only), every
+/// teammate's transcript.
+fn unnoticed() -> Vec<Step> {
+    let mut steps = vec![Step::Graph, Step::Ingest(part(&lead(), 0..3))];
+    steps.extend((1..=4).map(|n| Step::Ingest(batch(&mate(n)))));
+    steps
+}
+
+/// Every session, agent and permission wait row, as text.
+fn rows(db: &Connection) -> Vec<String> {
+    let mut out = Vec::new();
+    for table in ["sessions", "agents", "permission_waits"] {
+        let mut stmt = db
+            .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+            .expect("query");
+        let columns = stmt.column_count();
+        let mut found = stmt.query([]).expect("rows");
+        while let Some(row) = found.next().expect("row") {
+            let values: Vec<_> = (0..columns)
+                .map(|i| row.get::<_, rusqlite::types::Value>(i).expect("value"))
+                .collect();
+            out.push(format!("{table} {values:?}"));
+        }
+    }
+    out
+}
+
+/// The `hook_state` of the lead's orchestrator (`None`) or an agent of it.
+fn hook_state(db: &Connection, agent: Option<&str>) -> Option<String> {
+    db.query_row(
+        "SELECT hook_state FROM agents WHERE session_id = ?1 AND agent_id IS ?2",
+        rusqlite::params![TL, agent],
+        |r| r.get(0),
+    )
+    .expect("agent row")
+}
+
+#[test]
+fn a_name_only_idle_hook_marks_the_named_teammate_not_the_orchestrator() {
+    let t = Temp::new("teams-name-hook");
+    let (mut store, db) = build(&t, unnoticed());
+    assert_eq!(
+        drawn(&db),
+        working(&["amet-mate", "dolor-mate", "ipsum-mate", "lorem-mate"])
+    );
+    store.apply_hook(&posted_idle()).expect("idle");
+    assert_eq!(
+        drawn(&db),
+        working(&["amet-mate", "dolor-mate", "ipsum-mate"])
+    );
+    assert_eq!(hook_state(&db, Some(&agent_id(1))).as_deref(), Some("idle"));
+    assert_eq!(hook_state(&db, None), None);
+}
+
+#[test]
+fn a_name_only_idle_hook_that_names_no_teammate_writes_nothing() {
+    let t = Temp::new("teams-name-drop");
+    let (mut store, db) = build(&t, unnoticed());
+    // A plain subagent of the lead with a name, a teammate stored with an
+    // empty one, a teammate of another session, and an open wait on the
+    // lead's orchestrator.
+    Connection::open(t.db())
+        .expect("writer")
+        .execute_batch(&format!(
+            "INSERT INTO agents (session_id, agent_id, kind, name)
+                 VALUES ('{TL}', 'sub1', 'subagent', 'sit-sub'),
+                     ('{TL}', 'm0', 'teammate', '');
+             INSERT INTO sessions (session_id) VALUES ('s-other');
+             INSERT INTO agents (session_id, agent_id, kind, name)
+                 VALUES ('s-other', 'm9', 'teammate', 'elit-mate');"
+        ))
+        .expect("seeded");
+    store
+        .apply_hook(&Hook {
+            received_ms: ms("2026-10-09T10:09:00.000Z"),
+            event: HookEvent::PermissionRequest {
+                session_id: TL.into(),
+                agent_id: None,
+                tool_name: Some("Bash".into()),
+            },
+        })
+        .expect("asked");
+    let before = rows(&db);
+    for (session, name) in [
+        (TL, Some("adipiscing-mate")),
+        (TL, Some("Lorem-mate")),
+        (TL, Some("sit-sub")),
+        (TL, Some("team-repo-1")),
+        (TL, Some("elit-mate")),
+        (TL, Some("")),
+        (TL, None),
+        ("s-unknown", Some("lorem-mate")),
+    ] {
+        store.apply_hook(&named_idle(session, name)).expect("hook");
+        assert_eq!(rows(&db), before, "{session} {name:?}");
+    }
+    // A match leaves the orchestrator's wait open too.
+    store.apply_hook(&posted_idle()).expect("idle");
+    assert_eq!(hook_state(&db, None).as_deref(), Some("needs_you"));
+    let open: i64 = db
+        .query_row(
+            "SELECT count(*) FROM permission_waits WHERE end_ms IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .expect("waits");
+    assert_eq!(open, 1);
+}
+
+#[test]
+fn a_name_only_idle_hook_ends_the_teammates_own_wait() {
+    let t = Temp::new("teams-name-wait");
+    let (mut store, db) = build(&t, unnoticed());
+    store
+        .apply_hook(&Hook {
+            received_ms: ms("2026-10-09T10:09:00.000Z"),
+            event: HookEvent::PermissionRequest {
+                session_id: TL.into(),
+                agent_id: Some(agent_id(1)),
+                tool_name: Some("Bash".into()),
+            },
+        })
+        .expect("asked");
+    store
+        .apply_hook(&named_idle(TL, Some("lorem-mate")))
+        .expect("idle");
+    let ended: Option<i64> = db
+        .query_row("SELECT end_ms FROM permission_waits", [], |r| r.get(0))
+        .expect("wait");
+    assert_eq!(ended, Some(ms("2026-10-09T10:10:00.000Z")));
+}
+
+#[test]
+fn a_shared_name_marks_the_teammate_with_the_newest_record() {
+    let t = Temp::new("teams-name-shared");
+    let (mut store, db) = build(&t, unnoticed());
+    // ipsum-mate (last record 10:07:30) is stored before dolor-mate
+    // (10:06:00), so the newest record is not the newest row.
+    let writer = Connection::open(t.db()).expect("writer");
+    writer
+        .execute(
+            "UPDATE agents SET name = 'sit-mate' WHERE agent_id IN (?1, ?2)",
+            [agent_id(2), agent_id(3)],
+        )
+        .expect("renamed");
+    // Neither newer bookkeeping on dolor-mate nor a teammate with no record
+    // of its own, the newest row, counts.
+    writer
+        .execute(
+            "INSERT INTO events (session_id, agent_id, type, timestamp, file, byte_offset, raw)
+             VALUES (?1, ?2, 'system', '2026-10-09T10:09:00.000Z', 'synthetic', 0, '{}')",
+            [TL, &agent_id(3)],
+        )
+        .expect("bookkeeping");
+    writer
+        .execute(
+            "INSERT INTO agents (session_id, agent_id, kind, name)
+             VALUES (?1, 'm8', 'teammate', 'sit-mate')",
+            [TL],
+        )
+        .expect("silent");
+    let older: bool = db
+        .query_row(
+            "SELECT (SELECT id FROM agents WHERE agent_id = ?1)
+                 < (SELECT id FROM agents WHERE agent_id = ?2)",
+            [agent_id(2), agent_id(3)],
+            |r| r.get(0),
+        )
+        .expect("ids");
+    assert!(older);
+    store
+        .apply_hook(&named_idle(TL, Some("sit-mate")))
+        .expect("idle");
+    assert_eq!(hook_state(&db, Some(&agent_id(2))).as_deref(), Some("idle"));
+    assert_eq!(hook_state(&db, Some(&agent_id(3))), None);
+    assert_eq!(hook_state(&db, Some("m8")), None);
 }

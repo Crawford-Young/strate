@@ -2,12 +2,20 @@
 //!
 //! [`RegistryPoller::start`] returns at once. A worker thread runs the
 //! command every [`PollOptions::every`], parses the output at the boundary
-//! ([`parse_snapshot`]), and emits what changed since the last good poll as
-//! [`RegistryEvent`]s over a bounded channel. The first good poll also
-//! emits a [`RegistryEvent::Baseline`]. A failed or malformed poll is an
-//! [`RegistryEvent::Error`] and keeps the last snapshot. The command
-//! runner is injected, so tests never spawn the real CLI. The registry
-//! lists sessions, never subagents (those arrive through the tail first).
+//! ([`parse_snapshot`]), and emits what changed as [`RegistryEvent`]s over
+//! a bounded channel, closing a good poll that emitted anything, and the two
+//! good ones after it, with a [`RegistryEvent::Polled`]. A failed or
+//! malformed poll is a [`RegistryEvent::Error`] and changes nothing. The
+//! command runner is injected, so tests never spawn the real CLI. The
+//! registry lists sessions, never subagents (those arrive through the tail
+//! first).
+//!
+//! The CLI omits a live session whose record file it reads mid-rewrite, and
+//! still exits 0. So one good poll without an entry says nothing: it is
+//! gone once two good polls in a row omit it, and the
+//! [`RegistryEvent::Baseline`] is what the first two listed. And a poll can
+//! omit a process no poll listed yet, so it vouches only for what ran by
+//! the good poll before it.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -138,16 +146,22 @@ pub enum RegistryEvent {
     Appeared { entry: RegistryEntry, at_ms: i64 },
     /// An entry whose fields moved; `entry` is the new value.
     Changed { entry: RegistryEntry, at_ms: i64 },
-    /// An entry no longer listed; `last_seen_ms` is the last poll that
-    /// listed it.
+    /// An entry two good polls in a row omitted; `last_seen_ms` is the last
+    /// poll that listed it.
     Gone {
         entry: RegistryEntry,
         last_seen_ms: i64,
     },
-    /// Every key the first good poll listed, after that poll's other
+    /// Every key the first two good polls listed, after the second's other
     /// events. An entry an earlier run stored and absent here ended while
     /// nothing polled.
     Baseline { keys: Vec<String> },
+    /// A good poll is all sent: the last event of the run's first, of each
+    /// that sent any other, and of the next two good ones after those. Any
+    /// other good poll sends nothing. Every process running at
+    /// `vouched_ms`, when the good poll before it started, has been listed
+    /// unless both polls omitted it; `None` for the run's first.
+    Polled { vouched_ms: Option<i64> },
     /// The command failed or printed something unparseable.
     Error { message: String, at_ms: i64 },
 }
@@ -272,9 +286,7 @@ fn poll_loop(
             recv(stop) -> _ => Err(Stopped),
         }
     };
-    let mut last: BTreeMap<String, RegistryEntry> = BTreeMap::new();
-    let mut last_ms = 0;
-    let mut baselined = false;
+    let mut listing = Listing::default();
     let ticker = tick(every);
     loop {
         let at_ms = now_ms();
@@ -282,17 +294,7 @@ fn poll_loop(
             .map_err(|e| e.to_string())
             .and_then(|bytes| parse_snapshot(&bytes).map_err(|e| e.to_string()));
         let events = match polled {
-            Ok(entries) => {
-                let next: BTreeMap<_, _> = entries.into_iter().map(|e| (e.key(), e)).collect();
-                let mut events = diff(&last, &next, at_ms, last_ms);
-                if !baselined {
-                    let keys = next.keys().cloned().collect();
-                    events.push(RegistryEvent::Baseline { keys });
-                    baselined = true;
-                }
-                (last, last_ms) = (next, at_ms);
-                events
-            }
+            Ok(entries) => listing.good_poll(entries, at_ms),
             Err(message) => vec![RegistryEvent::Error { message, at_ms }],
         };
         for event in events {
@@ -307,35 +309,84 @@ fn poll_loop(
     }
 }
 
-fn diff(
-    last: &BTreeMap<String, RegistryEntry>,
-    next: &BTreeMap<String, RegistryEntry>,
-    at_ms: i64,
-    last_ms: i64,
-) -> Vec<RegistryEvent> {
-    let mut events = Vec::new();
-    for (key, entry) in next {
-        match last.get(key) {
-            None => events.push(RegistryEvent::Appeared {
-                entry: entry.clone(),
-                at_ms,
-            }),
-            Some(before) if before != entry => events.push(RegistryEvent::Changed {
-                entry: entry.clone(),
-                at_ms,
-            }),
-            Some(_) => {}
+/// How many good polls after one that sent something also end with
+/// [`RegistryEvent::Polled`]. What ended can have run until that poll's
+/// listing, after its start: the first of these vouches for that start, the
+/// second for a time past the listing.
+const TRAILING_POLLS: u8 = 2;
+
+/// The entries listed by key, as the good polls so far tell them.
+#[derive(Default)]
+struct Listing {
+    entries: BTreeMap<String, Listed>,
+    good_polls: u64,
+    /// When the latest good poll started.
+    last_good_ms: Option<i64>,
+    /// The coming good polls that send their end whatever they list.
+    trailing: u8,
+}
+
+struct Listed {
+    entry: RegistryEntry,
+    /// The last poll that listed it.
+    last_seen_ms: i64,
+    /// The latest good poll omitted it.
+    omitted: bool,
+}
+
+impl Listing {
+    /// Takes the good poll at `at_ms` and returns its events, in order:
+    /// what it lists anew or changed, what is gone, the baseline, the end.
+    fn good_poll(&mut self, entries: Vec<RegistryEntry>, at_ms: i64) -> Vec<RegistryEvent> {
+        let mut events = Vec::new();
+        let mut before = std::mem::take(&mut self.entries);
+        let polled: BTreeMap<_, _> = entries.into_iter().map(|e| (e.key(), e)).collect();
+        for (key, entry) in polled {
+            match before.remove(&key) {
+                None => events.push(RegistryEvent::Appeared {
+                    entry: entry.clone(),
+                    at_ms,
+                }),
+                Some(was) if was.entry != entry => events.push(RegistryEvent::Changed {
+                    entry: entry.clone(),
+                    at_ms,
+                }),
+                Some(_) => {}
+            }
+            let listed = Listed {
+                entry,
+                last_seen_ms: at_ms,
+                omitted: false,
+            };
+            self.entries.insert(key, listed);
         }
-    }
-    for (key, entry) in last {
-        if !next.contains_key(key) {
-            events.push(RegistryEvent::Gone {
-                entry: entry.clone(),
-                last_seen_ms: last_ms,
-            });
+        for (key, mut listed) in before {
+            if listed.omitted {
+                events.push(RegistryEvent::Gone {
+                    entry: listed.entry,
+                    last_seen_ms: listed.last_seen_ms,
+                });
+            } else {
+                listed.omitted = true;
+                self.entries.insert(key, listed);
+            }
         }
+        self.good_polls += 1;
+        if self.good_polls == 2 {
+            // Nothing is gone before a third poll, so these are all.
+            let keys = self.entries.keys().cloned().collect();
+            events.push(RegistryEvent::Baseline { keys });
+        }
+        let vouched_ms = self.last_good_ms.replace(at_ms);
+        if vouched_ms.is_none() || !events.is_empty() {
+            self.trailing = TRAILING_POLLS;
+            events.push(RegistryEvent::Polled { vouched_ms });
+        } else if self.trailing > 0 {
+            self.trailing -= 1;
+            events.push(RegistryEvent::Polled { vouched_ms });
+        }
+        events
     }
-    events
 }
 
 #[cfg(test)]

@@ -237,7 +237,7 @@ impl Run {
     }
 
     fn live(&self) -> Vec<Tab> {
-        let tabs = views::workstreams(&self.reader).expect("workstreams");
+        let tabs = views::tabs(&self.reader).expect("tabs");
         let mut live: Vec<Tab> = tabs
             .into_iter()
             .filter(|w| w.live)
@@ -411,7 +411,7 @@ fn the_earlier_clear_links_of_a_session_are_read_with_it() {
     home.write("s-other.jsonl", &other, -DAY);
     let run = home.run(Some(time(0)));
     run.reads_only(&["s-first", "s-second", "s-third"]);
-    let tabs = views::workstreams(&run.reader).expect("workstreams");
+    let tabs = views::tabs(&run.reader).expect("tabs");
     assert_eq!(tabs.len(), 1, "{tabs:?}");
 }
 
@@ -611,6 +611,25 @@ fn a_failed_first_poll_does_not_end_the_wait_for_the_registry() {
     wait_for("each tab's own cost", || {
         run.live_requests() == resumed_costs()
     });
+}
+
+/// The first good poll is the registry's answer: the start does not wait
+/// for the second.
+#[test]
+fn one_good_poll_ends_the_wait_for_the_registry() {
+    let home = Home::new("once");
+    home.write("s-idle.jsonl", &request("s-idle", -DAY), -DAY);
+    home.list(listed(4101, "s-idle", "idle"));
+    let mut answers = home.runner(Duration::ZERO);
+    let mut answered = false;
+    let once: Runner = Box::new(move || {
+        if std::mem::replace(&mut answered, true) {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        answers()
+    });
+    let run = home.run_with(&home.state(), Some(time(0)), once);
+    assert_eq!(run.read(), set(&["s-idle"]), "read by live");
 }
 
 #[test]

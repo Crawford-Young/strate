@@ -2,21 +2,29 @@
 //! runs inside the caller's transaction. Rows are created the way ingest
 //! creates them (a stub session, its orchestrator, the agent), so a later
 //! discovery or tail of the same session or agent fills the same rows. A
-//! registry row is live while `gone = 0`: listed by the latest poll and not
-//! a finished background session. A row describes its process's latest
-//! `/clear` link (the `latest_links` view): `claude agents` keys a process
-//! by the session it started with, so the row names the first link while
-//! a later one runs (#68). The views read its name and state from the row.
+//! registry row is live while `gone = 0`: listed by one of the latest two
+//! good polls (or by an earlier run, until this run's baseline) and not a
+//! finished background session. A row describes its
+//! process's latest `/clear` link (the `latest_links` view): `claude agents`
+//! keys a process by the session it started with, so the row names the first
+//! link while a later one runs (#68). The views read its name and state from
+//! the row.
 //!
 //! An agent has an open permission wait exactly while its `hook_state` is
 //! `needs_you`: whatever clears that state ends the wait, at the time of
 //! the record, poll or hook that cleared it. A process the registry stops
 //! listing exited, so its orchestrator's prompt goes with it (#64).
+//!
+//! Meta `registry_polled` is the time (unix ms) the last `Polled` stored
+//! vouches for, the good poll before its own. The engine can commit part of
+//! a poll's events before the rest, and only the last of them sets it.
+//! `model.rs` `FINISHED_SQL` reads it.
 
 use std::collections::HashSet;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
+use super::account::set_meta;
 use super::ingest::{ensure_agent, upsert_session};
 use super::{Result, model};
 use crate::hooks::{Hook, HookEvent};
@@ -37,6 +45,10 @@ pub(super) fn registry(conn: &Connection, event: &RegistryEvent) -> Result<()> {
             relisted(conn, entry.session_id.as_deref())
         }
         RegistryEvent::Baseline { keys } => reconcile(conn, keys),
+        RegistryEvent::Polled { vouched_ms } => match vouched_ms {
+            Some(ms) => set_meta(conn, "registry_polled", &ms.to_string()),
+            None => Ok(()),
+        },
         RegistryEvent::Error { .. } => Ok(()),
     }
 }
@@ -132,9 +144,8 @@ fn upsert_entry(conn: &Connection, entry: &RegistryEntry, at_ms: i64) -> Result<
 /// Once no live registry row describes the latest link of `session_id`'s
 /// chain, its process exited: that link's orchestrator's prompt is gone,
 /// and the wait ends when the process was last seen, or at the latest
-/// request when that came after (asked between the last poll that listed
-/// it and the one that did not). Subagent waits end on their own records
-/// or SubagentStop.
+/// request when that came after. Subagent waits end on their own records or
+/// SubagentStop.
 fn exited(conn: &Connection, session_id: Option<&str>, last_seen_ms: i64) -> Result<()> {
     let Some(session_id) = session_id else {
         return Ok(());
@@ -162,6 +173,19 @@ fn exited(conn: &Connection, session_id: Option<&str>, last_seen_ms: i64) -> Res
 }
 
 pub(super) fn hook(conn: &Connection, hook: &Hook) -> Result<()> {
+    // A TeammateIdle with no agent id marks the teammate it names, or
+    // nothing: it is dropped here, before any write (#85).
+    let named = match &hook.event {
+        HookEvent::TeammateIdle {
+            session_id,
+            agent_id: None,
+            teammate_name,
+        } => match teammate_named(conn, session_id, teammate_name.as_deref())? {
+            Some(id) => Some(id),
+            None => return Ok(()),
+        },
+        _ => None,
+    };
     let (session_id, agent_id, kind, state, waiting_for, agent_type) = match &hook.event {
         HookEvent::SubagentStart {
             session_id,
@@ -212,11 +236,16 @@ pub(super) fn hook(conn: &Connection, hook: &Hook) -> Result<()> {
             &None,
         ),
     };
-    upsert_session(conn, session_id, None, None)?;
-    let orchestrator = ensure_agent(conn, session_id, None, "orchestrator", None)?;
-    let id = match agent_id {
-        Some(agent_id) => ensure_agent(conn, session_id, Some(agent_id), kind, None)?,
-        None => orchestrator,
+    let id = match named {
+        Some(id) => id,
+        None => {
+            upsert_session(conn, session_id, None, None)?;
+            let orchestrator = ensure_agent(conn, session_id, None, "orchestrator", None)?;
+            match agent_id {
+                Some(agent_id) => ensure_agent(conn, session_id, Some(agent_id), kind, None)?,
+                None => orchestrator,
+            }
+        }
     };
     if state == "needs_you" {
         start_wait(conn, id, waiting_for, hook.received_ms)?;
@@ -236,6 +265,30 @@ pub(super) fn hook(conn: &Connection, hook: &Hook) -> Result<()> {
         hook.received_ms
     ])?;
     Ok(())
+}
+
+/// The stored teammate of `session_id` named exactly `name`; an empty name
+/// is no name. The views match an idle notice to every teammate of its name,
+/// where each one's own last record decides whether it rests; a hook marks
+/// one row, so of several it takes the one with the newest user or assistant
+/// record (then the newest row). A teammate not ingested yet is not found:
+/// it then rests by the idle notice in its lead's transcript (#83). So does
+/// one whose hook carries its own session id; the docs do not say whose id a
+/// name-only hook carries.
+fn teammate_named(conn: &Connection, session_id: &str, name: Option<&str>) -> Result<Option<i64>> {
+    let Some(name) = name.filter(|n| !n.is_empty()) else {
+        return Ok(None);
+    };
+    conn.prepare_cached(
+        "SELECT a.id FROM agents AS a
+         WHERE a.session_id = ?1 AND a.kind = 'teammate' AND a.name = ?2
+         ORDER BY (SELECT max(unixepoch(e.timestamp, 'subsec')) FROM events AS e
+             WHERE e.session_id = a.session_id AND e.agent_id = a.agent_id
+               AND e.type IN ('user', 'assistant')) DESC, a.id DESC
+         LIMIT 1",
+    )?
+    .query_row(params![session_id, name], |r| r.get(0))
+    .optional()
 }
 
 /// Opens a permission wait for `agent` at `start_ms`, unless one is open:

@@ -1,7 +1,7 @@
 // Display formatting for the shell, following the mockup's copy.
 import type { AgentNodeState } from '@crawfordyoung/ui'
 import { localDay } from './audit'
-import type { AgentState, CloudRoster, CloudStatus, Lane, LiveGraph, Workstream } from './api'
+import type { AgentState, CloudRoster, CloudStatus, Lane, LiveGraph, Tab } from './api'
 
 /** Dollars to the cent; a dash when nothing is priced. */
 export function money(usd: number | null): string {
@@ -83,15 +83,15 @@ export function isStale(roster: CloudRoster | null, nowMs: number): boolean {
  * The line over a cloud tab's canvas: the roster's age (stale marked) and needs-you. A cloud
  * session's run time and $ stay on the server, so neither shows.
  */
-export function cloudLine(ws: Workstream, roster: CloudRoster | null, nowMs: number): string {
+export function cloudLine(tab: Tab, roster: CloudRoster | null, nowMs: number): string {
   const written = roster?.writtenAtMs ?? null
   const parts = [
-    ws.live ? 'cloud' : 'cloud, finished',
+    tab.live ? 'cloud' : 'cloud, finished',
     written === null ? 'roster not read yet' : `roster ${rosterAge(written, nowMs)}`,
   ]
   if (isStale(roster, nowMs)) parts.push('stale')
   if (roster?.error != null) parts.push('last read failed')
-  if (ws.needsYou > 0) parts.push(`${ws.needsYou} needs you`)
+  if (tab.needsYou > 0) parts.push(`${tab.needsYou} needs you`)
   return parts.join(' · ')
 }
 
@@ -101,18 +101,18 @@ export function nodeState(state: AgentState): AgentNodeState {
 }
 
 /**
- * The line over the canvas: running time, session $, total $, needs-you. The session $ is only the
- * part of the drawn session in this workstream, so it never exceeds the total. The running time is
- * the session's run time as read, plus `sinceReadMs` of local time since.
+ * The line over the canvas: running time, session $, total $, needs-you. The session $ is the
+ * drawn link's and the links' before it, so it never exceeds the total. The running time is the
+ * session's run time as read, plus `sinceReadMs` of local time since.
  */
-export function sessionLine(ws: Workstream, graph: LiveGraph | null, sinceReadMs: number): string {
+export function sessionLine(tab: Tab, graph: LiveGraph | null, sinceReadMs: number): string {
   const runMs = graph?.runMs ?? null
   const running = runMs === null ? 'running' : `running ${duration(runMs + sinceReadMs)}`
   const parts = [
-    ws.live ? running : 'finished',
+    tab.live ? running : 'finished',
     `${money(graph?.sessionCostUsd ?? null)} this session`,
-    `${money(ws.costUsd)} total`,
+    `${money(tab.costUsd)} total`,
   ]
-  if (ws.needsYou > 0) parts.push(`${ws.needsYou} needs you`)
+  if (tab.needsYou > 0) parts.push(`${tab.needsYou} needs you`)
   return parts.join(' · ')
 }

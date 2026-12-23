@@ -32,7 +32,7 @@ import {
   useState,
   type CSSProperties,
 } from 'react'
-import type { GraphAgent, GraphEdge, LiveGraph, Status, Workstream } from './api'
+import type { GraphAgent, GraphEdge, LiveGraph, Status, Tab } from './api'
 import { AgentCard } from './AgentCard'
 import { cloudLine, sessionLine } from './format'
 import {
@@ -56,7 +56,7 @@ export { agentName } from './AgentCard'
 interface CanvasProps {
   error: string | null
   status: Status | null
-  active: Workstream | null
+  active: Tab | null
   /** Undefined while the active tab's graph loads; null when it has no session. */
   graph: LiveGraph | null | undefined
   selected: number | null
@@ -93,7 +93,7 @@ export function Canvas({
       // The library's own ring is outside the panel, where the canvas clips it.
       className={`mt-0 h-full focus-visible:ring-0 focus-visible:ring-offset-0 ${COVERED_RING}`}
     >
-      <SessionHeader ws={active} graph={graph ?? null} firstSeen={firstSeen} />
+      <SessionHeader tab={active} graph={graph ?? null} firstSeen={firstSeen} />
       {graph === null && (
         <div className="p-4 pt-16">
           <IconEmptyState icon={Workflow} message="No session to draw yet." />
@@ -513,7 +513,7 @@ interface FirstSeen {
 }
 
 interface SessionHeaderProps {
-  ws: Workstream
+  tab: Tab
   graph: LiveGraph | null
   /** Per session id; one entry each, replaced when its run time moves. */
   firstSeen: Map<string, FirstSeen>
@@ -534,21 +534,21 @@ function seenAt(firstSeen: Map<string, FirstSeen>, graph: LiveGraph | null): num
  * the text. The outer box ends short of the zoom buttons (`right-24`); the inner one is as wide as
  * its text, up to that, and cuts what doesn't fit, which its titles give on hover.
  */
-function SessionHeader({ ws, graph, firstSeen }: SessionHeaderProps) {
+function SessionHeader({ tab, graph, firstSeen }: SessionHeaderProps) {
   return (
     <div className="pointer-events-none absolute left-2 right-24 top-2.5 z-10 flex">
       <div className="pointer-events-auto flex min-w-0 flex-col gap-0.5 rounded-md bg-background/70 px-2 py-1 backdrop-blur-sm">
-        <h2 title={ws.name} className="truncate font-mono text-sm font-semibold">
-          {ws.name}
+        <h2 title={tab.name} className="truncate font-mono text-sm font-semibold">
+          {tab.name}
         </h2>
-        {ws.cloud ? (
-          <CloudText ws={ws} graph={graph} />
+        {tab.cloud ? (
+          <CloudText tab={tab} graph={graph} />
         ) : (
           // A reread with no new run time (a store change elsewhere) or a return from another tab
           // keeps the count going; a new run time starts it again.
           <SessionText
             key={`${graph?.sessionId}:${graph?.runMs}`}
-            ws={ws}
+            tab={tab}
             graph={graph}
             firstSeen={firstSeen}
           />
@@ -559,10 +559,10 @@ function SessionHeader({ ws, graph, firstSeen }: SessionHeaderProps) {
 }
 
 /** A cloud tab's line (#178): its roster's age, ticking on the roster's own minute. */
-function CloudText({ ws, graph }: { ws: Workstream; graph: LiveGraph | null }) {
+function CloudText({ tab, graph }: { tab: Tab; graph: LiveGraph | null }) {
   const roster = graph?.roster ?? null
   const now = useClock(roster?.writtenAtMs ?? 0)
-  const line = cloudLine(ws, roster, now)
+  const line = cloudLine(tab, roster, now)
   return (
     <p title={line} className="truncate text-xs tabular-nums text-muted-foreground">
       {line}
@@ -571,10 +571,10 @@ function CloudText({ ws, graph }: { ws: Workstream; graph: LiveGraph | null }) {
 }
 
 /** The session line, its run time ticking on from when it was first seen, as its minutes change. */
-function SessionText({ ws, graph, firstSeen }: SessionHeaderProps) {
+function SessionText({ tab, graph, firstSeen }: SessionHeaderProps) {
   const [readAt] = useState(() => seenAt(firstSeen, graph))
   const now = useClock(readAt - (graph?.runMs ?? 0))
-  const line = sessionLine(ws, graph, now - readAt)
+  const line = sessionLine(tab, graph, now - readAt)
   return (
     <p title={line} className="truncate text-xs tabular-nums text-muted-foreground">
       {line}

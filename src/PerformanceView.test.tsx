@@ -107,6 +107,19 @@ const numericHeaders = (name: string) => {
     .map((h) => squash(h.textContent))
 }
 
+describe('table padding', () => {
+  it.each(['Agents & models', 'Bottleneck'])('is 1rem in every header and cell of %s', (name) => {
+    show({ agents: [agentRow()], days: [bottleneckDay()] })
+    const visible = within(region(name))
+      .getAllByRole('table')
+      .filter((t) => t.closest('.sr-only') === null)
+    expect(visible).toHaveLength(1)
+    const shown = within(visible[0] as HTMLElement)
+    for (const h of shown.getAllByRole('columnheader')) expect(h).toHaveClass('px-4')
+    for (const c of shown.getAllByRole('cell')) expect(c).toHaveClass('px-4', '[&:is(td)]:py-4')
+  })
+})
+
 describe('KPI tiles', () => {
   it('show the four headline figures over the whole range, with no delta', () => {
     showKpis()
@@ -410,7 +423,7 @@ describe('bottleneck', () => {
     expect(tile('Blocked (proxy)', b)).toEqual([
       '0.5 h',
       '3 blocked reports',
-      'NEEDS_CONTEXT → next prompt or dispatch',
+      'NEEDS_CONTEXT → next prompt or dispatch, less other waits',
     ])
   })
 
@@ -514,8 +527,11 @@ describe('bottleneck', () => {
     expect(headers('Per day, hours')).not.toContain('Permission prompts')
   })
 
-  it('notes that the wait share can pass 100%', () => {
+  it('notes that waits at the same time count once and the wait share can pass 100%', () => {
     show({ days })
+    expect(region('Per repo')).toHaveTextContent(
+      'Waits at the same time in one session count once: as questions or prompt wait, then permission, then blocked.',
+    )
     expect(region('Per repo')).toHaveTextContent(
       "Wait share can pass 100%: blocked and subagent permission time fall outside the main agent's active time.",
     )

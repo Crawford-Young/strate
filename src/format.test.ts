@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { CloudRoster, GraphAgent, LiveGraph, Workstream } from './api'
+import type { CloudRoster, GraphAgent, LiveGraph, Tab } from './api'
 import {
   CLOUD_STATUS_LABEL,
   clockTime,
@@ -44,7 +44,7 @@ function agent(costUsd: number | null): GraphAgent {
   }
 }
 
-/** A session that has run 1h 2m and spent $0.42 in this workstream. */
+/** A session that has run 1h 2m and spent $0.42. */
 function graph(over: Partial<LiveGraph> = {}): LiveGraph {
   return {
     sessionId: 's',
@@ -60,7 +60,7 @@ function graph(over: Partial<LiveGraph> = {}): LiveGraph {
   }
 }
 
-const ws: Workstream = {
+const tab: Tab = {
   id: 1,
   name: 'strate-17',
   fallback: false,
@@ -149,33 +149,33 @@ describe('clockTime', () => {
 
 describe('sessionLine', () => {
   it('shows run time, session $, total $ and needs-you for a live tab', () => {
-    expect(sessionLine({ ...ws, needsYou: 2 }, graph(), 0)).toBe(
+    expect(sessionLine({ ...tab, needsYou: 2 }, graph(), 0)).toBe(
       'running 1h 2m · $0.42 this session · $3.10 total · 2 needs you',
     )
   })
 
   it('adds the time since the graph was read to the session run time', () => {
-    expect(sessionLine(ws, graph(), 3 * MIN)).toBe(
+    expect(sessionLine(tab, graph(), 3 * MIN)).toBe(
       'running 1h 5m · $0.42 this session · $3.10 total',
     )
   })
 
   it("takes the session $ and run time from the graph, never its agents or the tab's start", () => {
-    const early = { ...ws, startedAt: '2026-10-01T00:00:00Z' }
+    const early = { ...tab, startedAt: '2026-10-01T00:00:00Z' }
     expect(sessionLine(early, graph({ agents: [agent(9), agent(4)] }), 0)).toBe(
       'running 1h 2m · $0.42 this session · $3.10 total',
     )
   })
 
   it('says finished once the session is not live', () => {
-    expect(sessionLine({ ...ws, live: false }, graph({ sessionCostUsd: null }), 0)).toBe(
+    expect(sessionLine({ ...tab, live: false }, graph({ sessionCostUsd: null }), 0)).toBe(
       'finished · $— this session · $3.10 total',
     )
   })
 
   it('says running without a time until the graph has a run time', () => {
-    expect(sessionLine(ws, null, 0)).toBe('running · $— this session · $3.10 total')
-    expect(sessionLine(ws, graph({ runMs: null }), 5 * MIN)).toBe(
+    expect(sessionLine(tab, null, 0)).toBe('running · $— this session · $3.10 total')
+    expect(sessionLine(tab, graph({ runMs: null }), 5 * MIN)).toBe(
       'running · $0.42 this session · $3.10 total',
     )
   })
@@ -192,7 +192,7 @@ describe('cloud status and roster freshness', () => {
     error: null,
     ...over,
   })
-  const cloudWs: Workstream = { ...ws, cloud: true, costUsd: null, pid: null, startedAtMs: null }
+  const cloudTab: Tab = { ...tab, cloud: true, costUsd: null, pid: null, startedAtMs: null }
 
   it('names each status in words', () => {
     expect(CLOUD_STATUS_LABEL).toEqual({
@@ -225,14 +225,14 @@ describe('cloud status and roster freshness', () => {
   })
 
   it('puts the roster age over a cloud tab, never a $ or run time', () => {
-    expect(cloudLine(cloudWs, roster(), WRITTEN + 3 * MIN)).toBe('cloud · roster written 3m ago')
-    expect(cloudLine({ ...cloudWs, needsYou: 1 }, roster(), WRITTEN + 31 * MIN)).toBe(
+    expect(cloudLine(cloudTab, roster(), WRITTEN + 3 * MIN)).toBe('cloud · roster written 3m ago')
+    expect(cloudLine({ ...cloudTab, needsYou: 1 }, roster(), WRITTEN + 31 * MIN)).toBe(
       'cloud · roster written 31m ago · stale · 1 needs you',
     )
-    expect(cloudLine({ ...cloudWs, live: false }, roster({ error: 'gh: down' }), WRITTEN)).toBe(
+    expect(cloudLine({ ...cloudTab, live: false }, roster({ error: 'gh: down' }), WRITTEN)).toBe(
       'cloud, finished · roster written just now · last read failed',
     )
-    expect(cloudLine(cloudWs, null, WRITTEN)).toBe('cloud · roster not read yet')
+    expect(cloudLine(cloudTab, null, WRITTEN)).toBe('cloud · roster not read yet')
   })
 })
 
