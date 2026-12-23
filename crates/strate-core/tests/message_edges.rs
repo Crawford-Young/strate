@@ -12,7 +12,7 @@ use rusqlite::Connection;
 use strate_core::discovery::discover;
 use strate_core::registry::{RegistryEvent, parse_snapshot};
 use strate_core::store::Store;
-use strate_core::store::views::{self, AgentState, GraphEdge, Workstream};
+use strate_core::store::views::{self, AgentState, GraphEdge, Tab};
 use strate_core::tail::{Batch, Checkpoint, FileIdentity, TailEvent};
 
 /// director-demo.
@@ -301,7 +301,7 @@ fn gone(pid: u32, session: &str, name: &str) -> RegistryEvent {
 }
 
 /// The tab labelled `label` (see [`TABS`]).
-fn tab<'a>(reader: &Connection, rows: &'a [Workstream], label: &str) -> &'a Workstream {
+fn tab<'a>(reader: &Connection, rows: &'a [Tab], label: &str) -> &'a Tab {
     let id = tab_id(reader, label);
     rows.iter()
         .find(|w| w.id == id)
@@ -322,7 +322,7 @@ fn tab_id(reader: &Connection, label: &str) -> i64 {
 
 /// Each tab's director, by label, in [`TABS`] order.
 fn nesting(reader: &Connection) -> Vec<(&'static str, Option<&'static str>)> {
-    let rows = views::workstreams(reader).expect("workstreams");
+    let rows = views::tabs(reader).expect("tabs");
     let label = |id: i64| {
         TABS.iter()
             .map(|(l, _)| *l)
@@ -342,7 +342,7 @@ fn nesting(reader: &Connection) -> Vec<(&'static str, Option<&'static str>)> {
 fn a_clear_chain_is_one_tab_named_by_its_drawn_links_charge() {
     let t = Temp::new("one-chain");
     let (_store, reader) = viewed(&t);
-    let rows = views::workstreams(&reader).expect("workstreams");
+    let rows = views::tabs(&reader).expect("tabs");
     let r = tab(&reader, &rows, "R");
     // Nothing is live, so R draws its latest link, R2.
     assert_eq!(
@@ -400,7 +400,7 @@ fn a_spawned_tab_nests_under_its_spawners_tab_only_while_that_one_is_live() {
 }
 
 /// Every live tab is top-level, or nests under a live top-level tab.
-fn every_live_session_is_visible(rows: &[Workstream]) {
+fn every_live_session_is_visible(rows: &[Tab]) {
     for w in rows.iter().filter(|w| w.live) {
         if let Some(d) = w.director {
             let director = rows.iter().find(|x| x.id == d).expect("director");
@@ -414,7 +414,7 @@ fn a_unit_of_a_nested_unit_nests_under_the_root_tab() {
     let t = Temp::new("grandchild");
     let (mut store, reader) = viewed(&t);
     let chain = |reader: &Connection| -> Vec<(&str, Option<&str>)> {
-        let rows = views::workstreams(reader).expect("workstreams");
+        let rows = views::tabs(reader).expect("tabs");
         every_live_session_is_visible(&rows);
         nesting(reader)
             .into_iter()
@@ -434,7 +434,7 @@ fn a_unit_of_a_nested_unit_nests_under_the_root_tab() {
         vec![("X1", None), ("X2", Some("X1")), ("N4", Some("X1"))]
     );
     // N4's wait shows on its own tab and every tab it nests under.
-    let rows = views::workstreams(&reader).expect("workstreams");
+    let rows = views::tabs(&reader).expect("tabs");
     let needs = |label: &str| {
         let w = tab(&reader, &rows, label);
         (w.needs_you, w.state)
@@ -444,7 +444,7 @@ fn a_unit_of_a_nested_unit_nests_under_the_root_tab() {
     assert_eq!(needs("X1"), (1, AgentState::NeedsYou));
     let waits = views::needs_you(&reader).expect("needs_you");
     assert_eq!(
-        waits.iter().map(|n| n.workstream).collect::<Vec<_>>(),
+        waits.iter().map(|n| n.tab).collect::<Vec<_>>(),
         [Some(tab_id(&reader, "N4"))],
         "a wait names its own chain's tab, whose director (above) is the root"
     );
@@ -472,7 +472,7 @@ fn a_unit_of_a_nested_unit_nests_under_the_root_tab() {
     store
         .apply_registry(&[listed(4103, X2, "director-beta", "waiting")])
         .expect("X2 waits");
-    let rows = views::workstreams(&reader).expect("workstreams");
+    let rows = views::tabs(&reader).expect("tabs");
     assert_eq!(tab(&reader, &rows, "X1").needs_you, 2);
 
     // With X1 gone, X2 is a tab and N4 nests under it.
@@ -490,7 +490,7 @@ fn a_spawners_tab_counts_what_its_nested_units_need() {
     let t = Temp::new("needs");
     let (mut store, reader) = viewed(&t);
     let spawner = |reader: &Connection| -> (AgentState, i64) {
-        let rows = views::workstreams(reader).expect("workstreams");
+        let rows = views::tabs(reader).expect("tabs");
         let w = tab(reader, &rows, "R");
         (w.state, w.needs_you)
     };
@@ -501,11 +501,11 @@ fn a_spawners_tab_counts_what_its_nested_units_need() {
         ])
         .expect("unit waits");
     assert_eq!(spawner(&reader), (AgentState::NeedsYou, 1));
-    let rows = views::workstreams(&reader).expect("workstreams");
+    let rows = views::tabs(&reader).expect("tabs");
     assert_eq!(tab(&reader, &rows, "N1").needs_you, 1);
     let needs = views::needs_you(&reader).expect("needs_you");
     assert_eq!(
-        needs.iter().map(|n| n.workstream).collect::<Vec<_>>(),
+        needs.iter().map(|n| n.tab).collect::<Vec<_>>(),
         [Some(tab_id(&reader, "N1"))],
         "a wait names its own chain's tab"
     );
@@ -538,7 +538,7 @@ fn the_spawners_canvas_draws_every_live_session_any_of_its_links_spawned() {
             listed(4103, X2, "director-beta", "busy"),
         ])
         .expect("live");
-    let rows = views::workstreams(&reader).expect("workstreams");
+    let rows = views::tabs(&reader).expect("tabs");
     let graph = views::live_graph(&reader, tab_id(&reader, "R"))
         .expect("query")
         .expect("a graph");

@@ -290,7 +290,7 @@ fn opening_a_store_from_an_older_rollup_version_backfills_every_column() {
 /// charge), in `B` order: `None` once done, as the canvas leaves a
 /// finished worker to the Audit (#81).
 fn states(reader: &Connection) -> Vec<Option<AgentState>> {
-    let rows = views::workstreams(reader).expect("workstreams");
+    let rows = views::tabs(reader).expect("tabs");
     let graph = rows
         .iter()
         .filter(|w| w.name == "issue_perf-1")

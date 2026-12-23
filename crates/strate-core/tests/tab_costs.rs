@@ -57,7 +57,7 @@ type Costs = BTreeMap<i64, (Option<i64>, i64)>;
 
 /// Each tab's $ and unpriced requests, summed over the request records of
 /// its process root; none for a tab with no request.
-fn summed(db: &Connection, tabs: &[views::Workstream]) -> Costs {
+fn summed(db: &Connection, tabs: &[views::Tab]) -> Costs {
     let mut stmt = db
         .prepare(
             "SELECT sum(r.cost_usd), count(*) - count(r.cost_usd), count(*)
@@ -82,12 +82,12 @@ fn summed(db: &Connection, tabs: &[views::Workstream]) -> Costs {
 /// The header covers the links up to the drawn one, which with no live
 /// session is the whole chain. Returns the tabs' $.
 fn check(db: &Connection, what: &str) -> Costs {
-    let tabs = views::workstreams(db).expect("workstreams");
+    let tabs = views::tabs(db).expect("tabs");
     let want = summed(db, &tabs);
-    let costs: Costs = views::workstream_costs(db)
+    let costs: Costs = views::tab_costs(db)
         .expect("costs")
         .into_iter()
-        .map(|c| (c.workstream, (nano(c.cost_usd), c.unpriced)))
+        .map(|c| (c.tab, (nano(c.cost_usd), c.unpriced)))
         .collect();
     assert_eq!(costs, want, "{what}");
     for w in &tabs {
@@ -134,8 +134,8 @@ fn request(sid: &str, offset: u64) -> Batch {
 
 /// Each tab's $ by its session, and its graph header's.
 fn shown(db: &Connection) -> BTreeMap<String, (Option<i64>, Option<i64>)> {
-    views::workstreams(db)
-        .expect("workstreams")
+    views::tabs(db)
+        .expect("tabs")
         .into_iter()
         .map(|w| {
             let graph = views::live_graph(db, w.id).expect("query").expect("tab");

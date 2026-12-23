@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 use strate_core::cloud::{self, Roster, STALE_AFTER, Source, Status, fetch, refresh};
-use strate_core::store::views::{self, AgentState, GraphAgent, Lane, LiveGraph, Workstream};
+use strate_core::store::views::{self, AgentState, GraphAgent, Lane, LiveGraph, Tab};
 
 mod common;
 
@@ -51,9 +51,9 @@ const WRITTEN_MS: i64 = 1_796_292_000_000;
 /// A clock a minute after it.
 const NOW_MS: i64 = WRITTEN_MS + 60_000;
 
-fn cloud_tabs(db: &Connection) -> Vec<Workstream> {
-    views::workstreams(db)
-        .expect("workstreams")
+fn cloud_tabs(db: &Connection) -> Vec<Tab> {
+    views::tabs(db)
+        .expect("tabs")
         .into_iter()
         .filter(|w| w.cloud)
         .collect()
@@ -368,11 +368,7 @@ fn the_roster_draws_as_cloud_tabs_each_root_over_its_tree() {
     let wait = &waits[0];
     assert_eq!(wait.source, "cloud");
     assert_eq!(wait.session_id.as_deref(), Some("session_lorem2"));
-    assert_eq!(
-        wait.workstream,
-        Some(director.id),
-        "counts on its root's tab"
-    );
+    assert_eq!(wait.tab, Some(director.id), "counts on its root's tab");
     assert_eq!(wait.waiting_for.as_deref(), Some("director_repo_lorem"));
     assert_eq!(wait.since_ms, Some(WRITTEN_MS - 10 * 60_000));
     assert_eq!(wait.agent_id, None);

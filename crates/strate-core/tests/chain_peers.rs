@@ -11,7 +11,7 @@ use rusqlite::Connection;
 use strate_core::discovery::discover;
 use strate_core::registry::{RegistryEvent, parse_snapshot};
 use strate_core::store::Store;
-use strate_core::store::views::{self, Workstream};
+use strate_core::store::views::{self, Tab};
 
 mod common;
 
@@ -90,7 +90,7 @@ fn spawns(reader: &Connection) -> Vec<(String, String)> {
 }
 
 /// The tab whose first link is `session`.
-fn tab<'a>(reader: &Connection, rows: &'a [Workstream], session: &str) -> &'a Workstream {
+fn tab<'a>(reader: &Connection, rows: &'a [Tab], session: &str) -> &'a Tab {
     let id = orchestrator(reader, session);
     rows.iter()
         .find(|w| w.id == id)
@@ -137,7 +137,7 @@ fn a_chain_messaged_by_a_younger_session_keeps_its_own_tab_under_its_latest_name
             listed(4202, Y, "code-lorem", "idle"),
         ])
         .expect("both live");
-    let rows = views::workstreams(&reader).expect("workstreams");
+    let rows = views::tabs(&reader).expect("tabs");
     // One tab for the three links, drawn and named by the latest.
     assert_eq!(
         rows.iter()

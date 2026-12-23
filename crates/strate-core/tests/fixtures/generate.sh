@@ -635,7 +635,7 @@ aat $N4 /work/demo-repo "\"isSidechain\":false,\"session_id\":\"$N4\""
 # links, L1 10:00, L2 11:00 and L3 12:00, each dispatching one foreground
 # subagent (J1, J2, J3). L2 messages ticket-chain-repo-7 (U1, a --bg unit),
 # which dispatches J4, then /clears into U2 (same name, J8). A second process
-# (root P1) crosses workstreams: chain-repo-5 (P1, J5), then /clear and
+# (root P1) changes name between links: chain-repo-5 (P1, J5), then /clear and
 # /rename chain-repo-6 (P2, J6), then /clear and /rename back to chain-repo-5
 # (P3, J7). Every orchestrator request is opus ($0.008), every subagent's
 # sonnet ($0.0035).

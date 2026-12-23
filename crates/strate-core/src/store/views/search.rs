@@ -7,7 +7,7 @@ use jiff::tz::TimeZone;
 use rusqlite::Connection;
 use serde::Serialize;
 
-use super::{Chain, Tabs, listings, tabs};
+use super::{Chain, ChainIndex, chain_index, listings};
 use crate::store::names::Names;
 use crate::store::{Result, account};
 use crate::time::local_day;
@@ -57,7 +57,7 @@ pub fn search(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Search
     if query.is_blank() {
         return Ok(Vec::new());
     }
-    let tabs = tabs(conn)?;
+    let index = chain_index(conn)?;
     let mut mains = HashMap::new();
     let mut found = Vec::new();
     for agent in agents(conn)? {
@@ -68,9 +68,9 @@ pub fn search(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Search
         }
     }
     let listings = listings(conn)?;
-    let listed = listed_names(conn, &tabs)?;
+    let listed = listed_names(conn, &index)?;
     let shown = Names::load(conn)?;
-    for (at, chain) in tabs.chains.iter().enumerate() {
+    for (at, chain) in index.chains.iter().enumerate() {
         let listed = listed.get(&at).map_or(&[][..], Vec::as_slice);
         let drawn = chain.drawn(&listings).0.orchestrator;
         if let Some((result, names)) = merge(chain, drawn, shown.of(drawn), listed, &mut mains)
@@ -170,9 +170,9 @@ fn agents(conn: &Connection) -> Result<Vec<SearchResult>> {
     .collect()
 }
 
-/// The names of each chain's registry rows, by its place in `tabs`. A row
+/// The names of each chain's registry rows, by its place in `index`. A row
 /// can name any link, or the process root alone.
-fn listed_names(conn: &Connection, tabs: &Tabs) -> Result<HashMap<usize, Vec<String>>> {
+fn listed_names(conn: &Connection, index: &ChainIndex) -> Result<HashMap<usize, Vec<String>>> {
     let mut out: HashMap<usize, Vec<String>> = HashMap::new();
     let mut stmt = conn.prepare_cached(
         "SELECT session_id, name FROM registry
@@ -180,8 +180,8 @@ fn listed_names(conn: &Connection, tabs: &Tabs) -> Result<HashMap<usize, Vec<Str
     )?;
     for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))? {
         let (session, name) = row?;
-        let at = tabs.by_session.get(&session);
-        if let Some(&at) = at.or_else(|| tabs.by_root.get(&session)) {
+        let at = index.by_session.get(&session);
+        if let Some(&at) = at.or_else(|| index.by_root.get(&session)) {
             out.entry(at).or_default().push(name);
         }
     }

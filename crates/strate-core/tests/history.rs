@@ -237,7 +237,7 @@ impl Run {
     }
 
     fn live(&self) -> Vec<Tab> {
-        let tabs = views::workstreams(&self.reader).expect("workstreams");
+        let tabs = views::tabs(&self.reader).expect("tabs");
         let mut live: Vec<Tab> = tabs
             .into_iter()
             .filter(|w| w.live)
@@ -411,7 +411,7 @@ fn the_earlier_clear_links_of_a_session_are_read_with_it() {
     home.write("s-other.jsonl", &other, -DAY);
     let run = home.run(Some(time(0)));
     run.reads_only(&["s-first", "s-second", "s-third"]);
-    let tabs = views::workstreams(&run.reader).expect("workstreams");
+    let tabs = views::tabs(&run.reader).expect("tabs");
     assert_eq!(tabs.len(), 1, "{tabs:?}");
 }
 

@@ -1,10 +1,10 @@
 import { Tabs, TabsList } from '@crawfordyoung/ui'
 import { render, screen } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
-import type { Workstream } from './api'
+import type { Tab } from './api'
 import { OrchestratorTab } from './OrchestratorTab'
 
-const workstream: Workstream = {
+const tab: Tab = {
   id: 1,
   name: 'ticket-acme-12',
   fallback: false,
@@ -23,11 +23,11 @@ const workstream: Workstream = {
   cloud: false,
 }
 
-function renderTab(overrides: Partial<Workstream>) {
+function renderTab(overrides: Partial<Tab>) {
   render(
     <Tabs value="1">
       <TabsList>
-        <OrchestratorTab ws={{ ...workstream, ...overrides }} />
+        <OrchestratorTab tab={{ ...tab, ...overrides }} />
       </TabsList>
     </Tabs>,
   )

@@ -87,7 +87,7 @@ mod tests {
     use rusqlite::{Connection, params};
 
     use super::TITLES_SQL;
-    use crate::store::views::{agent_model, live_graph, search, workstreams};
+    use crate::store::views::{agent_model, live_graph, search, tabs};
     use crate::store::{Store, model, query_plan};
 
     /// A link of a case's `/clear` chain, in start order.
@@ -166,8 +166,8 @@ mod tests {
     /// What the tab, the canvas, the agent model and the search call the
     /// chain whose drawn link is `session`.
     fn on_screen(conn: &Connection, session: &str) -> [Option<String>; 4] {
-        let tabs = workstreams(conn).expect("workstreams");
-        let tab = tabs
+        let rows = tabs(conn).expect("tabs");
+        let tab = rows
             .into_iter()
             .find(|w| w.session_id.as_deref() == Some(session))
             .expect("a tab");
@@ -336,8 +336,8 @@ mod tests {
             on_screen(&store.conn, "linked-1").map(Option::unwrap_or_default),
             ["issue_demo-5", "alpha", "alpha", "alpha"]
         );
-        let tabs = workstreams(&store.conn).expect("workstreams");
-        assert!(!tabs[0].fallback, "it is linked");
+        let rows = tabs(&store.conn).expect("tabs");
+        assert!(!rows[0].fallback, "it is linked");
         drop(store);
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
@@ -435,9 +435,9 @@ mod tests {
         let links = [titled("impl_issue_demo-5"), UNTITLED];
         chain(&store.conn, "unlinked", &links, &[]);
         model::rebuild(&store.conn).expect("rebuild");
-        let tabs = workstreams(&store.conn).expect("workstreams");
+        let rows = tabs(&store.conn).expect("tabs");
         assert_eq!(
-            (tabs[0].name.as_str(), tabs[0].fallback),
+            (rows[0].name.as_str(), rows[0].fallback),
             ("impl_issue_demo-5", true)
         );
         let agents = agent_model(&store.conn).expect("model");

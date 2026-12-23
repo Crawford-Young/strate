@@ -12,7 +12,7 @@ import {
   setViewport,
   zoomCalls,
 } from '../tests/xyflow-mock'
-import type { GraphAgent, GraphEdge, LiveGraph, Workstream } from './api'
+import type { GraphAgent, GraphEdge, LiveGraph, Tab } from './api'
 import { Canvas } from './Canvas'
 import { frameC } from './framing'
 import { NODE_HEIGHT, NODE_WIDTH } from './graphLayout'
@@ -41,9 +41,9 @@ function deferred<T>() {
   return { promise, resolve }
 }
 
-const ws = (id: number): Workstream => ({
+const makeTab = (id: number): Tab => ({
   id,
-  name: `ws-${id}`,
+  name: `tab-${id}`,
   fallback: false,
   costUsd: null,
   unpriced: 0,
@@ -115,7 +115,7 @@ const allAt = (g: LiveGraph, state: GraphAgent['state']): LiveGraph => ({
 
 interface Props {
   graph?: LiveGraph | null
-  active?: Workstream
+  active?: Tab
   selected?: number | null
   onSelect?: (id: number) => void
   resizing?: boolean
@@ -123,7 +123,7 @@ interface Props {
 
 function view({
   graph = tiered,
-  active = ws(1),
+  active = makeTab(1),
   selected = null,
   onSelect = () => {},
   resizing,
@@ -257,7 +257,7 @@ describe('session header', () => {
   it('stops short of the zoom buttons, cutting a long name or line, over a scrim', async () => {
     render(view({}))
     await screen.findByTestId('flow')
-    const name = screen.getByRole('heading', { name: 'ws-1' })
+    const name = screen.getByRole('heading', { name: 'tab-1' })
     const header = name.parentElement as HTMLElement
     expect(header.parentElement).toHaveClass('absolute', 'right-24', 'flex')
     // Without it the uncut text's width is the least the box takes, and it runs under the buttons.
@@ -270,9 +270,9 @@ describe('session header', () => {
   it('gives the whole name and line on hover, where they may be cut', async () => {
     render(view({}))
     await screen.findByTestId('flow')
-    const name = screen.getByRole('heading', { name: 'ws-1' })
+    const name = screen.getByRole('heading', { name: 'tab-1' })
     const line = screen.getByText(/this session/)
-    expect(name).toHaveAttribute('title', 'ws-1')
+    expect(name).toHaveAttribute('title', 'tab-1')
     expect(line).toHaveAttribute('title', line.textContent)
     // Only the text's own box takes the pointer; the rest of the strip lets it through.
     expect(name.parentElement).toHaveClass('pointer-events-auto')
@@ -280,7 +280,7 @@ describe('session header', () => {
   })
 
   it("cuts a cloud tab's line the same way", () => {
-    render(view({ active: { ...ws(1), cloud: true }, graph: null }))
+    render(view({ active: { ...makeTab(1), cloud: true }, graph: null }))
     const line = screen.getByText(/^cloud · /)
     expect(line).toHaveClass('truncate')
     expect(line).toHaveAttribute('title', line.textContent)
@@ -621,7 +621,7 @@ describe('layout', () => {
     const pending = deferred<ElkNode>()
     layout.mockReturnValueOnce(pending.promise)
     render(view({}))
-    expect(screen.getByRole('heading', { name: 'ws-1' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'tab-1' })).toBeInTheDocument()
     await act(async () => {})
     expect(screen.queryByTestId('flow')).not.toBeInTheDocument()
     await act(async () => pending.resolve(await real.layout(layout.mock.calls[0]?.[0] as ElkNode)))
@@ -674,11 +674,11 @@ describe('layout', () => {
       ...g,
       children: g.children?.map((c, i) => ({ ...c, x: 1000 + i, y: 500 })),
     }))
-    rerender(view({ graph: other, active: ws(2) }))
+    rerender(view({ graph: other, active: makeTab(2) }))
     await screen.findByTestId('flow')
     await act(async () => stale.resolve({ id: 'root', children: [{ id: '1', x: 0, y: 0 }] }))
     expect(pos(1)).toEqual({ x: '1000', y: '500' })
-    expect(screen.getByRole('heading', { name: 'ws-2' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'tab-2' })).toBeInTheDocument()
   })
 
   it('says so when ELK fails, and retries on the next structural change', async () => {
@@ -688,7 +688,7 @@ describe('layout', () => {
       "Couldn't lay out the graph: worker crashed",
     )
     expect(screen.queryByTestId('flow')).not.toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'ws-1' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'tab-1' })).toBeInTheDocument()
     const grown: LiveGraph = {
       ...tiered,
       agents: [...tiered.agents, agent({ id: 5, parent: 1 })],
@@ -755,7 +755,7 @@ describe('layout', () => {
     layout.mockRejectedValueOnce('out of memory')
     const { rerender } = render(view({}))
     expect(await screen.findByText("Couldn't lay out the graph: out of memory")).toBeInTheDocument()
-    rerender(view({ graph: { ...tiered, sessionId: 's-2' }, active: ws(2) }))
+    rerender(view({ graph: { ...tiered, sessionId: 's-2' }, active: makeTab(2) }))
     await screen.findByTestId('flow')
     expect(layout).toHaveBeenCalledTimes(2)
   })
@@ -1253,7 +1253,7 @@ describe('session line', () => {
   it('keeps counting a session through a visit to another tab', async () => {
     const { rerender } = render(view({ graph: ran(5 * MIN) }))
     await act(() => vi.advanceTimersByTimeAsync(2 * MIN))
-    rerender(view({ graph: { ...ran(5 * MIN), sessionId: 's-2' }, active: ws(2) }))
+    rerender(view({ graph: { ...ran(5 * MIN), sessionId: 's-2' }, active: makeTab(2) }))
     await act(() => vi.advanceTimersByTimeAsync(MIN))
     rerender(view({ graph: ran(5 * MIN) }))
     expect(running('8m')).toBeInTheDocument()
@@ -1262,7 +1262,7 @@ describe('session line', () => {
   it("restarts the count on another tab's session", async () => {
     const { rerender } = render(view({ graph: ran(5 * MIN) }))
     await act(() => vi.advanceTimersByTimeAsync(2 * MIN))
-    rerender(view({ graph: { ...ran(5 * MIN), sessionId: 's-2' }, active: ws(2) }))
+    rerender(view({ graph: { ...ran(5 * MIN), sessionId: 's-2' }, active: makeTab(2) }))
     expect(running('5m')).toBeInTheDocument()
   })
 })
