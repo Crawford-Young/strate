@@ -15,7 +15,7 @@
 
 use std::collections::HashSet;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::ingest::{ensure_agent, upsert_session};
 use super::{Result, model};
@@ -162,6 +162,19 @@ fn exited(conn: &Connection, session_id: Option<&str>, last_seen_ms: i64) -> Res
 }
 
 pub(super) fn hook(conn: &Connection, hook: &Hook) -> Result<()> {
+    // A TeammateIdle with no agent id marks the teammate it names, or
+    // nothing: it is dropped here, before any write (#85).
+    let named = match &hook.event {
+        HookEvent::TeammateIdle {
+            session_id,
+            agent_id: None,
+            teammate_name,
+        } => match teammate_named(conn, session_id, teammate_name.as_deref())? {
+            Some(id) => Some(id),
+            None => return Ok(()),
+        },
+        _ => None,
+    };
     let (session_id, agent_id, kind, state, waiting_for, agent_type) = match &hook.event {
         HookEvent::SubagentStart {
             session_id,
@@ -212,11 +225,16 @@ pub(super) fn hook(conn: &Connection, hook: &Hook) -> Result<()> {
             &None,
         ),
     };
-    upsert_session(conn, session_id, None, None)?;
-    let orchestrator = ensure_agent(conn, session_id, None, "orchestrator", None)?;
-    let id = match agent_id {
-        Some(agent_id) => ensure_agent(conn, session_id, Some(agent_id), kind, None)?,
-        None => orchestrator,
+    let id = match named {
+        Some(id) => id,
+        None => {
+            upsert_session(conn, session_id, None, None)?;
+            let orchestrator = ensure_agent(conn, session_id, None, "orchestrator", None)?;
+            match agent_id {
+                Some(agent_id) => ensure_agent(conn, session_id, Some(agent_id), kind, None)?,
+                None => orchestrator,
+            }
+        }
     };
     if state == "needs_you" {
         start_wait(conn, id, waiting_for, hook.received_ms)?;
@@ -236,6 +254,28 @@ pub(super) fn hook(conn: &Connection, hook: &Hook) -> Result<()> {
         hook.received_ms
     ])?;
     Ok(())
+}
+
+/// The stored teammate of `session_id` named exactly `name`; an empty name
+/// is no name. The views match an idle notice to every teammate of its name,
+/// where each one's own last record decides whether it rests; a hook marks
+/// one row, so of several it takes the one with the newest user or assistant
+/// record (then the newest row). A teammate not ingested yet is not found;
+/// the idle notice in its lead's transcript covers that turn end (#83).
+fn teammate_named(conn: &Connection, session_id: &str, name: Option<&str>) -> Result<Option<i64>> {
+    let Some(name) = name.filter(|n| !n.is_empty()) else {
+        return Ok(None);
+    };
+    conn.prepare_cached(
+        "SELECT a.id FROM agents AS a
+         WHERE a.session_id = ?1 AND a.kind = 'teammate' AND a.name = ?2
+         ORDER BY (SELECT max(unixepoch(e.timestamp, 'subsec')) FROM events AS e
+             WHERE e.session_id = a.session_id AND e.agent_id = a.agent_id
+               AND e.type IN ('user', 'assistant')) DESC, a.id DESC
+         LIMIT 1",
+    )?
+    .query_row(params![session_id, name], |r| r.get(0))
+    .optional()
 }
 
 /// Opens a permission wait for `agent` at `start_ms`, unless one is open:
