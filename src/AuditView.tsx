@@ -247,10 +247,10 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
                     )}
                     {chart && (
                       <section aria-label="Per day" className="space-y-2">
-                        <h3 className="text-xs font-medium text-muted-foreground">
+                        <h2 className="text-xs font-medium text-muted-foreground">
                           {controls.measure === 'usd' ? '$' : 'Agent-hours'} per day, stacked by
                           repo
-                        </h3>
+                        </h2>
                         <StackedBarChart
                           data={chart.data}
                           series={chart.series}
