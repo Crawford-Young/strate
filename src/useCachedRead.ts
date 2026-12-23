@@ -15,8 +15,8 @@ interface Cached<T> {
  * `version` is the only thing that rereads: moving it marks every cached key stale and rereads
  * the shown one at once, the stale value showing until the reread lands. A cached key is fresh
  * until then. A key not read yet shows the last value that landed meanwhile, with `pending` set.
- * A failed read clears `pending` and sets `error`; the value shown is then still stale. It is
- * retried when `version` moves or the key is returned to, `pending` again meanwhile.
+ * A failed read clears `pending` and sets `error`; only the key's own stale value is shown with
+ * it, never another key's. It is retried when `version` moves or the key is returned to.
  * Nothing is read while `active` is false: a key that went stale meanwhile is reread as soon as
  * it is active again.
  */
@@ -56,5 +56,7 @@ export function useCachedRead<T>(
     loaded !== visit.before && loaded?.target === key && 'value' in loaded ? loaded.value : null
   const error = landed?.error ?? null
   const pending = stale && !(error !== null && landed?.version === version)
-  return { value: cached?.value ?? cache.last ?? null, error, pending }
+  // Another key's value stands in only while this one is being read, never once it has failed.
+  const standIn = error === null ? cache.last : undefined
+  return { value: cached?.value ?? standIn ?? null, error, pending }
 }

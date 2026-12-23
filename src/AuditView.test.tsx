@@ -406,16 +406,16 @@ describe('controls', () => {
     expect(screen.getByRole('main')).toHaveAttribute('aria-busy', 'false')
   })
 
-  it('drop the busy mark when the new filter fails to read, keeping the old tree inert', async () => {
+  it('drop the busy mark and the last filter’s tree when the new filter fails to read', async () => {
     await show()
     rollupMock.mockRejectedValue('bad day')
     pick('14d')
     await flush()
     expect(screen.getByRole('alert')).toHaveTextContent('bad day')
     expect(screen.getByRole('main')).toHaveAttribute('aria-busy', 'false')
-    // The tree on screen is still the last filter's: not to be exported or selected.
+    // The last filter's figures would read as this one's.
+    expect(screen.queryByRole('table')).toBeNull()
     expect(screen.getByRole('button', { name: 'Export CSV' })).toBeDisabled()
-    expect(rowButton('acme/api')).toBeDisabled()
   })
 
   it('have no Group by picker: every dimension is a column of the one tree', async () => {
