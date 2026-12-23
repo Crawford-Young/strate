@@ -1135,6 +1135,18 @@ fn session_totals(conn: &Connection, links: &[&Link]) -> Result<(Option<f64>, Op
 /// drawn. `None` when `workstream` is no tab's. A negative `workstream`
 /// is a cloud tab: its roster tree (#178).
 pub fn live_graph(conn: &Connection, workstream: i64) -> Result<Option<LiveGraph>> {
+    graph(conn, workstream, false)
+}
+
+/// [`live_graph`], keeping the finished workers of the sessions it draws
+/// (#245): each reads done, under its own dispatcher. A resting teammate
+/// reads done too. It draws the same sessions and links as [`live_graph`],
+/// and a cloud tab's graph is the same from both.
+pub fn live_graph_with_done(conn: &Connection, workstream: i64) -> Result<Option<LiveGraph>> {
+    graph(conn, workstream, true)
+}
+
+fn graph(conn: &Connection, workstream: i64, keep_done: bool) -> Result<Option<LiveGraph>> {
     if workstream < 0 {
         return super::cloud::graph(conn, workstream);
     }
@@ -1191,8 +1203,8 @@ pub fn live_graph(conn: &Connection, workstream: i64) -> Result<Option<LiveGraph
             parents.insert(link.orchestrator, drawn.orchestrator);
         }
     }
-    // A finished worker is left to the Audit (#81).
-    rows.retain(|(a, _)| a.agent_id.is_none() || a.state != AgentState::Done);
+    // A finished worker is left to the Audit (#81) unless the host asks.
+    rows.retain(|(a, _)| keep_done || a.agent_id.is_none() || a.state != AgentState::Done);
     let drawn_ids: Vec<i64> = rows.iter().map(|(a, _)| a.id).collect();
     let heads: HashMap<String, i64> = rows
         .iter()
