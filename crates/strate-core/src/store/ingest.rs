@@ -126,7 +126,9 @@ pub(super) fn batch(conn: &Connection, batch: &Batch) -> Result<BTreeSet<String>
         )?
         .execute(params![
             file,
-            c.offset as i64,
+            // Saturates: a negative offset breaks the table's CHECK.
+            i64::try_from(c.offset).unwrap_or(i64::MAX),
+            // Ids and hashes use all 64 bits: `Store::offsets` casts back.
             c.identity.volume as i64,
             c.identity.index.to_string(),
             c.check.map(|h| h as i64)
@@ -409,7 +411,7 @@ fn record(
             text("requestId"),
             text("timestamp"),
             file,
-            offset as i64,
+            i64::try_from(offset).unwrap_or(i64::MAX),
             value.to_string(),
             text("cwd"),
             text("gitBranch"),

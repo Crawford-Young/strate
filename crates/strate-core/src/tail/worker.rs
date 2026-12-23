@@ -104,7 +104,7 @@ impl Worker {
 
     /// Re-lists every transcript and tails those whose size moved since the
     /// last pass. Directory listings and metadata only: an unchanged file is
-    /// not opened.
+    /// not opened, nor is one rewritten to the same size (see `tail_file`).
     fn rescan(&mut self) -> Result<(), Stopped> {
         self.scan(transcript_paths(&self.root))
     }

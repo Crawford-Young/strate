@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{Batch, CHECK, Checkpoint, FileIdentity, Offsets, ResetReason, TailEvent, check_hash};
+use super::{Batch, CHECK, CheckWindow, Checkpoint, FileIdentity, Offsets, ResetReason, TailEvent};
 use crate::discovery::parse_line;
 
 /// The consumer is gone or the tailer is stopping.
@@ -56,17 +56,24 @@ pub(super) fn tail_file(
         events: Vec::new(),
         committed: 0,
         delivered: None,
-        recent: Vec::new(),
+        window: CheckWindow::default(),
     };
     let reset = match tail.offsets.get(&**path).copied() {
         Some(c) if c.identity != identity => Some(ResetReason::Replaced),
         Some(c) if len < c.offset => Some(ResetReason::Truncated),
-        // Grown (or not): only a grown file can have been truncated and
-        // regrown unseen, so an idle one costs no read.
+        // Grown (or not): only a grown file is checked, so an idle one costs
+        // no read, on a restart over every transcript above all. Accepted
+        // (#216): a file truncated and regrown to exactly `offset` reads as
+        // idle and keeps its old records until its next append, when the
+        // check finds it. Finding it sooner takes a stored mtime (a
+        // migration) or a check read of every idle file at each start.
         Some(c) => {
             let before = if len > c.offset && c.offset > 0 {
-                match read_before(&mut file, c.offset, bytes_read) {
-                    Ok(before) => Some(before),
+                match CheckWindow::read_before(&mut file, c.offset) {
+                    Ok(before) => {
+                        bytes_read.fetch_add(before.len(), Ordering::Relaxed);
+                        Some(before)
+                    }
                     Err(e) => return send(error(e.to_string())).map(|()| None),
                 }
             } else {
@@ -74,16 +81,16 @@ pub(super) fn tail_file(
             };
             let short = before
                 .as_ref()
-                .is_some_and(|b| b.len() as u64 != c.offset.min(CHECK as u64));
+                .is_some_and(|b| b.len() != c.offset.min(CHECK as u64));
             match (before, c.check) {
                 (Some(_), _) if short => Some(ResetReason::Truncated),
-                (Some(before), Some(check)) if check_hash(&before) != check => {
+                (Some(before), Some(check)) if before.hash() != check => {
                     Some(ResetReason::Truncated)
                 }
                 (before, _) => {
                     tail.committed = c.offset;
                     tail.delivered = Some(c.offset);
-                    tail.recent = before.unwrap_or_default();
+                    tail.window = before.unwrap_or_default();
                     None
                 }
             }
@@ -138,20 +145,6 @@ pub(super) fn tail_file(
     Ok(Some(tail.committed + held))
 }
 
-/// The [`CHECK`] bytes before `offset` (all of them when there are fewer),
-/// counted as read. Fewer than the file should hold, because it shrank under
-/// the read, comes back short, which the caller treats as a rewrite.
-fn read_before(file: &mut File, offset: u64, bytes_read: &AtomicU64) -> io::Result<Vec<u8>> {
-    let start = offset.saturating_sub(CHECK as u64);
-    file.seek(SeekFrom::Start(start))?;
-    let mut before = Vec::new();
-    file.by_ref()
-        .take(offset - start)
-        .read_to_end(&mut before)?;
-    bytes_read.fetch_add(before.len() as u64, Ordering::Relaxed);
-    Ok(before)
-}
-
 /// One file's pass: events not yet sent and the offset they end at.
 struct Tail<'a> {
     path: &'a Arc<Path>,
@@ -162,19 +155,15 @@ struct Tail<'a> {
     committed: u64,
     /// Offset the last accepted batch ended at.
     delivered: Option<u64>,
-    /// At least the last [`CHECK`] bytes before `committed` (all when fewer).
-    recent: Vec<u8>,
+    /// The bytes before `committed`.
+    window: CheckWindow,
 }
 
 impl Tail<'_> {
     fn push_line(&mut self, line: &[u8]) {
         let offset = self.committed;
         self.committed += line.len() as u64;
-        self.recent
-            .extend_from_slice(&line[line.len().saturating_sub(CHECK)..]);
-        if self.recent.len() > 2 * CHECK {
-            self.recent.drain(..self.recent.len() - CHECK);
-        }
+        self.window.push(line);
         let path = self.path.clone();
         match parse_line(line) {
             None => {}
@@ -201,9 +190,7 @@ impl Tail<'_> {
         let checkpoint = Checkpoint {
             offset: self.committed,
             identity: self.identity,
-            check: Some(check_hash(
-                &self.recent[self.recent.len().saturating_sub(CHECK)..],
-            )),
+            check: Some(self.window.hash()),
         };
         send(Batch {
             path: self.path.clone(),
@@ -421,6 +408,29 @@ mod tests {
         assert_eq!(h.offset(), Some(24));
     }
 
+    /// Accepted (#216): a rewrite to exactly the old length reads as idle,
+    /// and the next append finds it.
+    #[test]
+    fn a_file_regrown_to_the_same_length_is_read_again_once_it_grows() {
+        let mut h = Harness::new("reader-regrow-same", "{\"n\":1}\n{\"n\":2}\n");
+        h.pass(&LIMITS);
+        fs::write(&h.path, "{\"n\":7}\n{\"n\":8}\n").expect("rewrite in place");
+        let (batches, _, read) = h.pass(&LIMITS);
+        assert!(batches.is_empty(), "{batches:?}");
+        assert_eq!(read, 0, "an idle file costs no read");
+
+        h.append("{\"n\":9}\n");
+        let (batches, _, _) = h.pass(&LIMITS);
+        assert_eq!(
+            batches[0].events[0],
+            TailEvent::Reset {
+                path: h.path.clone(),
+                reason: ResetReason::Truncated,
+            }
+        );
+        assert_eq!(records(&batches), vec![(0, 7), (8, 8), (16, 9)]);
+    }
+
     #[test]
     fn a_checkpoint_from_before_the_check_is_trusted_and_gets_one() {
         let mut h = Harness::new("reader-no-check", "{\"n\":1}\n");
@@ -439,8 +449,9 @@ mod tests {
         let mut h = Harness::new("reader-long-check", &lines);
         h.pass(&LIMITS);
         let len = fs::metadata(&h.path).expect("meta").len();
-        let want = check_hash(&fs::read(&h.path).expect("read")[len as usize - CHECK..]);
-        assert_eq!(h.offsets[&*h.path].check, Some(want));
+        let mut last = CheckWindow::default();
+        last.push(&fs::read(&h.path).expect("read")[len as usize - CHECK..]);
+        assert_eq!(h.offsets[&*h.path].check, Some(last.hash()));
         h.append("{\"n\":2000}\n");
         let (batches, _, read) = h.pass(&LIMITS);
         assert_eq!(records(&batches).len(), 1);

@@ -595,6 +595,8 @@ fn charge_id(conn: &Connection, c: &Charge) -> Result<i64> {
             c.key(),
             c.kind.as_str(),
             c.repo,
+            // A number above i64::MAX wraps here and `charge_at` wraps it
+            // back, so the charge read is the one its key names.
             c.number.map(|n| n as i64),
             c.topic
         ],
