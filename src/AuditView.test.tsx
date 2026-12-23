@@ -406,6 +406,18 @@ describe('controls', () => {
     expect(screen.getByRole('main')).toHaveAttribute('aria-busy', 'false')
   })
 
+  it('drop the busy mark when the new filter fails to read, keeping the old tree inert', async () => {
+    await show()
+    rollupMock.mockRejectedValue('bad day')
+    pick('14d')
+    await flush()
+    expect(screen.getByRole('alert')).toHaveTextContent('bad day')
+    expect(screen.getByRole('main')).toHaveAttribute('aria-busy', 'false')
+    // The tree on screen is still the last filter's: not to be exported or selected.
+    expect(screen.getByRole('button', { name: 'Export CSV' })).toBeDisabled()
+    expect(rowButton('acme/api')).toBeDisabled()
+  })
+
   it('have no Group by picker: every dimension is a column of the one tree', async () => {
     await show()
     expect(screen.queryByRole('combobox')).toBeNull()
@@ -1028,7 +1040,7 @@ describe('control bar', () => {
     expect(bar.firstElementChild).toBe(heading)
     expect(within(bar).getByRole('radio', { name: '7d' })).toBeInTheDocument()
     expect(bar).toContainElement(reposButton())
-    // One row at any width: what doesn't fit scrolls, so Live is never clipped away.
+    // One row at any width: what doesn't fit scrolls, so Back to live is never clipped away.
     expect(bar.className).not.toMatch(/flex-wrap/)
     expect(bar).toHaveClass('relative', 'overflow-x-auto', '*:shrink-0')
     expect(within(bar).getByRole('radio', { name: 'Hours' })).toBeInTheDocument()

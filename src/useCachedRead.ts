@@ -15,6 +15,8 @@ interface Cached<T> {
  * `version` is the only thing that rereads: moving it marks every cached key stale and rereads
  * the shown one at once, the stale value showing until the reread lands. A cached key is fresh
  * until then. A key not read yet shows the last value that landed meanwhile, with `pending` set.
+ * A failed read clears `pending` and sets `error`; the value shown is then still stale. It is
+ * retried when `version` moves or the key is returned to, `pending` again meanwhile.
  * Nothing is read while `active` is false: a key that went stale meanwhile is reread as soon as
  * it is active again.
  */
@@ -28,20 +30,31 @@ export function useCachedRead<T>(
     byKey: new Map(),
   })
   const cached = cache.byKey.get(key)
-  const pending = cached?.version !== version
-  const loaded = useLoad(active && pending ? key : null, version, async () => {
-    const value = await read()
-    setCache((c) => {
-      // A slow read can land after a newer one of the same key; the newer one stays.
-      if ((c.byKey.get(key)?.version ?? -1) > version) return c
-      const byKey = new Map(c.byKey)
-      byKey.delete(key)
-      byKey.set(key, { version, value })
-      for (const old of byKey.keys()) if (byKey.size > CACHE_SIZE) byKey.delete(old)
-      return { byKey, last: value }
-    })
-    return value
+  const stale = cached?.version !== version
+  // A failure is returned, not thrown, to keep the version it was read at.
+  const loaded = useLoad(active && stale ? key : null, version, async () => {
+    try {
+      const value = await read()
+      setCache((c) => {
+        // A slow read can land after a newer one of the same key; the newer one stays.
+        if ((c.byKey.get(key)?.version ?? -1) > version) return c
+        const byKey = new Map(c.byKey)
+        byKey.delete(key)
+        byKey.set(key, { version, value })
+        for (const old of byKey.keys()) if (byKey.size > CACHE_SIZE) byKey.delete(old)
+        return { byKey, last: value }
+      })
+      return { version, error: null }
+    } catch (e) {
+      return { version, error: String(e) }
+    }
   })
-  const error = loaded?.target === key && 'error' in loaded ? loaded.error : null
+  // What had landed when the key changed belongs to an earlier visit: its error is not this one's.
+  const [visit, setVisit] = useState({ key, before: null as typeof loaded })
+  if (visit.key !== key) setVisit({ key, before: loaded })
+  const landed =
+    loaded !== visit.before && loaded?.target === key && 'value' in loaded ? loaded.value : null
+  const error = landed?.error ?? null
+  const pending = stale && !(error !== null && landed?.version === version)
   return { value: cached?.value ?? cache.last ?? null, error, pending }
 }

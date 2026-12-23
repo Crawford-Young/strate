@@ -105,6 +105,8 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
       : lastDays(PRESET_DAYS[controls.range], new Date())
   const filter: AuditFilter = { ...days, repos: controls.repos }
   const main = useAudit(filter, !hidden, version)
+  // What is on screen may not be this filter's: still being read, or its read failed.
+  const outdated = main.pending || main.error !== null
   const perf = usePerformance(filter, !hidden, version)
   const chart = useMemo(
     () => main.audit && dailyChart(main.audit, controls.measure, days.from, days.to),
@@ -172,7 +174,7 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
             <Button
               variant="outline"
               size="sm"
-              disabled={main.audit === null || main.pending}
+              disabled={main.audit === null || outdated}
               onClick={() => void exportCsv()}
             >
               Export CSV
@@ -264,8 +266,7 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
                         measure={controls.measure}
                         selected={shown?.path ?? null}
                         onSelect={select}
-                        // The tree on screen may be the last filter's while this one is read.
-                        disabled={main.pending}
+                        disabled={outdated}
                       />
                     </section>
                   </TabsContent>
