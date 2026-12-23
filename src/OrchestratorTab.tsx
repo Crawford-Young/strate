@@ -3,7 +3,9 @@ import { Cloud } from 'lucide-react'
 import type { Workstream } from './api'
 import { STATE_LABEL, money, nodeState } from './format'
 
-/** One orchestrator tab: status dot, name (a cloud icon on a cloud tab), total $ and a needs-you badge. */
+const UNNAMED = 'Unnamed: no /rename yet, so named from its cwd and branch'
+
+/** One orchestrator tab: status dot, name (cut off when long), total $ and a needs-you badge. */
 export function OrchestratorTab({ ws }: { ws: Workstream }) {
   return (
     <TabsTrigger
@@ -13,20 +15,17 @@ export function OrchestratorTab({ ws }: { ws: Workstream }) {
     >
       <StatusDot state={nodeState(ws.state)} label={STATE_LABEL[ws.state]} />
       {ws.cloud && <Cloud aria-hidden className="size-3.5 text-muted-foreground" />}
-      {ws.fallback ? (
-        <span
-          className="italic text-muted-foreground"
-          title="Unnamed: no /rename yet, so named from its cwd and branch"
-        >
-          {ws.name}
-          <span className="sr-only"> (unnamed)</span>
-        </span>
-      ) : (
-        <span>
-          {ws.name}
-          {ws.cloud && <span className="sr-only"> (cloud)</span>}
-        </span>
-      )}
+      <span
+        className={ws.fallback ? 'italic text-muted-foreground' : undefined}
+        // Its own line: a direction override in the name ends at the line break.
+        title={ws.fallback ? `${ws.name}\n${UNNAMED}` : ws.name}
+      >
+        {/* A box of its own (`block`), not only <bdi>'s isolate: a stray U+2069 or U+2029 in a
+            name ends an inline isolate, and the override after it reaches the text around it. */}
+        <bdi className="block max-w-[32ch] truncate">{ws.name}</bdi>
+        {ws.fallback && <span className="sr-only"> (unnamed)</span>}
+        {!ws.fallback && ws.cloud && <span className="sr-only"> (cloud)</span>}
+      </span>
       <span className="font-sans text-xs tabular-nums text-muted-foreground">
         {money(ws.costUsd)}
       </span>
