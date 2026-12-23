@@ -55,7 +55,7 @@ export function AuditControls({
   // The picked repos, or all of them when none is; 0 until the first rollup lists them.
   const shown = isFiltered ? value.repos.length : repos.length
   return (
-    // One row at any width: a window too narrow for it scrolls the bar rather than clip Live.
+    // One row at any width: a window too narrow for it scrolls the bar rather than clip Back to live.
     <header className="relative flex min-h-12 flex-none items-center gap-3 overflow-x-auto border-b border-border bg-surface px-3 py-2 *:shrink-0">
       {title}
       <ToggleGroup
