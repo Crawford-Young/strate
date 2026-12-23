@@ -17,8 +17,8 @@ function luminance(token: string): number {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
-describe('dark tone-text tokens', () => {
-  it.each(['success-text', 'warning-text', 'destructive-text'])(
+describe('dark text tokens', () => {
+  it.each(['success-text', 'warning-text', 'destructive-text', 'muted-foreground'])(
     '%s clears AA on the background and surface',
     (token) => {
       for (const behind of ['background', 'surface']) {
