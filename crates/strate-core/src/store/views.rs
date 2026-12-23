@@ -1158,8 +1158,9 @@ fn session_totals(conn: &Connection, links: &[&Link]) -> Result<(Option<f64>, Op
 /// reads as its tab): the link it draws, plus every live chain beneath it
 /// in the spawn tree at any depth, each chain's orchestrator under its
 /// spawner and its subagents and teammates. No worker that reads done is
-/// drawn. `None` when `workstream` is no tab's. A negative `workstream`
-/// is a cloud tab: its roster tree (#178).
+/// drawn. The cloud sessions its agents started hang under them (#113).
+/// `None` when `workstream` is no tab's. A negative `workstream` is a cloud
+/// tab: its roster tree (#178).
 pub fn live_graph(conn: &Connection, workstream: i64) -> Result<Option<LiveGraph>> {
     graph(conn, workstream, false)
 }

@@ -56,7 +56,9 @@ impl CloudRoster {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudAgent {
-    /// `None` for a launched session the roster does not list (#113).
+    /// `None` for a launched session the roster does not list (#113): how it
+    /// is doing is unknown. [`GraphAgent::state`] is then a neutral
+    /// [`AgentState::Idle`], which a host must not show as idle.
     pub status: Option<Status>,
     /// Its claude.ai/code page; `None` when neither the roster nor its
     /// launch gives one.

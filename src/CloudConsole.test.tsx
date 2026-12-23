@@ -209,7 +209,9 @@ describe('CloudConsole for a launch no roster lists', () => {
       expect(row(term)).toHaveTextContent(/^unknown$/)
     expect(row('Transcript')).toHaveTextContent('unknown: it stays on claude.ai')
     const region = screen.getByRole('region')
-    expect(region).toHaveTextContent('Started from this session; its state is only on claude.ai.')
+    expect(region).toHaveTextContent(
+      'Started by an agent on this tab; its state is only on claude.ai.',
+    )
     for (const term of ['Tags', 'Updated', 'Roster', 'Link'])
       expect(screen.queryByText(term, { selector: 'dt' })).toBeNull()
     expect(region).not.toHaveTextContent(/roster|idle|done|needs you|—|\$0|0%/i)
@@ -230,6 +232,6 @@ describe('CloudConsole for a launch no roster lists', () => {
 
   it('does not say a listed session was started from here', () => {
     render(<CloudConsole agent={agent()} cloud={info()} roster={roster()} labelledBy="h" />)
-    expect(screen.queryByText(/Started from this session/)).toBeNull()
+    expect(screen.queryByText(/Started by an agent on this tab/)).toBeNull()
   })
 })

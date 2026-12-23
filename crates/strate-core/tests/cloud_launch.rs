@@ -83,28 +83,70 @@ fn cloud_of(g: &LiveGraph) -> Vec<&GraphAgent> {
 
 /// The titles drawn when `command` prints `text`.
 fn titles(name: &str, command: &str, text: &str) -> Vec<String> {
+    drawn(name, command, result("t1", text))
+        .into_iter()
+        .map(|(_, title)| title)
+        .collect()
+}
+
+/// [`titles`], the call being an error (its exit code is not 0).
+fn titles_on_error(name: &str, command: &str, text: &str) -> Vec<String> {
+    let mut failed = result("t1", text);
+    failed["message"]["content"][0]["is_error"] = json!(true);
+    drawn(name, command, failed)
+        .into_iter()
+        .map(|(_, title)| title)
+        .collect()
+}
+
+/// The sessions, each with its title, drawn when `command` is answered by
+/// record `result`: the same stored rows whether they come from the live
+/// ingest, a rebuild over them, or a rebuild from the events alone.
+fn drawn(name: &str, command: &str, result: Value) -> Vec<(String, String)> {
     let t = Temp::new(name);
-    feed(
-        &mut open(&t),
-        &t,
-        None,
-        0,
-        &[shell("t1", command), result("t1", text)],
-    );
+    feed(&mut open(&t), &t, None, 0, &[shell("t1", command), result]);
+    let live = rows(&t);
+    for clear in ["", "DELETE FROM cloud_launches;"] {
+        let db = rusqlite::Connection::open(t.db()).expect("db");
+        db.execute_batch(&format!(
+            "{clear} UPDATE meta SET value = '3' WHERE key = 'model';"
+        ))
+        .expect("an older model");
+        drop(db);
+        open(&t).rebuild_model().expect("rebuild");
+        assert_eq!(rows(&t), live, "rebuilt {clear:?}: {command}");
+    }
     let g = graph(&t);
     cloud_of(&g)
         .iter()
-        .map(|a| a.name.clone().expect("name"))
+        .map(|a| (a.session_id.clone(), a.name.clone().expect("name")))
         .collect()
+}
+
+/// Every stored launch: its id, place, session, title and link.
+fn rows(t: &Temp) -> Vec<String> {
+    let db = Store::open_reader(t.db()).expect("reader");
+    db.prepare("SELECT json_array(id, seq, session_id, title, url) FROM cloud_launches ORDER BY id")
+        .expect("rows")
+        .query_map([], |r| r.get(0))
+        .expect("rows")
+        .collect::<Result<_, _>>()
+        .expect("rows")
 }
 
 /// Reads a roster listing `session` (none when empty) into `store`.
 fn roster(store: &mut Store, session: &str) {
+    roster_with(store, session, None);
+}
+
+/// [`roster`], the session's page being `url`.
+fn roster_with(store: &mut Store, session: &str, url: Option<&str>) {
     let sessions = if session.is_empty() {
         json!([])
     } else {
         json!([{"id": session, "parent_id": null, "title": "Dolor", "status_bucket": "working",
-            "model": "claude-opus-4-6", "tags": ["sit"], "updated_at": "2026-12-03T09:00:00Z"}])
+            "model": "claude-opus-4-6", "tags": ["sit"], "updated_at": "2026-12-03T09:00:00Z",
+            "url": url}])
     };
     let roster = json!({"schema": 1, "written_at": "2026-12-03T10:00:00Z", "sessions": sessions});
     let body = format!("<!-- strate-roster -->\n```json\n{roster}\n```");
@@ -177,11 +219,17 @@ fn a_launch_that_names_no_session_draws_nothing() {
             "{command} {text}"
         );
     }
-    let t = Temp::new("claunch-error");
-    let mut failed = result("t1", PRINTED);
-    failed["message"]["content"][0]["is_error"] = json!(true);
-    feed(&mut open(&t), &t, None, 0, &[shell("t1", LAUNCH), failed]);
-    assert!(cloud_of(&graph(&t)).is_empty());
+}
+
+/// `is_error` is the whole call's: a later command failed, say.
+#[test]
+fn an_error_leaves_the_clis_own_answer_and_drops_a_bare_link() {
+    assert_eq!(
+        titles_on_error("claunch-error", "claude --cloud 'Lorem'; ls nope", PRINTED),
+        ["Lorem"]
+    );
+    assert_eq!(titles("claunch-link", LAUNCH, PAGE), ["Lorem ipsum"]);
+    assert_eq!(titles_on_error("claunch-error-link", LAUNCH, PAGE), [""; 0]);
 }
 
 #[test]
@@ -195,13 +243,65 @@ fn the_launches_of_one_command_pair_with_its_sessions_in_order() {
         titles("claunch-two", two, &format!("{a}\n{a}\n{b}")),
         ["lorem", "Ipsum"]
     );
-    let failed = format!("{{\"ok\":false}}\n{b}");
     assert_eq!(
-        titles("claunch-half", two, &failed),
-        ["session_b2"],
+        titles("claunch-half", two, &format!("{{\"ok\":false}}\n{b}")),
+        [""; 0],
+        "beside an answer, a link is no launch's"
+    );
+    assert_eq!(
+        titles("claunch-same", two, a),
+        ["session_a1"],
         "whose it is, is a guess"
     );
-    assert_eq!(titles("claunch-same", two, a), ["session_a1"]);
+}
+
+/// The CLI answers each launch, a failed one too, so each keeps its own.
+#[test]
+fn a_failed_launch_beside_a_good_one_leaves_the_good_one_its_name() {
+    let two = "claude --cloud 'A' --output-format json; claude --cloud 'B' --output-format json";
+    let (failed, good) = (
+        r#"{"ok":false,"error":"lorem"}"#,
+        r#"{"ok":true,"session_id":"session_b2"}"#,
+    );
+    for (text, want) in [
+        (format!("{failed}\n{good}"), &["B"][..]),
+        (format!("{good}\n{failed}"), &["A"]),
+        (format!("{failed}\n{failed}"), &[]),
+        // One of them said nothing: whose the answer is, is a guess.
+        (good.to_string(), &["session_b2"]),
+        (format!("lorem failed\n{good}\n{good}"), &["session_b2"]),
+        // More answers than launches: some other command's are among them.
+        (format!("{failed}\n{good}\nSession ID: session_c3"), &[]),
+    ] {
+        assert_eq!(titles("claunch-answers", two, &text), want, "{text}");
+    }
+    let titled = r#"{"ok":true,"session_id":"session_b2","title":"Sit"}"#;
+    assert_eq!(titles("claunch-titled", two, titled), ["Sit"]);
+}
+
+#[test]
+fn launches_run_side_by_side_are_drawn_without_a_guessed_name() {
+    let out = "Session ID: session_b2\nSession ID: session_a1";
+    for command in [
+        "claude --cloud 'A' & claude --cloud 'B' & wait",
+        "(claude --cloud 'A') & claude --cloud 'B'",
+        "claude --cloud 'A' 2>&1 | tee a.log & claude --cloud 'B'",
+    ] {
+        assert_eq!(
+            titles("claunch-parallel", command, out),
+            ["session_b2", "session_a1"],
+            "{command}"
+        );
+    }
+    assert_eq!(
+        titles(
+            "claunch-operator",
+            "& 'claude.exe' --cloud 'A' && & claude --cloud 'B'",
+            out
+        ),
+        ["A", "B"],
+        "PowerShell's call operator runs one after the other"
+    );
 }
 
 /// `git log` prints the session link of a commit trailer beside the
@@ -227,6 +327,115 @@ fn a_session_the_result_only_mentions_is_not_taken_for_the_launch() {
         graph(&t)
     };
     assert_eq!(cloud_of(&g)[0].session_id, "session_lorem1");
+}
+
+/// The launch failed, or its output went elsewhere: the one session in the
+/// result is another command's.
+#[test]
+fn a_link_another_command_may_have_printed_is_never_the_launch() {
+    let old = "Claude-Session: https://claude.ai/code/session_old";
+    for (command, text) in [
+        (
+            "claude --cloud 'Lorem'; git log -1",
+            format!("lorem failed\n{old}"),
+        ),
+        ("claude --cloud 'Lorem' > out.txt; git log -1", old.into()),
+        (
+            "claude -p 'Lorem' --environment ccpool_lorem1 --output-format json; git log -1",
+            format!("{{\"ok\":false}}\n{old}"),
+        ),
+        ("claude --cloud 'Lorem' $(git log -1)", old.into()),
+        ("claude --cloud 'Lorem'; env", old.into()),
+        ("claude --cloud 'Lorem'; set", old.into()),
+        ("claude --cloud 'Lorem'; export -p", old.into()),
+        ("claude --cloud 'Lorem' >out.txt", old.into()),
+        ("claude --cloud 'Lorem' 1>> out.txt", old.into()),
+        ("claude --cloud 'Lorem' &> out.txt", old.into()),
+        ("claude --cloud 'Lorem' >& out.txt", old.into()),
+        ("claude --cloud 'Lorem' > >(cd x)", old.into()),
+        ("claude --cloud 'Lorem'", format!("{old}\n{PAGE}")),
+    ] {
+        assert_eq!(
+            titles("claunch-other", command, &text),
+            [""; 0],
+            "{command}"
+        );
+    }
+    let two = "claude --cloud 'A'; claude --cloud 'B'; git log -1";
+    let out = format!("lorem failed\nSession ID: session_b2\n{old}");
+    assert_eq!(titles("claunch-other-two", two, &out), ["session_b2"]);
+}
+
+#[test]
+fn a_bare_link_is_the_launchs_when_nothing_else_in_the_call_prints() {
+    for command in [
+        "claude --cloud 'Lorem'",
+        "cd /work/x && claude --cloud 'Lorem' 2>&1 | tee out.txt",
+        "set -e; export A=1; B=2 C=3; mkdir -p x; claude --cloud 'Lorem' || true; sleep 1",
+        "claude --cloud 'Lorem' 2>/dev/null",
+        "claude --cloud 'Lorem' 2> err.txt >&2",
+        "claude --cloud 'Lorem' < /dev/null 2>&1",
+        "claude --cloud 'Lorem' 2>&1 # git log",
+    ] {
+        assert_eq!(
+            titles("claunch-only", command, PAGE),
+            ["Lorem"],
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn a_session_reads_through_colours_markdown_and_letter_case() {
+    let command = "claude --cloud 'Lorem'; git status";
+    for text in [
+        "\u{1b}[1mSession ID:\u{1b}[0m \u{1b}[36msession_lorem1\u{1b}[0m",
+        "session id: session_lorem1",
+        "SESSION ID: session_lorem1",
+        "- **Session ID:** `session_lorem1`",
+        "\u{1b}]0;Lorem\u{7}Session ID: session_\u{1b}(B\u{1b}[mlorem1",
+    ] {
+        let got = drawn("claunch-look", command, result("t1", text));
+        assert_eq!(got, [("session_lorem1".into(), "Lorem".into())], "{text:?}");
+    }
+    for text in [
+        "The old session ID: session_lorem1",
+        "x_session id: session_lorem1",
+    ] {
+        assert_eq!(titles("claunch-prose", command, text), [""; 0], "{text}");
+    }
+    for text in [
+        "**https://claude.ai/code/session_lorem1**",
+        "_https://claude.ai/code/session_lorem1_.",
+        "\u{1b}[4mhttps://claude.ai/code/session_lorem1\u{1b}[24m",
+    ] {
+        let got = drawn("claunch-marks", LAUNCH, result("t1", text));
+        assert_eq!(
+            got,
+            [("session_lorem1".into(), "Lorem ipsum".into())],
+            "{text:?}"
+        );
+    }
+}
+
+/// Only an object the output prints by itself is the CLI's answer.
+#[test]
+fn a_session_inside_another_commands_json_is_no_answer() {
+    let command = "claude --cloud 'Lorem'; curl -s https://lorem.example";
+    for text in [
+        r#"{"items":[{"session_id":"session_old"},{"ok":false}]}"#,
+        "{\"items\": [\n  \"Session ID: session_old\"\n]}",
+    ] {
+        assert_eq!(titles("claunch-nested", command, text), [""; 0], "{text}");
+    }
+}
+
+/// The failure is the message's to the running session, not the launch's.
+#[test]
+fn a_failed_message_to_a_running_session_is_not_the_launchs_answer() {
+    let command = "claude -p 'Sit' --cloud session_a1 --output-format json; claude --cloud 'Lorem'";
+    let text = format!("{{\"ok\":false,\"session_id\":\"session_a1\"}}\n{PRINTED}");
+    assert_eq!(titles("claunch-message", command, &text), ["Lorem"]);
 }
 
 #[test]
@@ -303,6 +512,30 @@ fn the_rosters_facts_win_while_it_lists_the_session_and_the_launch_outlives_it()
     roster(&mut store, "session_lorem1");
     store.cloud_retain(None).expect("off");
     assert_eq!(facts(&graph(&t)), ("Lorem ipsum".into(), None, false));
+}
+
+#[test]
+fn a_roster_that_gives_no_link_leaves_the_launchs_own() {
+    let t = Temp::new("claunch-roster-url");
+    let mut store = open(&t);
+    let lines = [shell("t1", LAUNCH), result("t1", PRINTED)];
+    feed(&mut store, &t, None, 0, &lines);
+    let theirs = "https://claude.ai/code/session_lorem1/lorem";
+    for (url, want) in [(None, PAGE), (Some(theirs), theirs)] {
+        roster_with(&mut store, "session_lorem1", url);
+        let g = graph(&t);
+        let c = cloud_of(&g)[0].cloud.as_ref().expect("cloud");
+        assert_eq!(c.url.as_deref(), Some(want));
+        assert_eq!(
+            (c.status, &c.tags[..], c.updated_at.as_deref()),
+            (
+                Some(Status::Working),
+                &["sit".to_string()][..],
+                Some("2026-12-03T09:00:00Z")
+            )
+        );
+        assert_eq!(cloud_of(&g)[0].name.as_deref(), Some("Dolor"));
+    }
 }
 
 #[test]

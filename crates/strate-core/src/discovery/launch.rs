@@ -39,6 +39,10 @@ const SUBCOMMANDS: &[&str] = &[
 /// Words that run the command after them.
 const PREFIXES: &[&str] = &["nohup", "exec", "env", "command"];
 
+/// Programs that print nothing of their own (`tee` only passes on what it
+/// is given), beside `export` and `set` ([`is_silent`]).
+const SILENT: &[&str] = &["cd", "mkdir", "sleep", "tee", "true"];
+
 /// `timeout` options that take a value as the next word.
 const TIMEOUT_VALUED: &[&str] = &["-s", "-k", "--signal", "--kill-after"];
 
@@ -48,25 +52,64 @@ const TIMEOUT_VALUED: &[&str] = &["-s", "-k", "--signal", "--kill-after"];
 /// after any environment assignments and `nohup`, `exec`, `env`, `command`
 /// or `timeout [options] <duration>`. Arguments after `--` are not flags.
 /// Text in quotes, comments (`#`, PowerShell `<# … #>`) and heredoc or
-/// here-string bodies is never a command. A heuristic: `env` and `command`
-/// options, `xargs`, `cmd /c`, `Start-Process` and `$( … )` are not read.
+/// here-string bodies is never a command; an unquoted `$( … )` is read as
+/// one. A heuristic: a launch after a shell keyword (`for … do`, `if`,
+/// `time`), in a `$( … )` inside double quotes, behind `env` or `command`
+/// options, or through `xargs`, `cmd /c` or `Start-Process` is not seen.
 pub fn launches(command: &str) -> Vec<Launch> {
-    simple_commands(command)
+    Shell::read(command)
+        .commands
         .iter()
-        .filter_map(|words| launch(words))
+        .filter_map(|c| launch(&c.words))
         .collect()
 }
 
 /// Every cloud launch in `command`, in order, its commands read as
-/// [`launches`] reads them: `--cloud` (or `--remote`, its older name), or
+/// [`launches`] reads them, with the same ones not seen: `--cloud` (or
+/// `--remote`, its older name), or
 /// `-p` with `--environment <id>`. One whose `--cloud` names a session (its
 /// id or its claude.ai/code page) reaches an existing session, so it is no
 /// launch; nor is `-p` with a `--cloud` only the shell knows the value of.
 pub fn cloud_launches(command: &str) -> Vec<CloudLaunch> {
-    simple_commands(command)
+    Shell::read(command)
+        .commands
         .iter()
-        .filter_map(|words| cloud_launch(claude_args(words)?))
+        .filter_map(Simple::cloud_launch)
         .collect()
+}
+
+/// Whether only the cloud launches of `command` can have printed what it
+/// did: each of its commands is one, its stdout not sent to a file, or is
+/// silent.
+pub(crate) fn only_cloud_launches_print(command: &str) -> bool {
+    Shell::read(command)
+        .commands
+        .iter()
+        .all(|c| match c.cloud_launch() {
+            Some(_) => !c.stdout_to_file,
+            None => is_silent(&c.words),
+        })
+}
+
+/// Whether `command` runs any of its commands in the background (`&`), so
+/// what they print comes in no known order.
+pub(crate) fn runs_side_by_side(command: &str) -> bool {
+    Shell::read(command).background
+}
+
+/// Whether simple command `words` prints nothing to its stdout of its own.
+fn is_silent(words: &[String]) -> bool {
+    if words.iter().all(|w| is_assignment(w)) {
+        return true;
+    }
+    let Some(at) = program_at(words) else {
+        return false;
+    };
+    match words[at].as_str() {
+        // Alone, or with `-p`, they list the variables.
+        "export" | "set" => words.get(at + 1).is_some_and(|w| w != "-p"),
+        program => SILENT.contains(&program),
+    }
 }
 
 /// The cloud launch `claude` with `args` makes, if any.
@@ -75,25 +118,21 @@ fn cloud_launch(args: &[String]) -> Option<CloudLaunch> {
     let (mut cloud, mut print, mut environment) = (false, false, false);
     // The words that may be the task, by what they follow.
     let (mut of_cloud, mut of_print, mut bare) = (None, None, None);
-    let mut at = args
-        .iter()
-        .map(String::as_str)
-        .take_while(|w| !is_redirect(w))
-        .peekable();
+    let mut at = args.iter().map(String::as_str).peekable();
     while let Some(arg) = at.next() {
+        if arg == "--" {
+            bare = bare.or(at.next());
+            break;
+        }
+        if !is_flag(arg) {
+            bare = bare.or(Some(arg));
+            continue;
+        }
         let (flag, joined) = match arg.split_once('=') {
             Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
             _ => (arg, None),
         };
-        if flag == "--" {
-            bare = bare.or(at.next());
-            break;
-        }
-        if !flag.starts_with('-') {
-            bare = bare.or(Some(arg));
-            continue;
-        }
-        let value = joined.or_else(|| at.next_if(|w| !w.starts_with('-')));
+        let value = joined.or_else(|| at.next_if(|w| !is_flag(w)));
         match flag {
             "--cloud" | "--remote" => (cloud, of_cloud) = (true, value),
             "-p" | "--print" => (print, of_print) = (true, value),
@@ -130,10 +169,11 @@ fn is_expansion(word: &str) -> bool {
     word.starts_with(['$', '`'])
 }
 
-/// `>`, `2>`, `<`: what follows is a file, not an argument.
-fn is_redirect(word: &str) -> bool {
-    word.trim_start_matches(|c: char| c.is_ascii_digit())
-        .starts_with(['>', '<'])
+/// Whether `word` is an option: `-x`, `--name` or `--name=some value`, not
+/// text that starts with a dash (`- fix a`).
+fn is_flag(word: &str) -> bool {
+    let name = word.split_once('=').map_or(word, |(name, _)| name);
+    name.starts_with('-') && !name.contains(char::is_whitespace)
 }
 
 /// Where the program of simple command `words` sits, past its prefixes.
@@ -214,134 +254,253 @@ fn is_assignment(word: &str) -> bool {
     })
 }
 
-/// `command` split into simple commands, each a list of words with their
-/// quotes removed. `;`, `&`, `|`, `(`, `)` and newlines separate commands;
-/// `#` at a word's start comments to the line's end, and `<#` to the next
-/// `#>` (PowerShell's block comment); a heredoc's body
-/// (`<<EOF` up to its `EOF` line) and a PowerShell here-string (`@'` up to
-/// `'@`) are skipped. Bash quoting, except that an unquoted backslash
-/// escapes only whitespace, a quote or a separator, so a Windows path
-/// keeps its backslashes.
-fn simple_commands(command: &str) -> Vec<Vec<String>> {
-    let chars: Vec<char> = command.chars().collect();
-    let mut out: Vec<Vec<String>> = vec![Vec::new()];
-    let mut word: Option<String> = None;
-    let mut heredocs: Vec<String> = Vec::new();
-    let mut i = 0;
-    let end = |out: &mut Vec<Vec<String>>, word: &mut Option<String>| {
-        if let Some(w) = word.take() {
-            out.last_mut().expect("a command").push(w);
-        }
-    };
-    while i < chars.len() {
-        let c = chars[i];
-        match c {
-            '\'' => {
-                let w = word.get_or_insert_with(String::new);
-                i += 1;
-                while i < chars.len() && chars[i] != '\'' {
-                    w.push(chars[i]);
+/// One simple command: its words with their quotes removed, but its
+/// redirects and their targets.
+#[derive(Debug, Default)]
+struct Simple {
+    words: Vec<String>,
+    /// Its stdout goes to a file (`> f`, `&> f`), not to the result.
+    stdout_to_file: bool,
+}
+
+impl Simple {
+    fn cloud_launch(&self) -> Option<CloudLaunch> {
+        cloud_launch(claude_args(&self.words)?)
+    }
+}
+
+/// The redirect whose target is the next word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Redirect {
+    /// The target tells no more.
+    Known,
+    /// `>&`: stdout goes to a file unless the target is a descriptor.
+    StdoutTo,
+}
+
+/// A shell command as it is read, then its simple commands.
+#[derive(Debug, Default)]
+struct Shell {
+    commands: Vec<Simple>,
+    /// One of them runs in the background: a `&` after it.
+    background: bool,
+    /// The word being read.
+    word: Option<String>,
+    redirect: Option<Redirect>,
+}
+
+impl Shell {
+    /// `command` split into simple commands. `;`, `&`, `|`, `(`, `)` and
+    /// newlines separate them; `#` at a word's start comments to the line's
+    /// end, and `<#` to the next `#>` (PowerShell's block comment); an
+    /// unquoted redirect (`2>&1`, `> f`, `&> f`, `<<< x`) goes with its
+    /// target; a heredoc's body (`<<EOF` up to its `EOF` line) and a
+    /// PowerShell here-string (`@'` up to `'@`) are skipped. Bash quoting,
+    /// except that an unquoted backslash escapes only whitespace, a quote, a
+    /// separator or an angle bracket, so a Windows path keeps its
+    /// backslashes.
+    fn read(command: &str) -> Self {
+        let chars: Vec<char> = command.chars().collect();
+        let mut out = Self {
+            commands: vec![Simple::default()],
+            ..Self::default()
+        };
+        let mut heredocs: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            match c {
+                '\'' => {
+                    let w = out.word.get_or_insert_with(String::new);
+                    i += 1;
+                    while i < chars.len() && chars[i] != '\'' {
+                        w.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                '"' => {
+                    let w = out.word.get_or_insert_with(String::new);
+                    i += 1;
+                    while i < chars.len() && chars[i] != '"' {
+                        if chars[i] == '\\'
+                            && chars
+                                .get(i + 1)
+                                .is_some_and(|n| matches!(n, '$' | '`' | '"' | '\\' | '\n'))
+                        {
+                            i += 1;
+                        }
+                        w.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                '\\' => match chars.get(i + 1) {
+                    Some('\n') => i += 1,
+                    Some(&n) if n.is_whitespace() || "'\";&|()#<>".contains(n) => {
+                        out.push(n);
+                        i += 1;
+                    }
+                    _ => out.push(c),
+                },
+                '#' if out.word.is_none() => {
+                    while i + 1 < chars.len() && chars[i + 1] != '\n' {
+                        i += 1;
+                    }
+                }
+                '<' if out.word.is_none() && chars.get(i + 1) == Some(&'#') => {
+                    i += 2;
+                    while i < chars.len() && !(chars[i] == '#' && chars.get(i + 1) == Some(&'>')) {
+                        i += 1;
+                    }
                     i += 1;
                 }
-            }
-            '"' => {
-                let w = word.get_or_insert_with(String::new);
-                i += 1;
-                while i < chars.len() && chars[i] != '"' {
-                    if chars[i] == '\\'
-                        && chars
-                            .get(i + 1)
-                            .is_some_and(|n| matches!(n, '$' | '`' | '"' | '\\' | '\n'))
+                '@' if out.word.is_none() && matches!(chars.get(i + 1), Some('\'' | '"')) => {
+                    let close = [chars[i + 1], '@'];
+                    i += 2;
+                    while i < chars.len()
+                        && !(chars[i] == '\n' && chars.get(i + 1..i + 3) == Some(&close[..]))
                     {
                         i += 1;
                     }
-                    w.push(chars[i]);
-                    i += 1;
+                    i += 2;
+                    out.word = Some(String::new());
                 }
-            }
-            '\\' => match chars.get(i + 1) {
-                Some('\n') => i += 1,
-                Some(&n) if n.is_whitespace() || "'\";&|()#".contains(n) => {
-                    word.get_or_insert_with(String::new).push(n);
-                    i += 1;
-                }
-                _ => word.get_or_insert_with(String::new).push(c),
-            },
-            '#' if word.is_none() => {
-                while i + 1 < chars.len() && chars[i + 1] != '\n' {
-                    i += 1;
-                }
-            }
-            '<' if word.is_none() && chars.get(i + 1) == Some(&'#') => {
-                i += 2;
-                while i < chars.len() && !(chars[i] == '#' && chars.get(i + 1) == Some(&'>')) {
-                    i += 1;
-                }
-                i += 1;
-            }
-            '@' if word.is_none() && matches!(chars.get(i + 1), Some('\'' | '"')) => {
-                let close = [chars[i + 1], '@'];
-                i += 2;
-                while i < chars.len()
-                    && !(chars[i] == '\n' && chars.get(i + 1..i + 3) == Some(&close[..]))
-                {
-                    i += 1;
-                }
-                i += 2;
-                word = Some(String::new());
-            }
-            '<' if chars.get(i + 1) == Some(&'<') && chars.get(i + 2) != Some(&'<') => {
-                end(&mut out, &mut word);
-                i += 2;
-                if chars.get(i) == Some(&'-') {
-                    i += 1;
-                }
-                while chars.get(i).is_some_and(|c| *c == ' ' || *c == '\t') {
-                    i += 1;
-                }
-                let mut delimiter = String::new();
-                while let Some(&c) = chars.get(i) {
-                    if c.is_whitespace() || ";&|<>()".contains(c) {
-                        break;
+                '<' if chars.get(i + 1) == Some(&'<') && chars.get(i + 2) != Some(&'<') => {
+                    out.descriptor(&chars[..i]);
+                    out.end_word();
+                    i += 2;
+                    if chars.get(i) == Some(&'-') {
+                        i += 1;
                     }
-                    if c != '\'' && c != '"' {
-                        delimiter.push(c);
+                    while chars.get(i).is_some_and(|c| *c == ' ' || *c == '\t') {
+                        i += 1;
                     }
-                    i += 1;
-                }
-                heredocs.push(delimiter);
-                continue;
-            }
-            '\n' => {
-                end(&mut out, &mut word);
-                out.push(Vec::new());
-                for delimiter in heredocs.drain(..) {
-                    loop {
-                        let start = i + 1;
-                        let stop = chars[start.min(chars.len())..]
-                            .iter()
-                            .position(|c| *c == '\n')
-                            .map_or(chars.len(), |p| start + p);
-                        let line: String = chars[start.min(stop)..stop].iter().collect();
-                        i = stop;
-                        if line.trim() == delimiter || stop >= chars.len() {
+                    let mut delimiter = String::new();
+                    while let Some(&c) = chars.get(i) {
+                        if c.is_whitespace() || ";&|<>()".contains(c) {
                             break;
+                        }
+                        if c != '\'' && c != '"' {
+                            delimiter.push(c);
+                        }
+                        i += 1;
+                    }
+                    heredocs.push(delimiter);
+                    continue;
+                }
+                '<' | '>' => {
+                    i = out.start_redirect(&chars, i);
+                    continue;
+                }
+                '&' if chars.get(i + 1) == Some(&'>') => {
+                    i = out.start_redirect(&chars, i);
+                    continue;
+                }
+                '\n' => {
+                    out.end_command();
+                    for delimiter in heredocs.drain(..) {
+                        loop {
+                            let start = i + 1;
+                            let stop = chars[start.min(chars.len())..]
+                                .iter()
+                                .position(|c| *c == '\n')
+                                .map_or(chars.len(), |p| start + p);
+                            let line: String = chars[start.min(stop)..stop].iter().collect();
+                            i = stop;
+                            if line.trim() == delimiter || stop >= chars.len() {
+                                break;
+                            }
                         }
                     }
                 }
+                '&' if chars.get(i + 1) == Some(&'&') => {
+                    out.end_command();
+                    i += 1;
+                }
+                '&' => {
+                    // With no command before it, PowerShell's call operator.
+                    let before = chars[..i].iter().rev().find(|c| !matches!(c, ' ' | '\t'));
+                    out.background |= before.is_some_and(|c| !"\n;&|({=".contains(*c));
+                    out.end_command();
+                }
+                ';' | '|' | '(' | ')' => out.end_command(),
+                c if c.is_whitespace() => out.end_word(),
+                c => out.push(c),
             }
-            ';' | '&' | '|' | '(' | ')' => {
-                end(&mut out, &mut word);
-                out.push(Vec::new());
-            }
-            c if c.is_whitespace() => end(&mut out, &mut word),
-            c => word.get_or_insert_with(String::new).push(c),
+            i += 1;
         }
-        i += 1;
+        out.end_command();
+        out.commands.retain(|c| !c.words.is_empty());
+        out
     }
-    end(&mut out, &mut word);
-    out.retain(|words| !words.is_empty());
-    out
+
+    fn push(&mut self, c: char) {
+        self.word.get_or_insert_with(String::new).push(c);
+    }
+
+    fn current(&mut self) -> &mut Simple {
+        self.commands.last_mut().expect("a command")
+    }
+
+    fn end_word(&mut self) {
+        let Some(word) = self.word.take() else {
+            return;
+        };
+        match self.redirect.take() {
+            None => self.current().words.push(word),
+            Some(Redirect::Known) => {}
+            Some(Redirect::StdoutTo) => {
+                self.current().stdout_to_file |=
+                    word != "-" && !word.chars().all(|c| c.is_ascii_digit());
+            }
+        }
+    }
+
+    fn end_command(&mut self) {
+        self.end_word();
+        self.redirect = None;
+        self.commands.push(Simple::default());
+    }
+
+    /// Takes the word a redirect comes right after, when it is its
+    /// descriptor: unquoted digits, or PowerShell's `*` (every stream).
+    /// `read` is the command up to the redirect.
+    fn descriptor(&mut self, read: &[char]) -> Option<String> {
+        self.word.take_if(|w| {
+            let unquoted = read.ends_with(&w.chars().collect::<Vec<_>>());
+            unquoted && (w == "*" || !w.is_empty() && w.chars().all(|c| c.is_ascii_digit()))
+        })
+    }
+
+    /// Reads the redirect at `chars[at]` (`>`, `<`, or the `&` of `&>`), but
+    /// not its target, and returns where it ends.
+    fn start_redirect(&mut self, chars: &[char], mut at: usize) -> usize {
+        let both = chars[at] == '&';
+        let of_stdout = both
+            || self
+                .descriptor(&chars[..at])
+                .is_none_or(|d| d == "1" || d == "*");
+        self.end_word();
+        at += usize::from(both);
+        let input = chars[at] == '<';
+        at += 1;
+        let next = chars.get(at);
+        let to_descriptor = next == Some(&'&');
+        at += match next {
+            // A here-string: the heredoc's `<<` is read before.
+            Some('<') if input => 2,
+            Some('>' | '&') => 1,
+            Some('|') if !input => 1,
+            _ => 0,
+        };
+        let stdout = of_stdout && !input;
+        self.current().stdout_to_file |= stdout && !to_descriptor;
+        self.redirect = Some(if stdout && to_descriptor {
+            Redirect::StdoutTo
+        } else {
+            Redirect::Known
+        });
+        at
+    }
 }
 
 #[cfg(test)]
@@ -506,6 +665,69 @@ mod tests {
                     task: Some("Dolor".into())
                 }
             ]
+        );
+    }
+
+    #[test]
+    fn a_quoted_angle_bracket_is_text_and_a_redirect_is_skipped_with_its_target() {
+        for command in [
+            "claude -p \"<task>Fix it</task>\" --environment e1",
+            "claude --cloud '<task>Fix it</task>'",
+            r"claude --cloud \<task\>Fix\ it\</task\>",
+            "claude 2>/dev/null --cloud '<task>Fix it</task>'",
+            "claude > out.txt --cloud '<task>Fix it</task>' 2>&1",
+            "claude --cloud 2> 'err file.txt' '<task>Fix it</task>'",
+            "claude &> out.txt --cloud '<task>Fix it</task>'",
+            "claude &>>out.txt --cloud '<task>Fix it</task>'",
+            "claude >& out.txt --cloud '<task>Fix it</task>'",
+            "claude >| out.txt --cloud '<task>Fix it</task>'",
+            "claude *>&1 --cloud '<task>Fix it</task>'",
+            "claude < in.txt --cloud '<task>Fix it</task>'",
+            "claude <<< 'lorem' --cloud '<task>Fix it</task>'",
+            "claude 0<<EOF --cloud '<task>Fix it</task>'\nlorem\nEOF",
+        ] {
+            assert_eq!(
+                cloud_launches(command),
+                [task("<task>Fix it</task>")],
+                "{command:?}"
+            );
+        }
+        let both = CloudLaunch {
+            name: Some("lorem".into()),
+            task: Some("> quoted".into()),
+        };
+        for command in [
+            "claude --cloud \"> quoted\" -n lorem",
+            "claude --cloud '> quoted' 2>&1 -n lorem",
+        ] {
+            assert_eq!(cloud_launches(command), std::slice::from_ref(&both));
+        }
+        assert_eq!(
+            cloud_launches("claude --cloud '2'>out.txt"),
+            [task("2")],
+            "a quoted number is no descriptor"
+        );
+        assert_eq!(launches("claude 2>&1 --bg > out.txt -n a"), [named("a")]);
+        assert_eq!(launches("echo x > claude --bg"), []);
+    }
+
+    #[test]
+    fn a_task_that_starts_with_a_dash_is_no_flag() {
+        for text in ["- fix a\n- fix b", "--lorem ipsum=1", "-p is broken"] {
+            for command in [
+                format!("claude --cloud '{text}'"),
+                format!("claude -p '{text}' --environment ccpool_lorem1"),
+                format!("claude --cloud --output-format json '{text}'"),
+            ] {
+                assert_eq!(cloud_launches(&command), [task(text)], "{command:?}");
+            }
+        }
+        assert_eq!(
+            cloud_launches("claude --cloud 'Lorem' '--name=sit amet'"),
+            [CloudLaunch {
+                name: Some("sit amet".into()),
+                task: Some("Lorem".into())
+            }]
         );
     }
 

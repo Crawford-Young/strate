@@ -580,7 +580,7 @@ export const auditRefresh = (): Promise<void> => invoke('audit_refresh')
 
 /**
  * Opens a cloud session's page in the default browser. The capability lets the opener open only
- * `https://claude.ai/code/*`, the only links the roster keeps.
+ * `https://claude.ai/code/*`, the only links strate keeps from the roster or a launch's output.
  */
 export const openCloudSession = (url: string): Promise<void> => openUrl(url)
 

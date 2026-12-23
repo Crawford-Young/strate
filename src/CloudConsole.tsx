@@ -86,7 +86,7 @@ export function CloudConsole({ agent, cloud, roster, labelledBy }: CloudConsoleP
       </dl>
       {!listed && (
         <p className="mt-3 text-xs text-muted-foreground">
-          Started from this session; its state is only on claude.ai.
+          Started by an agent on this tab; its state is only on claude.ai.
         </p>
       )}
       {listed && roster?.error != null && (

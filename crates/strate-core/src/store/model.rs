@@ -85,7 +85,8 @@ pub enum Lane {
     /// Any other orchestrator: a session someone typed into.
     Interactive,
     /// A claude.ai/code session, from the company's roster (#178,
-    /// [`crate::cloud`]); never an agent row.
+    /// [`crate::cloud`]) or started by a local agent (#113,
+    /// `store/cloud_launch.rs`); never an agent row.
     Cloud,
 }
 

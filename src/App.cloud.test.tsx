@@ -290,7 +290,9 @@ describe('a cloud session launched from a local tab (#113)', () => {
     expect(screen.getByRole('button', { name: /Lorem task/ })).toHaveTextContent('unknown')
     expect(screen.getByRole('tab', { name: /Local lead/ })).not.toHaveTextContent('needs you')
     const panel = consolePanel()
-    expect(panel).toHaveTextContent('Started from this session; its state is only on claude.ai.')
+    expect(panel).toHaveTextContent(
+      'Started by an agent on this tab; its state is only on claude.ai.',
+    )
     fireEvent.click(within(panel).getByRole('button', { name: 'Open in claude.ai' }))
     expect(openCloudSession).toHaveBeenCalledWith('https://claude.ai/code/session_lorem9')
     expect(agentTranscript).not.toHaveBeenCalled()

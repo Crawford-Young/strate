@@ -317,7 +317,7 @@ describe('Console', () => {
   it('has no violations on a cloud launch no roster lists', async () => {
     await showLive()
     const panel = await openNode(/launched/)
-    within(panel).getByText(/Started from this session/)
+    within(panel).getByText(/Started by an agent on this tab/)
     expect(await violations(panel)).toEqual([])
   })
 

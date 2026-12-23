@@ -11,11 +11,15 @@ CREATE TABLE cloud_launches (
     tool_use_id TEXT NOT NULL,
     seq INTEGER NOT NULL,
     at TEXT,
-    -- The command's `--name`, and its task's first line.
+    -- The command's `--name`, and its task's first line; neither when it runs
+    -- several at once, as which session is whose is then unknown.
     name TEXT,
     task TEXT,
     -- The sessions the command itself names (a JSON array): not started by it.
     mentions TEXT NOT NULL,
+    -- 1 when nothing else in the call can print a session link, so a bare
+    -- link in its result is a launch's.
+    links INTEGER NOT NULL,
     -- NULL until its tool_result names it: never drawn before.
     session_id TEXT,
     title TEXT,

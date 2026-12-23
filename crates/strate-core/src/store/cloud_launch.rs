@@ -2,13 +2,16 @@
 //! migration 0029), drawn under it on its own tab.
 //!
 //! A command only makes a candidate ([`cloud_launches`]). It is drawn once
-//! its tool_result names the session it started: a claude.ai/code link, a
-//! `Session ID:` line or a JSON `session_id`. An error, or a result that
-//! names none, draws nothing. The launches of one command pair with the
-//! distinct sessions of its result in order; when the counts differ, which
-//! is whose is a guess, so the name and task are left out of the title. A
-//! link alone may be one the output only mentions (a commit trailer, say),
-//! so with more sessions than launches only the CLI's own answers count.
+//! its tool_result names the session it started. The CLI's own answers say
+//! which: a JSON object with a `session_id` or with `"ok": false`, or a
+//! `Session ID:` line. As many answers as launches pair in order, a failed
+//! launch getting no session. With fewer, whose each is is a guess, so the
+//! command's name and task are left out of the title; with more, some are
+//! another command's, and nothing is drawn. A claude.ai/code link beside an
+//! answer only gives its session's page. With no answer, links are read as
+//! the launches' own only when nothing else in the call can have printed
+//! them ([`only_cloud_launches_print`]), the call is no error, and they are
+//! no more than the launches; one may else be a commit trailer, say.
 //!
 //! Nothing local says how the session is doing. While the roster
 //! ([`super::cloud`]) lists it, the roster's facts are drawn; else its
@@ -27,7 +30,7 @@ use super::cloud::{self, CloudAgent, CloudRoster, Session};
 use super::model::{result_event, result_text};
 use super::views::{AgentState, GraphAgent, GraphEdge};
 use crate::cloud::{URL_BASE, session_url};
-use crate::discovery::cloud_launches;
+use crate::discovery::{cloud_launches, only_cloud_launches_print, runs_side_by_side};
 
 /// Launch row `n` is drawn as agent `LAUNCH_IDS - n`: below every roster
 /// id (a small row id, negated), and exact in a JS number.
@@ -39,8 +42,6 @@ struct Named {
     session_id: String,
     title: Option<String>,
     url: Option<String>,
-    /// By JSON or its label, as the CLI answers; not by a link alone.
-    answered: bool,
 }
 
 fn blocks(value: &Value) -> &[Value] {
@@ -66,21 +67,27 @@ pub(super) fn record(conn: &Connection, agent: i64, value: &Value, stored: bool)
                     continue;
                 }
                 let mentions = serde_json::to_string(&ids(command)).expect("strings serialize");
+                let links = only_cloud_launches_print(command);
+                // Which session is whose is unknown when they ran at once.
+                let told = found.len() == 1 || !runs_side_by_side(command);
                 for (seq, launch) in found.iter().enumerate() {
-                    let task = launch.task.as_deref().and_then(|t| t.trim().lines().next());
+                    let name = launch.name.as_deref().filter(|_| told);
+                    let task = launch.task.as_deref().filter(|_| told);
+                    let task = task.and_then(|t| t.trim().lines().next());
                     conn.prepare_cached(
                         "INSERT OR IGNORE INTO cloud_launches
-                             (agent, tool_use_id, seq, at, name, task, mentions)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                             (agent, tool_use_id, seq, at, name, task, mentions, links)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     )?
                     .execute(params![
                         agent,
                         id,
                         seq as i64,
                         value["timestamp"].as_str(),
-                        launch.name.as_deref().map(str::trim),
+                        name.map(str::trim),
                         task.map(str::trim),
                         mentions,
+                        links,
                     ])?;
                 }
                 if stored && let Some(raw) = result_event(conn, agent, id)? {
@@ -107,33 +114,54 @@ fn result_in(conn: &Connection, id: &str, raw: &str) -> Result<()> {
     }
 }
 
-/// Gives launches `id` the sessions tool_result `block` of `value` names.
+/// Gives launches `id` the sessions tool_result `block` of `value` names,
+/// unless an earlier result named some.
 fn result(conn: &Connection, id: &str, value: &Value, block: &Value) -> Result<()> {
-    type Launch = (i64, Option<String>, Option<String>, String);
+    struct Launch {
+        row: i64,
+        name: Option<String>,
+        task: Option<String>,
+        mentions: String,
+        links: bool,
+        named: bool,
+    }
     let launches: Vec<Launch> = conn
         .prepare_cached(
-            "SELECT id, coalesce(name, ''), task, mentions FROM cloud_launches
-             WHERE tool_use_id = ?1 AND session_id IS NULL ORDER BY seq",
+            "SELECT id, name, task, mentions, links, session_id IS NOT NULL
+             FROM cloud_launches WHERE tool_use_id = ?1 ORDER BY seq",
         )?
-        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .query_map([id], |r| {
+            Ok(Launch {
+                row: r.get(0)?,
+                name: r.get(1)?,
+                task: r.get(2)?,
+                mentions: r.get(3)?,
+                links: r.get(4)?,
+                named: r.get(5)?,
+            })
+        })?
         .collect::<Result<_>>()?;
-    if launches.is_empty() || block["is_error"] == true {
+    let Some(first) = launches.first() else {
+        return Ok(());
+    };
+    if launches.iter().any(|l| l.named) {
         return Ok(());
     }
-    let mentions: Vec<String> = serde_json::from_str(&launches[0].3).unwrap_or_default();
-    let mut found = named(&result_text(value, block), &mentions);
+    let mentions: Vec<String> = serde_json::from_str(&first.mentions).unwrap_or_default();
+    let links = first.links && block["is_error"] != true;
+    let found = named(&result_text(value, block), &mentions, links);
     if found.len() > launches.len() {
-        found.retain(|s| s.as_ref().is_some_and(|s| s.answered));
+        return Ok(());
     }
     let paired = found.len() == launches.len();
-    for ((row, name, task, _), session) in launches.into_iter().zip(found) {
+    for (launch, session) in launches.into_iter().zip(found) {
         let Some(session) = session else { continue };
-        let name = name.filter(|n| paired && !n.is_empty());
-        let title = name.or(session.title).or(task.filter(|_| paired));
+        let name = launch.name.filter(|_| paired);
+        let title = name.or(session.title).or(launch.task.filter(|_| paired));
         conn.prepare_cached(
             "UPDATE cloud_launches SET session_id = ?2, title = ?3, url = ?4 WHERE id = ?1",
         )?
-        .execute(params![row, session.session_id, title, session.url])?;
+        .execute(params![launch.row, session.session_id, title, session.url])?;
     }
     Ok(())
 }
@@ -163,50 +191,105 @@ fn linked(url: &str) -> Option<(&str, &str)> {
     (session_url(page) && (rest.is_empty() || rest.starts_with('/'))).then_some((id, page))
 }
 
-/// The distinct sessions tool_result `text` names, in order, but those in
-/// `mentions`; `None` for each JSON answer that says its launch failed.
-fn named(text: &str, mentions: &[String]) -> Vec<Option<Named>> {
-    let mut out: Vec<Option<Named>> = Vec::new();
-    let mut add = |id: &str, title: Option<&str>, url: Option<&str>, answered: bool| {
-        if mentions.iter().any(|m| m == id) {
-            return;
+/// `text` without its terminal escapes: colours, titles, hyperlinks.
+fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
         }
-        let url = url.map(str::to_string);
-        match out.iter_mut().flatten().find(|n| n.session_id == id) {
-            Some(known) => {
-                known.url = known.url.take().or(url);
-                known.answered |= answered;
+        match chars.peek() {
+            Some('[') => {
+                chars.next();
+                while chars.next_if(|c| matches!(c, ' '..='?')).is_some() {}
+                chars.next_if(|c| matches!(c, '@'..='~'));
             }
-            None => out.push(Some(Named {
-                session_id: id.to_string(),
-                title: title
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-                    .map(str::to_string),
-                url,
-                answered,
-            })),
+            // Up to a BEL or the escape that ends it.
+            Some(']') => {
+                while chars
+                    .next_if(|c| !matches!(c, '\u{7}' | '\u{1b}' | '\n'))
+                    .is_some()
+                {}
+                chars.next_if_eq(&'\u{7}');
+            }
+            _ => {
+                while chars.next_if(|c| matches!(c, ' '..='/')).is_some() {}
+                chars.next_if(|c| !c.is_control());
+            }
         }
-    };
-    let mut failed = Vec::new();
+    }
+    out
+}
+
+const LABEL: &str = "session id:";
+
+/// The session a `Session ID:` line at `text[at..]` names: only
+/// punctuation may come before it on its line.
+fn labelled(text: &str, at: usize) -> Option<&str> {
+    let (label, value) = text[at..].split_at_checked(LABEL.len())?;
+    let line = text[..at].rsplit(['\n', '\r']).next()?;
+    if !label.eq_ignore_ascii_case(LABEL) || line.contains(char::is_alphanumeric) {
+        return None;
+    }
+    id_at(value.trim_start_matches(|c: char| c.is_whitespace() || "*_`\"".contains(c)))
+}
+
+/// Adds an answer that names session `id`, or what it says beyond the one
+/// already in `answers`.
+fn add(answers: &mut Vec<Option<Named>>, id: &str, title: Option<&str>, url: Option<&str>) {
+    let title = title.map(str::trim).filter(|t| !t.is_empty());
+    let (title, url) = (title.map(str::to_string), url.map(str::to_string));
+    match answers.iter_mut().flatten().find(|n| n.session_id == id) {
+        Some(known) => {
+            known.title = known.title.take().or(title);
+            known.url = known.url.take().or(url);
+        }
+        None => answers.push(Some(Named {
+            session_id: id.to_string(),
+            title,
+            url,
+        })),
+    }
+}
+
+/// The CLI's answers in tool_result `text`, in order: the distinct sessions
+/// it says it started, and `None` for each launch it says failed. When it
+/// holds none, the distinct sessions it links to, if `links` may be the
+/// launches' own. The sessions in `mentions` are left out.
+fn named(text: &str, mentions: &[String], links: bool) -> Vec<Option<Named>> {
+    let text = &plain(text);
+    let mentioned = |id: &str| mentions.iter().any(|m| m == id);
+    let mut answers: Vec<Option<Named>> = Vec::new();
+    let mut linked_to: Vec<Named> = Vec::new();
     let mut at = 0;
-    while let Some(next) = text[at..].find(['{', 'h', 'S']) {
+    // Where the last JSON object that is no answer ends: an object inside it
+    // is none either.
+    let mut within = 0;
+    while let Some(next) = text[at..].find(['{', 'h', 'S', 's']) {
         at += next;
         let rest = &text[at..];
-        if rest.starts_with('{') {
+        if rest.starts_with('{') && at >= within {
             let mut json = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
             if let Some(Ok(value)) = json.next() {
+                let end = at + json.byte_offset();
                 let id = value["session_id"].as_str();
-                if value["ok"] == false {
-                    failed.push(at);
-                    at += json.byte_offset();
-                    continue;
-                }
-                if let Some(id) = id.filter(|id| id_at(id) == Some(id)) {
-                    let url = value["url"].as_str().and_then(linked);
-                    let url = url.filter(|(of, _)| *of == id).map(|(_, page)| page);
-                    add(id, value["title"].as_str(), url, true);
-                    at += json.byte_offset();
+                let id = id.filter(|id| id_at(id) == Some(id));
+                let failed = value["ok"] == false;
+                if !failed && id.is_none() {
+                    within = end;
+                } else {
+                    at = end;
+                    match id {
+                        Some(id) if mentioned(id) => {}
+                        Some(id) if !failed => {
+                            let url = value["url"].as_str().and_then(linked);
+                            let url = url.filter(|(of, _)| *of == id).map(|(_, page)| page);
+                            add(&mut answers, id, value["title"].as_str(), url);
+                        }
+                        _ => answers.push(None),
+                    }
                     continue;
                 }
             }
@@ -214,24 +297,36 @@ fn named(text: &str, mentions: &[String]) -> Vec<Option<Named>> {
             let end = rest
                 .find(|c: char| c.is_whitespace() || c.is_control() || "\"'`<>()[]{}".contains(c))
                 .unwrap_or(rest.len());
-            if let Some((id, page)) = linked(rest[..end].trim_end_matches(['.', ',', ';', ':'])) {
-                add(id, None, Some(page), false);
+            // Its sentence's punctuation, or markdown's emphasis.
+            let url = rest[..end].trim_end_matches(['.', ',', ';', ':', '*', '_']);
+            if let Some((id, page)) = linked(url)
+                && !mentioned(id)
+                && linked_to.iter().all(|l| l.session_id != id)
+            {
+                linked_to.push(Named {
+                    session_id: id.to_string(),
+                    title: None,
+                    url: Some(page.to_string()),
+                });
             }
             at += end;
             continue;
-        } else if let Some(id) = rest
-            .strip_prefix("Session ID:")
-            .and_then(|r| id_at(r.trim_start()))
+        } else if at >= within
+            && let Some(id) = labelled(text, at)
+            && !mentioned(id)
         {
-            add(id, None, None, true);
+            add(&mut answers, id, None, None);
         }
         at += 1;
     }
-    // Which launch failed is known only when nothing else was named.
-    if !failed.is_empty() && out.is_empty() {
-        out.resize(failed.len(), None);
+    if answers.is_empty() && links {
+        return linked_to.into_iter().map(Some).collect();
     }
-    out
+    for known in answers.iter_mut().flatten() {
+        let link = linked_to.iter().find(|l| l.session_id == known.session_id);
+        known.url = known.url.take().or(link.and_then(|l| l.url.clone()));
+    }
+    answers
 }
 
 /// The stored tool_results of launches that have no session yet, in one
@@ -335,18 +430,19 @@ pub(super) fn draw(
         if known.is_some() && roster.is_none() {
             roster = cloud::cloud_roster(conn)?;
         }
-        let session = known.unwrap_or_else(|| Session {
+        let mut session = known.unwrap_or_else(|| Session {
             title: title.unwrap_or_else(|| session_id.clone()),
             session_id,
             model: None,
             state: AgentState::Idle,
             cloud: CloudAgent {
                 status: None,
-                url,
+                url: None,
                 tags: Vec::new(),
                 updated_at: None,
             },
         });
+        session.cloud.url = session.cloud.url.or(url);
         let (id, parent) = (LAUNCH_IDS - row, drawn(launcher).unwrap_or(head));
         edges.push(GraphEdge {
             kind: "directs".into(),
@@ -365,12 +461,11 @@ mod tests {
     const S1: &str = "session_lorem1";
     const PAGE1: &str = "https://claude.ai/code/session_lorem1";
 
-    fn one(title: Option<&str>, url: Option<&str>, answered: bool) -> Vec<Option<Named>> {
+    fn one(title: Option<&str>, url: Option<&str>) -> Vec<Option<Named>> {
         vec![Some(Named {
             session_id: S1.into(),
             title: title.map(Into::into),
             url: url.map(Into::into),
-            answered,
         })]
     }
 
@@ -394,6 +489,11 @@ mod tests {
                 Some(PAGE1),
             ),
             (
+                "Session ID: session_lorem1\n{\"session_id\":\"session_lorem1\",\"title\":\"Lorem\"}",
+                Some("Lorem"),
+                None,
+            ),
+            (
                 r#"{"ok":true,"session_id":"session_lorem1","url":"https://claude.ai/code/session_other"}"#,
                 None,
                 None,
@@ -404,8 +504,10 @@ mod tests {
                 None,
             ),
         ] {
+            assert_eq!(named(text, &[], true), one(title, url), "{text}");
             let answered = !text.starts_with("Lorem (");
-            assert_eq!(named(text, &[]), one(title, url, answered), "{text}");
+            let want = if answered { one(title, url) } else { vec![] };
+            assert_eq!(named(text, &[], false), want, "{text}");
         }
     }
 
@@ -421,11 +523,30 @@ mod tests {
             "https://claude.ai/code/",
             r#"{"ok":true,"session_id":"lorem ipsum"}"#,
         ] {
-            assert_eq!(named(text, &[]), [], "{text}");
+            assert_eq!(named(text, &[], true), [], "{text}");
         }
         let failed = r#"{"ok":false,"session_id":"session_lorem1","url":"https://claude.ai/code/session_lorem1"}"#;
-        assert_eq!(named(failed, &[]), [None]);
-        assert_eq!(named(PAGE1, &[S1.into()]), [], "the command named it");
+        assert_eq!(named(failed, &[], true), [None]);
+        for text in [PAGE1, "Session ID: session_lorem1", failed] {
+            assert_eq!(named(text, &[S1.into()], true), [], "the command named it");
+        }
+    }
+
+    #[test]
+    fn terminal_escapes_are_dropped_whole_or_cut_short() {
+        for (text, want) in [
+            ("a\u{1b}[1;31mb\u{1b}[0m", "ab"),
+            (
+                "\u{1b}]8;;https://lorem.example\u{1b}\\a\u{1b}]8;;\u{7}b",
+                "ab",
+            ),
+            ("\u{1b}(Ba\u{1b}=b", "ab"),
+            ("a\u{1b}]0;lorem\nb", "a\nb"),
+            ("a\u{1b}[", "a"),
+            ("a\u{1b}", "a"),
+        ] {
+            assert_eq!(plain(text), want, "{text:?}");
+        }
     }
 
     #[test]
