@@ -104,7 +104,24 @@ impl CheckWindow {
     /// The hash of the last [`CHECK`] bytes (all of them when there are
     /// fewer).
     pub fn hash(&self) -> u64 {
-        check_hash(&self.bytes[self.bytes.len().saturating_sub(CHECK)..])
+        check_hash(self.last())
+    }
+
+    /// Like [`Self::hash`] for a check held only in memory, never stored: a
+    /// cold discovery pass takes one per transcript, and FNV-1a's byte at a
+    /// time showed there (#211), so this takes eight.
+    pub fn memory_hash(&self) -> u64 {
+        let bytes = self.last();
+        let mix = |h: u64, word: u64| (h.rotate_left(5) ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let (words, rest) = bytes.as_chunks::<8>();
+        let h = words.iter().fold(bytes.len() as u64, |h, word| {
+            mix(h, u64::from_le_bytes(*word))
+        });
+        rest.iter().fold(h, |h, &b| mix(h, u64::from(b)))
+    }
+
+    fn last(&self) -> &[u8] {
+        &self.bytes[self.bytes.len().saturating_sub(CHECK)..]
     }
 }
 
@@ -176,8 +193,36 @@ mod tests {
             let read = CheckWindow::read_before(&mut file, offset).expect("read");
             assert_eq!(read.len(), last.len() as u64);
             assert_eq!(read.hash(), pushed.hash());
+            assert_eq!(read.memory_hash(), pushed.memory_hash());
             assert_eq!(file.position(), offset, "left at the offset");
         }
+    }
+
+    /// Any one byte changed, wherever it sits in the window, and any length
+    /// (whole words or not) gives another in-memory hash; a byte before the
+    /// window gives the same.
+    #[test]
+    fn the_in_memory_hash_tells_every_byte_of_the_window_apart() {
+        let hash = |bytes: &[u8]| {
+            let mut window = CheckWindow::default();
+            window.push(bytes);
+            window.memory_hash()
+        };
+        for len in [1, 7, 8, 9, 700, CHECK] {
+            let mut bytes = vec![b'a'; len];
+            let same = hash(&bytes);
+            for i in 0..len {
+                bytes[i] = b'b';
+                assert_ne!(hash(&bytes), same, "byte {i} of {len}");
+                bytes[i] = b'a';
+            }
+            assert_ne!(hash(&bytes[1..]), same, "one byte fewer than {len}");
+        }
+
+        let mut window = CheckWindow::default();
+        window.push(b"before");
+        window.push(&[b'a'; CHECK]);
+        assert_eq!(window.memory_hash(), hash(&[b'a'; CHECK]));
     }
 
     #[test]
