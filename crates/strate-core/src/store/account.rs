@@ -220,6 +220,16 @@ pub(super) fn any_stale(conn: &Connection) -> Result<bool> {
     .query_row([], |r| r.get(0))
 }
 
+/// Every stale session's id, sorted.
+pub(super) fn stale(conn: &Connection) -> Result<Vec<String>> {
+    conn.prepare_cached(
+        "SELECT substr(key, length(?1) + 1) FROM meta
+         WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key",
+    )?
+    .query_map([STALE], |r| r.get(0))?
+    .collect()
+}
+
 /// Marks the given sessions stale, for [`roll_up_stale`]: a catch-up
 /// batch leaves its rollups to the end of the burst. The mark commits with
 /// the batch, so one left by an exit is rolled up in the next run.
@@ -252,13 +262,7 @@ pub(super) fn roll_up_stale(
     budget: Duration,
 ) -> Result<(usize, bool)> {
     let started = Instant::now();
-    let ids: Vec<String> = conn
-        .prepare_cached(
-            "SELECT substr(key, length(?1) + 1) FROM meta
-             WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key",
-        )?
-        .query_map([STALE], |r| r.get(0))?
-        .collect::<Result<_>>()?;
+    let ids = stale(conn)?;
     let due: Vec<&str> = ids
         .iter()
         .map(String::as_str)
@@ -808,6 +812,41 @@ impl Lines {
     fn also(&self) -> Vec<i64> {
         self.agents.values().flatten().map(|t| t.at).collect()
     }
+
+    /// When `agent`'s own first and last timed records were (`None`: the
+    /// orchestrator's), in epoch ms. `None` with no timed record.
+    fn span(&self, agent: Option<&str>) -> Option<(i64, i64)> {
+        let own = agent.map_or(Some(&self.main), |a| self.agents.get(a))?;
+        let times = own.iter().map(|t| t.at);
+        times.clone().min().zip(times.max())
+    }
+}
+
+/// [`spans`]' query: [`LINES_SQL`]'s records, from the same index.
+const SPANS_SQL: &str = "SELECT agent_id, min(timestamp), max(timestamp)
+     FROM events
+     WHERE session_id = ?1 AND timestamp IS NOT NULL
+       AND ifnull(type, '') NOT IN ('custom-title', 'ai-title', 'cost-state')
+     GROUP BY agent_id";
+
+/// The spans ([`Lines::span`]) of a session's agents, by agent id, read
+/// from its records: what its rollup will store in `agents`. The stamps are
+/// compared as text, a quarter of [`Lines::load`]'s time (#20), so an agent
+/// whose first or last one does not parse has no span until that rollup.
+pub(super) fn spans(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<HashMap<Option<String>, (i64, i64)>> {
+    let mut out = HashMap::new();
+    let mut stmt = conn.prepare_cached(SPANS_SQL)?;
+    let mut rows = stmt.query([session_id])?;
+    while let Some(r) = rows.next()? {
+        let (first, last): (String, String) = (r.get(1)?, r.get(2)?);
+        if let Some(span) = time::parse_timestamp(&first).zip(time::parse_timestamp(&last)) {
+            out.insert(r.get(0)?, span);
+        }
+    }
+    Ok(out)
 }
 
 /// One run of a session's time (`time::runs`), placed as its audit cell
@@ -977,10 +1016,10 @@ fn session(conn: &Connection, session_id: &str, tz: &TimeZone) -> Result<()> {
     for (id, agent_id, name) in agents {
         // The orchestrator runs over its own records and waits as long as
         // its session; a subagent's run is its own.
+        let (first_ms, last_ms) = lines.span(agent_id.as_deref()).unzip();
         let (run_ms, wait_ms) = match &agent_id {
             None => {
-                let own = main.iter().map(|t| t.at);
-                let wall = own.clone().max().zip(own.min()).map(|(b, a)| b - a);
+                let wall = last_ms.zip(first_ms).map(|(last, first)| last - first);
                 (wall, whole.map(|s| s.user_ms))
             }
             Some(a) => agent_splits.get(a).map(|s| (s.wall_ms, s.user_ms)).unzip(),
@@ -1009,7 +1048,8 @@ fn session(conn: &Connection, session_id: &str, tz: &TimeZone) -> Result<()> {
                      WHERE session_id = ?2 AND agent_id IS ?3),
                  unpriced = (SELECT count(*) - count(cost_usd) FROM requests
                      WHERE session_id = ?2 AND agent_id IS ?3),
-                 run_ms = ?4, wait_ms = ?5, context_tokens = ?6, context_pct = ?7
+                 run_ms = ?4, wait_ms = ?5, context_tokens = ?6, context_pct = ?7,
+                 first_ms = ?8, last_ms = ?9
              WHERE id = ?1",
         )?
         .execute(params![
@@ -1019,7 +1059,9 @@ fn session(conn: &Connection, session_id: &str, tz: &TimeZone) -> Result<()> {
             run_ms,
             wait_ms,
             depth.map(|d| d.0),
-            depth.and_then(|d| d.1)
+            depth.and_then(|d| d.1),
+            first_ms,
+            last_ms
         ])?;
         let (outcome, followups) = match &agent_id {
             None => (None, None),
@@ -1223,11 +1265,12 @@ mod tests {
         let db = dir.join("strate.db");
         drop(Store::open(&db).expect("open"));
         let conn = Store::open_reader(&db).expect("reader");
-        let plan = query_plan(&conn, LINES_SQL).join("\n");
-        assert_eq!(
-            plan,
-            "SEARCH events USING COVERING INDEX events_timeline (session_id=?)"
-        );
+        for sql in [LINES_SQL, SPANS_SQL] {
+            assert_eq!(
+                query_plan(&conn, sql).join("\n"),
+                "SEARCH events USING COVERING INDEX events_timeline (session_id=?)"
+            );
+        }
         drop(conn);
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
