@@ -8,7 +8,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use strate_core::registry::{
     Kind, PollOptions, RegistryEvent, RegistryPoller, Runner, Status, parse_snapshot,
@@ -125,6 +125,7 @@ fn label(event: &RegistryEvent) -> String {
         RegistryEvent::Changed { entry, .. } => format!("changed {}", entry.key()),
         RegistryEvent::Gone { entry, .. } => format!("gone {}", entry.key()),
         RegistryEvent::Baseline { keys } => format!("baseline {}", keys.join(" ")),
+        RegistryEvent::Polled { .. } => "polled".into(),
         RegistryEvent::Error { .. } => "error".into(),
     }
 }
@@ -137,7 +138,9 @@ fn the_poller_emits_appeared_baseline_changed_gone_and_error_by_diffing_snapshot
     );
     let (runner, _calls) = scripted(vec![
         Ok(snapshot(&[INTERACTIVE, BACKGROUND])),
-        // Unchanged: no events.
+        // Unchanged: the baseline, then only two polls' ends.
+        Ok(snapshot(&[INTERACTIVE, BACKGROUND])),
+        Ok(snapshot(&[INTERACTIVE, BACKGROUND])),
         Ok(snapshot(&[INTERACTIVE, BACKGROUND])),
         Ok(snapshot(&[&busy_to_waiting, BACKGROUND])),
         // A malformed poll and a failed run keep the last snapshot.
@@ -148,7 +151,7 @@ fn the_poller_emits_appeared_baseline_changed_gone_and_error_by_diffing_snapshot
     let (poller, events) = RegistryPoller::start(runner, fast()).expect("start");
     let started = Instant::now();
     let mut got = Vec::new();
-    while got.len() < 7 {
+    while got.len() < 16 {
         let left = PATIENCE.saturating_sub(started.elapsed());
         got.push(events.recv_timeout(left).expect("event in time"));
     }
@@ -168,14 +171,23 @@ fn the_poller_emits_appeared_baseline_changed_gone_and_error_by_diffing_snapshot
         [
             "appeared id:bg-1",
             "appeared pid:4101:1791000000000",
+            "polled",
             "baseline id:bg-1 pid:4101:1791000000000",
+            "polled",
+            "polled",
+            "polled",
             "changed pid:4101:1791000000000",
+            "polled",
             "error",
             "error",
+            "polled",
             "gone pid:4101:1791000000000",
+            "polled",
+            "polled",
+            "polled",
         ]
     );
-    match &got[3] {
+    match &got[7] {
         RegistryEvent::Changed { entry, at_ms } => {
             assert_eq!(entry.status, Some(Status::Waiting));
             assert_eq!(entry.waiting_for.as_deref(), Some("permission"));
@@ -183,11 +195,11 @@ fn the_poller_emits_appeared_baseline_changed_gone_and_error_by_diffing_snapshot
         }
         other => panic!("{other:?}"),
     }
-    match &got[4] {
+    match &got[9] {
         RegistryEvent::Error { message, .. } => assert!(!message.is_empty()),
         other => panic!("{other:?}"),
     }
-    match (&got[3], &got[6]) {
+    match (&got[7], &got[12]) {
         (RegistryEvent::Changed { at_ms, .. }, RegistryEvent::Gone { last_seen_ms, .. }) => {
             assert!(
                 last_seen_ms >= at_ms,
@@ -209,7 +221,7 @@ fn a_failed_first_poll_emits_no_baseline_until_a_good_one() {
     let (poller, events) = RegistryPoller::start(runner, fast()).expect("start");
     let started = Instant::now();
     let mut got = Vec::new();
-    while got.len() < 5 {
+    while got.len() < 10 {
         let left = PATIENCE.saturating_sub(started.elapsed());
         got.push(label(&events.recv_timeout(left).expect("event in time")));
     }
@@ -222,8 +234,266 @@ fn a_failed_first_poll_emits_no_baseline_until_a_good_one() {
             "error",
             "error",
             "appeared pid:4101:1791000000000",
+            "polled",
             "baseline pid:4101:1791000000000",
+            "polled",
             "gone pid:4101:1791000000000",
+            "polled",
+            "polled",
+            "polled",
+        ]
+    );
+}
+
+/// What each poll of `script` (the last repeats) told, by its place in the
+/// script. A stamp reads as the poll that took it.
+fn told(script: Vec<io::Result<Vec<u8>>>) -> Vec<String> {
+    let polls = script.len();
+    let (mut inner, calls) = scripted(script);
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let runs = ran.clone();
+    let runner: Runner = Box::new(move || {
+        runs.lock().expect("runs").push(now_ms());
+        // Each poll's stamp is later than the run before it.
+        std::thread::sleep(Duration::from_millis(3));
+        inner()
+    });
+    let (poller, events) = RegistryPoller::start(runner, fast()).expect("start");
+    let started = Instant::now();
+    while *calls.lock().expect("calls") < polls + 5 {
+        assert!(started.elapsed() < PATIENCE, "the script ran in time");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    poller.stop();
+    let ran = ran.lock().expect("runs");
+    let poll = |at_ms: i64| ran.iter().filter(|run| **run < at_ms).count();
+    let key = |key: String| key.split(':').nth(1).expect("an id").to_string();
+    let keys = |keys: &[String]| keys.iter().cloned().map(key).collect::<Vec<_>>().join(" ");
+    events
+        .try_iter()
+        .map(|event| match event {
+            RegistryEvent::Appeared { entry, at_ms } => {
+                format!("{}: appeared {}", poll(at_ms), key(entry.key()))
+            }
+            RegistryEvent::Changed { entry, at_ms } => {
+                format!("{}: changed {}", poll(at_ms), key(entry.key()))
+            }
+            RegistryEvent::Gone {
+                entry,
+                last_seen_ms,
+            } => format!("gone {}, seen {}", key(entry.key()), poll(last_seen_ms)),
+            RegistryEvent::Baseline { keys: listed } => format!("baseline {}", keys(&listed)),
+            RegistryEvent::Polled { vouched_ms: None } => "polled".into(),
+            RegistryEvent::Polled {
+                vouched_ms: Some(ms),
+            } => format!("polled, vouches {}", poll(ms)),
+            RegistryEvent::Error { at_ms, .. } => format!("{}: error", poll(at_ms)),
+        })
+        .collect()
+}
+
+fn now_ms() -> i64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("now");
+    i64::try_from(now.as_millis()).expect("ms")
+}
+
+/// The first four good polls of a script that starts by listing alpha and
+/// beta four times.
+const STARTED: [&str; 7] = [
+    "0: appeared bg-1",
+    "0: appeared 4101",
+    "polled",
+    "baseline bg-1 4101",
+    "polled, vouches 0",
+    "polled, vouches 1",
+    "polled, vouches 2",
+];
+
+/// [`told`] after [`STARTED`].
+fn told_once_started(script: Vec<io::Result<Vec<u8>>>) -> Vec<String> {
+    let both = || Ok(snapshot(&[INTERACTIVE, BACKGROUND]));
+    let mut told = told(
+        [both(), both(), both(), both()]
+            .into_iter()
+            .chain(script)
+            .collect(),
+    );
+    let rest = told.split_off(STARTED.len().min(told.len()));
+    assert_eq!(told, STARTED);
+    rest
+}
+
+/// A torn record file leaves its session out of one listing that exits 0,
+/// alone in the registry (`[]`) or not.
+#[test]
+fn an_entry_one_good_poll_omits_is_still_listed() {
+    let both = || Ok(snapshot(&[INTERACTIVE, BACKGROUND]));
+    let quiet: [&str; 0] = [];
+    let one = told_once_started(vec![Ok(snapshot(&[BACKGROUND])), both()]);
+    assert_eq!(one, quiet, "one row omitted");
+    let all = told_once_started(vec![Ok(snapshot(&[])), both()]);
+    assert_eq!(all, quiet, "every row omitted");
+    let again = told_once_started(vec![
+        Ok(snapshot(&[BACKGROUND])),
+        both(),
+        Ok(snapshot(&[BACKGROUND])),
+        Ok(snapshot(&[INTERACTIVE])),
+        both(),
+    ]);
+    assert_eq!(again, quiet, "never twice in a row");
+}
+
+#[test]
+fn an_entry_back_with_new_fields_after_one_omission_changed() {
+    let idle = INTERACTIVE.replace(r#""status":"busy""#, r#""status":"idle""#);
+    let got = told_once_started(vec![
+        Ok(snapshot(&[BACKGROUND])),
+        Ok(snapshot(&[&idle, BACKGROUND])),
+    ]);
+    assert_eq!(
+        got,
+        [
+            "5: changed 4101",
+            "polled, vouches 4",
+            "polled, vouches 5",
+            "polled, vouches 6",
+        ]
+    );
+}
+
+#[test]
+fn an_entry_two_good_polls_in_a_row_omit_is_gone_since_the_last_that_listed_it() {
+    let got = told_once_started(vec![
+        Ok(snapshot(&[INTERACTIVE, BACKGROUND])),
+        Ok(snapshot(&[BACKGROUND])),
+        Ok(snapshot(&[BACKGROUND])),
+    ]);
+    assert_eq!(
+        got,
+        [
+            "gone 4101, seen 4",
+            "polled, vouches 5",
+            "polled, vouches 6",
+            "polled, vouches 7",
+        ]
+    );
+
+    // Listed anew, it appears.
+    let back = told_once_started(vec![
+        Ok(snapshot(&[BACKGROUND])),
+        Ok(snapshot(&[BACKGROUND])),
+        Ok(snapshot(&[INTERACTIVE, BACKGROUND])),
+    ]);
+    assert_eq!(
+        back,
+        [
+            "gone 4101, seen 3",
+            "polled, vouches 4",
+            "6: appeared 4101",
+            "polled, vouches 5",
+            "polled, vouches 6",
+            "polled, vouches 7",
+        ]
+    );
+}
+
+#[test]
+fn a_failed_poll_neither_omits_an_entry_nor_lists_it() {
+    let failed = || Err(io::Error::other("spawn failed"));
+    let without = || Ok(snapshot(&[BACKGROUND]));
+    let both = || Ok(snapshot(&[INTERACTIVE, BACKGROUND]));
+    assert_eq!(
+        told_once_started(vec![without(), failed(), without()]),
+        [
+            "5: error",
+            "gone 4101, seen 3",
+            "polled, vouches 4",
+            "polled, vouches 6",
+            "polled, vouches 7",
+        ],
+        "two omissions with an error between"
+    );
+    assert_eq!(
+        told_once_started(vec![without(), failed(), Ok(b"[".to_vec()), both()]),
+        ["5: error", "6: error",],
+        "one omission, then errors"
+    );
+    let idle = INTERACTIVE.replace(r#""status":"busy""#, r#""status":"idle""#);
+    let idle = || Ok(snapshot(&[&idle, BACKGROUND]));
+    assert_eq!(
+        told_once_started(vec![idle(), failed(), idle(), failed(), idle()]),
+        [
+            "4: changed 4101",
+            "polled, vouches 3",
+            "5: error",
+            "polled, vouches 4",
+            "7: error",
+            "polled, vouches 6",
+        ],
+        "the two good polls after a change, each after an error"
+    );
+}
+
+#[test]
+fn a_poll_tells_what_it_lists_then_what_went_then_that_it_is_done() {
+    let waits = BACKGROUND.replace("running", "blocked");
+    let gamma =
+        r#"{"pid":4900,"cwd":"/work/gamma","kind":"interactive","startedAt":1791000003000}"#;
+    let got = told_once_started(vec![
+        Ok(snapshot(&[BACKGROUND])),
+        Ok(snapshot(&[&waits, gamma])),
+    ]);
+    assert_eq!(
+        got,
+        [
+            "5: changed bg-1",
+            "5: appeared 4900",
+            "gone 4101, seen 3",
+            "polled, vouches 4",
+            "polled, vouches 5",
+            "polled, vouches 6",
+        ]
+    );
+}
+
+/// A row torn at startup is in the baseline once the second good poll
+/// lists it; a row torn in the second is in it from the first.
+#[test]
+fn the_baseline_is_every_key_the_first_two_good_polls_listed() {
+    let both = || Ok(snapshot(&[INTERACTIVE, BACKGROUND]));
+    let failed = || Err(io::Error::other("spawn failed"));
+    assert_eq!(
+        told(vec![
+            failed(),
+            Ok(snapshot(&[BACKGROUND])),
+            failed(),
+            Ok(snapshot(&[INTERACTIVE])),
+            both(),
+        ]),
+        [
+            "0: error",
+            "1: appeared bg-1",
+            "polled",
+            "2: error",
+            "3: appeared 4101",
+            "baseline bg-1 4101",
+            "polled, vouches 1",
+            "polled, vouches 3",
+            "polled, vouches 4",
+        ]
+    );
+}
+
+#[test]
+fn an_empty_registry_ends_its_first_four_polls_then_says_nothing() {
+    assert_eq!(
+        told(vec![Ok(snapshot(&[]))]),
+        [
+            "polled",
+            "baseline ",
+            "polled, vouches 0",
+            "polled, vouches 1",
+            "polled, vouches 2",
         ]
     );
 }
@@ -239,8 +509,9 @@ fn a_background_entry_that_is_done_is_finished() {
 
 #[test]
 fn stop_returns_even_while_the_consumer_is_not_reading() {
-    let (runner, calls) = scripted(vec![]);
+    let (runner, _calls) = scripted(vec![]);
     // Every poll alternates between two snapshots, so every poll emits.
+    let idle = INTERACTIVE.replace(r#""status":"busy""#, r#""status":"idle""#);
     let mut flip = false;
     let mut inner = runner;
     let flipping: Runner = Box::new(move || {
@@ -249,7 +520,7 @@ fn stop_returns_even_while_the_consumer_is_not_reading() {
         Ok(if flip {
             snapshot(&[INTERACTIVE])
         } else {
-            snapshot(&[])
+            snapshot(&[&idle])
         })
     });
     let options = PollOptions {
@@ -258,8 +529,8 @@ fn stop_returns_even_while_the_consumer_is_not_reading() {
     };
     let (poller, events) = RegistryPoller::start(flipping, options).expect("start");
     let started = Instant::now();
-    // The first poll fills the channel; the second blocks sending.
-    while *calls.lock().expect("calls") < 2 && started.elapsed() < PATIENCE {
+    // The first poll's first event fills the channel; its next blocks.
+    while !events.is_full() && started.elapsed() < PATIENCE {
         std::thread::sleep(Duration::from_millis(5));
     }
     let stopping = Instant::now();

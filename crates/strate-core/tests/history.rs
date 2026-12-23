@@ -613,6 +613,25 @@ fn a_failed_first_poll_does_not_end_the_wait_for_the_registry() {
     });
 }
 
+/// The first good poll is the registry's answer: the start does not wait
+/// for the second.
+#[test]
+fn one_good_poll_ends_the_wait_for_the_registry() {
+    let home = Home::new("once");
+    home.write("s-idle.jsonl", &request("s-idle", -DAY), -DAY);
+    home.list(listed(4101, "s-idle", "idle"));
+    let mut answers = home.runner(Duration::ZERO);
+    let mut answered = false;
+    let once: Runner = Box::new(move || {
+        if std::mem::replace(&mut answered, true) {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        answers()
+    });
+    let run = home.run_with(&home.state(), Some(time(0)), once);
+    assert_eq!(run.read(), set(&["s-idle"]), "read by live");
+}
+
 #[test]
 fn a_registry_that_is_off_or_gone_does_not_hold_the_start() {
     let home = Home::new("gone");

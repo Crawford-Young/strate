@@ -328,7 +328,7 @@ fn a_baseline_marks_gone_the_live_rows_it_does_not_list() {
         r#"{"pid":4102,"cwd":"/work/gamma","kind":"interactive","startedAt":1791000001000,
             "sessionId":"s-gamma","name":"gamma-1","status":"idle"}"#,
     );
-    // An earlier run stored both; this run's first poll lists only alpha.
+    // An earlier run stored both; this run's first two polls list only alpha.
     store
         .apply_registry(&[
             RegistryEvent::Appeared {
@@ -351,7 +351,7 @@ fn a_baseline_marks_gone_the_live_rows_it_does_not_list() {
                 keys: vec![alpha.key()],
             },
         ])
-        .expect("first poll");
+        .expect("first polls");
 
     assert_eq!(registry_row(&reader, &alpha.key()), (0, 9000));
     assert_eq!(
@@ -938,7 +938,7 @@ fn a_baseline_that_drops_a_waiting_session_ends_its_wait_when_last_seen() {
             at_ms: 60,
         }])
         .expect("still waiting");
-    // strate restarts; its first poll no longer lists the session.
+    // strate restarts; its first two polls no longer list the session.
     store
         .apply_registry(&[RegistryEvent::Baseline { keys: vec![] }])
         .expect("baseline");

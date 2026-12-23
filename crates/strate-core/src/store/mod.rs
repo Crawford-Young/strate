@@ -256,7 +256,8 @@ impl Store {
     /// entry no longer waiting, in a poll stamped at or after the request,
     /// answers its orchestrator's permission prompt, ending the wait at the
     /// poll; a session no live row lists any more exited, so its prompt
-    /// ends when it was last seen. Error events change nothing.
+    /// ends when it was last seen. A poll's end stores the time it vouches
+    /// for (meta `registry_polled`). Error events change nothing.
     pub fn apply_registry(&mut self, events: &[RegistryEvent]) -> Result<()> {
         let tx = self.transaction()?;
         for event in events {

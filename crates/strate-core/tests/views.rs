@@ -576,7 +576,7 @@ fn stale_and_finished_registry_entries_are_not_live() {
     let temp = Temp::new("not-live");
     let (mut store, reader) = temp.open();
     fill(&mut store);
-    // A new run's first poll lists beta-2 and a finished background run in
+    // A new run's first two polls list beta-2 and a finished background run in
     // alpha's session; alpha-1's process ended while nothing polled.
     let finished = appeared(
         r#"{"id":"bg-9","cwd":"/work/alpha","kind":"background","startedAt":1791000003000,
@@ -589,7 +589,7 @@ fn stale_and_finished_registry_entries_are_not_live() {
                 keys: vec!["id:bg-9".into(), "pid:4102:1791000000000".into()],
             },
         ])
-        .expect("first poll");
+        .expect("first polls");
 
     let rows = views::workstreams(&reader).expect("workstreams");
     let alpha = by_name(&rows, ALPHA);
