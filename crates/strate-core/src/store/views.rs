@@ -10,7 +10,7 @@
 //! started with, so after a `/clear` the row still names the first link
 //! while the latest one runs. A session is live when a registry row of its
 //! chain that is running makes it that latest link ([`listings`]), and
-//! its orchestrator's registry name, state and wait come from that row. An
+//! its orchestrator's registry state and wait come from that row. An
 //! earlier link is never live. A background session `blocked` on the user
 //! is not running either: no live tab and no unit node, only a needs-you
 //! ([`needs_you`]) on its latest link. A hook's needs-you is on a latest
@@ -25,10 +25,10 @@
 //! Its id is its first link's orchestrator's row id (any link's orchestrator id reads as the
 //! tab in [`live_graph`]), and it draws one link: a live one first, then
 //! the latest start. It is named by that link's orchestrator: its effective
-//! charge's key (the `agent_charges` rule), else its name, its registry
-//! name, its cwd and branch, its session id; a tab with no charge is
-//! `fallback` (Unlinked). Its $ is every request of its links, every
-//! agent's.
+//! charge's key (the `agent_charges` rule), else its name by the one order
+//! of `store/names.rs`, its cwd and branch, its session
+//! id; a tab with no charge is `fallback` (Unlinked). Its $ is every
+//! request of its links, every agent's.
 //!
 //! Tabs form the company tree (#109) by the model's spawn parents
 //! (`spawn_parents`, whatever the edge kind): a chain's spawner is the
@@ -83,6 +83,7 @@ pub use super::audit::{
 pub use super::cloud::{CloudAgent, CloudRoster, cloud_roster};
 pub use super::model::{ChargeSource, Lane, ModelAgent, agent_model};
 use super::model::{FINISHED_SQL, effective_charge, lane};
+use super::names::Names;
 pub use super::transcript::{
     ARGS_MAX, RESULT_MAX, TranscriptBody, TranscriptEntry, TranscriptPage, TranscriptResult,
     TranscriptTodo, TranscriptTodoStatus, TranscriptToolStatus, agent_transcript,
@@ -107,7 +108,8 @@ pub enum AgentState {
 pub struct Workstream {
     /// The chain's first link's orchestrator's row id.
     pub id: i64,
-    /// The drawn link's orchestrator's charge key, else its name.
+    /// The drawn link's orchestrator's charge key, else its name by the one
+    /// order of `store/names.rs`, else where it ran, else its session id.
     pub name: String,
     /// The drawn link's orchestrator has no charge: it is Unlinked.
     pub fallback: bool,
@@ -207,8 +209,8 @@ pub struct GraphAgent {
     pub agent_id: Option<String>,
     /// orchestrator | subagent | teammate.
     pub kind: String,
-    /// The registry name, else the transcript's latest name (or a
-    /// teammate's meta name).
+    /// An orchestrator's by the one order of `store/names.rs`; a subagent's
+    /// or teammate's own.
     pub name: Option<String>,
     pub agent_type: Option<String>,
     pub description: Option<String>,
@@ -224,7 +226,8 @@ pub struct GraphAgent {
     pub parent: Option<i64>,
     /// The agent row's session.
     pub session_id: String,
-    /// The role its name gives, if any.
+    /// Its role, if known. Read it here, not from `name`: an earlier link's
+    /// title, shown for want of a better name, gives no role and no charge.
     pub role: Option<String>,
     pub lane: Lane,
     /// The effective charge (`agent_charges`); `None` is Unlinked.
@@ -264,7 +267,6 @@ struct Listing {
     live: bool,
     /// Its status or background state, `gone` once gone.
     state: Option<String>,
-    name: Option<String>,
     /// It waits on the user: a registry row of the `needs_you` view.
     waiting: bool,
 }
@@ -273,7 +275,6 @@ struct Listing {
 const NOT_LISTED: Listing = Listing {
     live: false,
     state: None,
-    name: None,
     waiting: false,
 };
 
@@ -283,7 +284,7 @@ fn listings(conn: &Connection) -> Result<HashMap<String, Listing>> {
     let mut out = HashMap::new();
     let mut stmt = conn.prepare_cached(
         "SELECT ifnull(l.latest, r.session_id), r.gone = 0 AND r.state IS NOT 'blocked',
-             CASE WHEN r.gone = 1 THEN 'gone' ELSE coalesce(r.status, r.state) END, r.name,
+             CASE WHEN r.gone = 1 THEN 'gone' ELSE coalesce(r.status, r.state) END,
              r.id IN (SELECT registry FROM needs_you WHERE source = 'registry')
          FROM registry AS r LEFT JOIN latest_links AS l ON l.session_id = r.session_id
          WHERE r.session_id IS NOT NULL
@@ -295,8 +296,7 @@ fn listings(conn: &Connection) -> Result<HashMap<String, Listing>> {
             Listing {
                 live: r.get(1)?,
                 state: r.get(2)?,
-                name: r.get(3)?,
-                waiting: r.get(4)?,
+                waiting: r.get(3)?,
             },
         ))
     })?;
@@ -733,23 +733,19 @@ fn chain_costs(conn: &Connection, tabs: &Tabs) -> Result<HashMap<i64, (Option<f6
 }
 
 /// A tab's name and whether it is Unlinked: the effective charge key of
-/// `link`'s orchestrator, else its name, else its listing's, else its cwd
-/// and branch, else its session id.
-fn tab_name(conn: &Connection, link: &Link, listing: Option<&Listing>) -> Result<(String, bool)> {
-    type Named = (Option<String>, Option<String>, Option<String>);
-    let (name, cwd, branch): Named = conn
-        .prepare_cached("SELECT name, cwd, git_branch FROM agents WHERE id = ?1")?
-        .query_row([link.orchestrator], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?;
+/// `link`'s orchestrator, else its name ([`Names`]), else its cwd and
+/// branch, else its session id.
+fn tab_name(conn: &Connection, link: &Link, names: &Names) -> Result<(String, bool)> {
+    let (cwd, branch): (Option<String>, Option<String>) = conn
+        .prepare_cached("SELECT cwd, git_branch FROM agents WHERE id = ?1")?
+        .query_row([link.orchestrator], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let key = effective_charge(conn, link.orchestrator)?
         .0
         .as_ref()
         .map(Charge::key);
     let unlinked = key.is_none();
     let name = key
-        .or(name)
-        .or_else(|| listing.and_then(|l| l.name.clone()))
+        .or_else(|| names.of(link.orchestrator))
         .unwrap_or_else(|| match (cwd, branch) {
             (Some(cwd), Some(branch)) => format!("{cwd} @ {branch}"),
             (Some(cwd), None) => cwd,
@@ -764,6 +760,7 @@ pub fn workstreams(conn: &Connection) -> Result<Vec<Workstream>> {
     let tabs = tabs(conn)?;
     let tree = tree(conn, &tabs, &listings)?;
     let costs = chain_costs(conn, &tabs)?;
+    let names = Names::load(conn)?;
     let mut needs: HashMap<i64, i64> = HashMap::new();
     for row in waits(conn, &tabs)? {
         if let Some(w) = row.workstream {
@@ -775,7 +772,7 @@ pub fn workstreams(conn: &Connection) -> Result<Vec<Workstream>> {
         let id = chain.id();
         let (link, live) = chain.drawn(&listings);
         let listing = listings.get(&link.session_id);
-        let (name, fallback) = tab_name(conn, link, listing)?;
+        let (name, fallback) = tab_name(conn, link, &names)?;
         let (cost_usd, unpriced) = costs.get(&id).copied().unwrap_or((None, 0));
         let needs_you = needs.get(&id).copied().unwrap_or(0);
         let process = process_of(conn, &link.session_id)?;
@@ -919,9 +916,9 @@ fn waits(conn: &Connection, tabs: &Tabs) -> Result<Vec<NeedsYou>> {
 /// A drawn agent and the edge to its dispatcher or team lead, if any.
 type Row = (GraphAgent, Option<(i64, String)>);
 
-/// The agents of `session_id`, orchestrator first. The orchestrator's name,
-/// state and registry wait come from the session's listing ([`listings`]),
-/// and workers' states read its liveness.
+/// The agents of `session_id`, orchestrator first. The orchestrator's name
+/// is [`Names`]', its state and registry wait come from the session's
+/// listing ([`listings`]), and workers' states read its liveness.
 ///
 /// A worker reads done once it has finished, by the model's one rule
 /// ([`FINISHED_SQL`], [`ModelAgent::finished`]: its signals, or its lead's
@@ -933,6 +930,7 @@ fn session_agents(
     conn: &Connection,
     session_id: &str,
     listings: &HashMap<String, Listing>,
+    names: &Names,
 ) -> Result<Vec<Row>> {
     let listing = listings.get(session_id).unwrap_or(&NOT_LISTED);
     let notices = idle_notices(conn, session_id)?;
@@ -964,7 +962,7 @@ fn session_agents(
         let needs: bool = r.get(11)?;
         let (name, state) = match agent_id {
             None => (
-                listing.name.clone().or(r.get(3)?),
+                names.of(r.get(0)?),
                 orchestrator_state(needs || listing.waiting, listing.state.as_deref()),
             ),
             Some(_) => {
@@ -1087,8 +1085,9 @@ fn chain_agents(
     conn: &Connection,
     session_id: &str,
     listings: &HashMap<String, Listing>,
+    names: &Names,
 ) -> Result<Vec<Row>> {
-    let mut rows = session_agents(conn, session_id, listings)?;
+    let mut rows = session_agents(conn, session_id, listings, names)?;
     let Some(head) = orchestrator(&rows) else {
         return Ok(rows);
     };
@@ -1195,10 +1194,11 @@ fn graph(conn: &Connection, workstream: i64, keep_done: bool) -> Result<Option<L
         .unwrap_or(0);
     let links: Vec<&Link> = chain.links[..=upto].iter().collect();
     let (session_cost_usd, run_ms) = session_totals(conn, &links)?;
-    let mut rows = chain_agents(conn, &shown.session_id, &listings)?;
+    let names = Names::load(conn)?;
+    let mut rows = chain_agents(conn, &shown.session_id, &listings, &names)?;
     let head = orchestrator(&rows);
     for unit in &units {
-        for (agent, edge) in chain_agents(conn, &unit.link.session_id, &listings)? {
+        for (agent, edge) in chain_agents(conn, &unit.link.session_id, &listings, &names)? {
             let edge = match agent.agent_id {
                 None => Some(unit.spawner.clone()),
                 Some(_) => edge,
