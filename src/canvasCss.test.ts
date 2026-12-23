@@ -88,3 +88,14 @@ describe('canvas motion in index.css', () => {
     expect(block).not.toMatch(/mask-image/)
   })
 })
+
+describe('the React Flow attribution in index.css', () => {
+  it('is muted text on an opaque surface, a pair tokens.test.ts holds to AA', () => {
+    expect(rule(css, '.react-flow .react-flow__attribution')).toMatch(
+      /background:\s*rgb\(var\(--surface\)\);/,
+    )
+    expect(rule(css, '.react-flow .react-flow__attribution a')).toMatch(
+      /color:\s*rgb\(var\(--muted-foreground\)\);/,
+    )
+  })
+})

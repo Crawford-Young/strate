@@ -134,6 +134,15 @@ body {
   mask-image: radial-gradient(ellipse closest-side at center, #000 55%, transparent 100%);
 }
 
+.react-flow .react-flow__attribution {
+  /* The library's grey on its see-through pill misses AA (10px text). */
+  background: rgb(var(--surface));
+}
+
+.react-flow .react-flow__attribution a {
+  color: rgb(var(--muted-foreground));
+}
+
 /* Reduced motion: no flow, join, leave or glide; the edge dots stay, still. */
 @media (prefers-reduced-motion: reduce) {
   .agent-edge-flow .react-flow__edge-path {
