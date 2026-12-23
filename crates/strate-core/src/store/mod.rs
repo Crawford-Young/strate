@@ -674,6 +674,80 @@ mod tests {
         }
     }
 
+    /// Each tab's $, its graph header's, and the sum over its request
+    /// records, in billionths.
+    fn tab_costs(conn: &Connection) -> Vec<[Option<i64>; 3]> {
+        let nano = |usd: Option<f64>| usd.map(|usd| (usd * 1e9).round() as i64);
+        let summed = "SELECT sum(cost_usd) FROM requests WHERE session_id = ?1";
+        views::workstreams(conn)
+            .expect("tabs")
+            .into_iter()
+            .map(|tab| {
+                let header = views::live_graph(conn, tab.id).expect("query");
+                let requests = conn
+                    .query_row(summed, [&tab.session_id], |r| r.get(0))
+                    .expect("sum");
+                [
+                    nano(tab.cost_usd),
+                    nano(header.expect("tab").session_cost_usd),
+                    nano(requests),
+                ]
+            })
+            .collect()
+    }
+
+    /// A re-read moves the events' $ a slice at a time, so no rollup from
+    /// before it is current until it ends (#143): not from its start, and
+    /// not in one an earlier build left part-way without the stale marks.
+    #[test]
+    fn a_tabs_cost_is_the_sum_of_its_requests_throughout_a_re_read() {
+        let mut s1 = S1::new("re-read-costs");
+        for (sid, offset) in [("s1", 0), ("s1", 10), ("s2", 0), ("s2", 10)] {
+            let path: Arc<Path> = s1.dir.join(format!("projects/-work-x/{sid}.jsonl")).into();
+            let value = serde_json::json!({"type": "assistant", "uuid": format!("{sid}-{offset}"),
+                "requestId": format!("{sid}-r{offset}"), "timestamp": "2026-10-03T10:00:00.000Z",
+                "message": {"id": "m", "model": "claude-haiku-4-5", "content": [],
+                    "usage": {"input_tokens": 1000, "output_tokens": 100}}});
+            let batch = Batch {
+                path: path.clone(),
+                events: vec![TailEvent::Record {
+                    path,
+                    offset,
+                    value,
+                }],
+                checkpoint: None,
+            };
+            s1.store.ingest(&batch).expect("ingest");
+        }
+        let current = tab_costs(&s1.store.conn);
+        assert_eq!(current.len(), 2);
+        assert!(current.iter().all(|c| c[0] > Some(0)), "{current:?}");
+        // As a build with ten times today's prices left it.
+        s1.sql(
+            "UPDATE meta SET value = 'other' WHERE key = 'prices';
+             UPDATE events SET cost_usd = cost_usd * 10;
+             UPDATE sessions SET cost_usd = cost_usd * 10;",
+        );
+        s1.reopen_pending();
+        let mut slices = 0;
+        loop {
+            for costs in tab_costs(&s1.store.conn) {
+                let [tab, header, requests] = costs;
+                assert_eq!((tab, header), (requests, requests), "slice {slices}");
+            }
+            if !s1.store.roll_up_for(Duration::ZERO).expect("slice") {
+                break;
+            }
+            slices += 1;
+            if slices == 1 {
+                s1.sql("DELETE FROM meta WHERE key LIKE 'rollup_stale:%'");
+                s1.reopen_pending();
+            }
+        }
+        assert!(slices > 4, "each event is a slice: {slices}");
+        assert_eq!(tab_costs(&s1.store.conn), current);
+    }
+
     /// A new store owes nothing, so the first catch-up is not re-read.
     #[test]
     fn a_new_store_owes_no_re_read() {
@@ -750,18 +824,22 @@ mod tests {
         assert_eq!(s1.one(OLD_ROLES), 0, "Store::open finishes it");
     }
 
-    /// What a re-read does after its last event, the edges and the stale
-    /// marks, waits for the next slice once the budget is spent (#244).
+    /// What a re-read does after its last event, the edges and the version
+    /// that closes it, waits for the next slice once the budget is spent
+    /// (#244). Its stale marks do not: they are there from its start (#143).
     #[test]
     fn the_end_of_a_re_read_starts_no_later_than_its_budget() {
+        const OPEN: &str = "SELECT count(*) FROM meta WHERE key = 'rollup' AND value LIKE '%@%'";
         let mut s1 = S1::outdated("re-read-end");
         s1.reopen_pending();
         for left in [2, 1, 0] {
             assert_eq!(s1.store.roll_up_for(Duration::ZERO), Ok(true));
-            assert_eq!((s1.one(UNREAD), s1.one(STALE)), (left, 0));
+            assert_eq!((s1.one(UNREAD), s1.one(OPEN)), (left, 1));
+            assert_eq!(s1.one(STALE), 1, "stale from its start");
         }
         assert_eq!(s1.store.roll_up_for(Duration::ZERO), Ok(true));
-        assert_eq!(s1.one(STALE), 1, "the end is a slice of its own");
+        assert_eq!(s1.one(OPEN), 0, "the end is a slice of its own");
+        assert_eq!(s1.one(STALE), 1, "rolled up in a later one");
     }
 
     #[test]
