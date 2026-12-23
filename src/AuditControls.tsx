@@ -60,14 +60,14 @@ export function AuditControls({
       {title}
       <ToggleGroup
         type="single"
+        disallowDeselect
         variant="outline"
         size="sm"
         aria-label="Range"
         value={value.range}
-        onValueChange={(range: Range | '') => {
-          // A single group reports '' when its pressed item is clicked again; keep the range.
+        onValueChange={(range: Range) => {
           if (range === 'custom') onChange({ range, custom: days })
-          else if (range) onChange({ range })
+          else onChange({ range })
         }}
       >
         {PRESETS.map((p) => (
@@ -133,13 +133,12 @@ export function AuditControls({
       </Popover>
       <ToggleGroup
         type="single"
+        disallowDeselect
         variant="outline"
         size="sm"
         aria-label="Measure"
         value={value.measure}
-        onValueChange={(measure: Measure | '') => {
-          if (measure) onChange({ measure })
-        }}
+        onValueChange={(measure: Measure) => onChange({ measure })}
       >
         <ToggleGroupItem value="usd">$</ToggleGroupItem>
         <ToggleGroupItem value="hours">Hours</ToggleGroupItem>
