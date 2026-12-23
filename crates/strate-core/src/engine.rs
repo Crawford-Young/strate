@@ -24,6 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::cloud::{self, Roster, Source};
 use crate::discovery::{Graph, Link, Scanner};
 use crate::github::{self, Fetched, Target};
+use crate::history::History;
 use crate::hooks::{Hook, HookOptions, HookReceiver};
 use crate::registry::{PollOptions, RegistryEvent, RegistryPoller, Runner};
 use crate::store::Store;
@@ -82,6 +83,34 @@ pub struct Config {
     /// `every` (opt-in). `None` fetches nothing, and drops at start the
     /// rows an earlier run stored, as does a different source.
     pub cloud: Option<cloud::Options>,
+    /// `Some` bounds the history read to sessions with a transcript modified
+    /// at or after this instant; `None`, the default, reads every transcript
+    /// under `root`. For a host that needs only the live views and
+    /// `spend_today`: set it to today's local midnight or earlier.
+    ///
+    /// A session is read whole or not at all, so one written since has its
+    /// full cost however old its start. Also read, however old, are a session
+    /// the registry lists as not finished and the earlier `/clear` links of
+    /// any session read (a link whose first 256 KiB never name its process
+    /// is not traced back). One left out is read once it is written to or
+    /// listed. The first scan, and so the engine going live, waits for a
+    /// first registry poll that succeeds, 15 s at most: a host whose polls
+    /// all fail goes live after that.
+    ///
+    /// `spend_today` and each live session's own state and requests are then
+    /// those of an unbounded engine, but for what passes between a live
+    /// session and one left out. A session launched or first messaged by one
+    /// left out is drawn as a root, or under the next session that fits, and
+    /// can be named differently; so is one that reuses the name of a left-out
+    /// session. A tab counts what is nested under it, so its state and
+    /// needs-you count can differ with that. A resume of one left out is charged for the
+    /// requests it replays, for good: the original lacks them if it is read
+    /// later, as when it is listed only after the start or after that wait.
+    /// The Audit views show only what was read.
+    ///
+    /// The bound is fixed for the engine's life. It removes nothing: what an
+    /// earlier run stored stays, and a later run without it reads the rest.
+    pub history_since: Option<SystemTime>,
     /// How the transcript tailer reads: batch and chunk sizes and the rescan
     /// interval.
     pub tail: TailOptions,
@@ -98,7 +127,7 @@ pub struct Config {
 impl Config {
     /// The config dir at `root` and the store at `db`, with the registry,
     /// GitHub, hooks and cloud off, the default poll and tail options, and the
-    /// [`DEBOUNCE`] and [`REDISCOVER_AFTER`] gaps.
+    /// [`DEBOUNCE`] and [`REDISCOVER_AFTER`] gaps, reading all history.
     pub fn new(root: PathBuf, db: PathBuf) -> Self {
         Self {
             root,
@@ -108,6 +137,7 @@ impl Config {
             poll: PollOptions::default(),
             hooks: None,
             cloud: None,
+            history_since: None,
             tail: TailOptions::default(),
             debounce: DEBOUNCE,
             rediscover_after: REDISCOVER_AFTER,
@@ -217,13 +247,19 @@ impl Engine {
             .cloud_retain(cloud_source.as_ref().map(Source::to_string).as_deref())
             .map_err(io::Error::other)?;
         let offsets = store.offsets().map_err(io::Error::other)?;
-        let (tailer, batches) = Tailer::start(&root, offsets, config.tail)?;
+        let history = config.history_since.map(|t| Arc::new(History::new(t)));
+        let (tailer, batches) = Tailer::start_within(&root, offsets, config.tail, history.clone())?;
         let (poller, registry) = match config.registry {
             Some(runner) => {
                 let (poller, events) = RegistryPoller::start(runner, config.poll)?;
                 (Some(poller), events)
             }
-            None => (None, never()),
+            None => {
+                if let Some(history) = &history {
+                    history.registry_answered();
+                }
+                (None, never())
+            }
         };
         let (receiver, hooks) = match config.hooks {
             Some(options) => {
@@ -252,6 +288,7 @@ impl Engine {
         let (stop, stop_rx) = bounded(0);
         let ingest = Ingest {
             root,
+            history,
             store,
             progress: progress.clone(),
             notify: Throttle::new(config.debounce),
@@ -616,6 +653,8 @@ enum Settling {
 
 struct Ingest<F> {
     root: PathBuf,
+    /// `Config::history_since`, shared with the tailer.
+    history: Option<Arc<History>>,
     store: Store,
     progress: Arc<Progress>,
     notify: Throttle,
@@ -699,7 +738,12 @@ impl<F: FnMut()> Ingest<F> {
                         let events: Vec<_> = std::iter::once(event).chain(registry.try_iter()).collect();
                         self.registry(&events);
                     }
-                    Err(_) => registry = never(),
+                    Err(_) => {
+                        registry = never();
+                        if let Some(history) = &self.history {
+                            history.registry_answered();
+                        }
+                    }
                 },
                 recv(hooks) -> hook => match hook {
                     Ok(hook) => self.hook(&hook),
@@ -904,6 +948,7 @@ impl<F: FnMut()> Ingest<F> {
         if let Some(line) = registry_error_line(&mut self.registry_error, events) {
             eprintln!("{line}");
         }
+        self.keep_listed(events);
         let changes = events
             .iter()
             .any(|e| !matches!(e, RegistryEvent::Error { .. }));
@@ -913,6 +958,32 @@ impl<F: FnMut()> Ingest<F> {
         match self.store.apply_registry(events) {
             Ok(()) => self.notify.mark(),
             Err(e) => eprintln!("strate: registry update failed: {e}"),
+        }
+    }
+
+    /// Has the history bound keep each session these events list as not
+    /// finished: the tailer's next rescan reads one it had left out, and
+    /// discovery supplies what its transcripts don't say. Ends the tailer's
+    /// wait once these hold the first good poll's end. A failed poll listed
+    /// nothing, so the wait goes on to the next.
+    fn keep_listed(&mut self, events: &[RegistryEvent]) {
+        let Some(history) = &self.history else {
+            return;
+        };
+        for event in events {
+            match event {
+                RegistryEvent::Appeared { entry, .. } | RegistryEvent::Changed { entry, .. }
+                    if !entry.finished() =>
+                {
+                    if let Some(session_id) = &entry.session_id {
+                        // Going live makes the first pass due.
+                        let live = self.progress.live.load(Ordering::Acquire);
+                        self.discovery.due |= history.list(session_id) && live;
+                    }
+                }
+                RegistryEvent::Baseline { .. } => history.registry_answered(),
+                _ => {}
+            }
         }
     }
 
@@ -1011,12 +1082,13 @@ impl<F: FnMut()> Ingest<F> {
         self.discovery.last = Some(now);
         let mut scanner = std::mem::take(&mut self.discovery.scanner);
         let root = self.root.clone();
+        let history = self.history.clone();
         let (done, scanning) = bounded(1);
         self.discovery.scanning = Some(scanning);
         let started = thread::Builder::new()
             .name("strate-discover".into())
             .spawn(move || {
-                let graph = scanner.discover(&root);
+                let graph = scanner.discover_within(&root, history.as_deref());
                 let _engine_stopped = done.send((scanner, graph));
             });
         // Its end of the channel went with it: `discovered` hears that next.
@@ -1208,6 +1280,7 @@ mod tests {
         Ingest {
             store: Store::open_pending(dir.join("strate.db")).expect("store"),
             root: dir,
+            history: None,
             progress: Arc::default(),
             notify: Throttle::new(Duration::ZERO),
             hold_cap: HOLD_CAP,

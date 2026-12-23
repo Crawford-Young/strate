@@ -82,6 +82,7 @@ fn config_new_has_the_host_defaults() {
     assert!(config.registry.is_none());
     assert!(config.github.is_none());
     assert!(config.hooks.is_none());
+    assert!(config.history_since.is_none(), "all history is read");
     assert_eq!(config.poll.every, Duration::from_secs(1));
     assert_eq!(DEBOUNCE, Duration::from_millis(250));
     assert_eq!(REDISCOVER_AFTER, Duration::from_secs(2));
