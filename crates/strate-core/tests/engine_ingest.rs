@@ -233,6 +233,8 @@ fn pass_in(pipe: PathBuf) -> std::fs::File {
 #[cfg(unix)]
 #[test]
 fn registry_polls_are_applied_while_a_discovery_pass_runs() {
+    use rusqlite::OptionalExtension;
+
     let temp = Temp::new("slow-discovery");
     let pipe = held_meta(&temp);
 
@@ -255,10 +257,12 @@ fn registry_polls_are_applied_while_a_discovery_pass_runs() {
     let reader = Store::open_reader(temp.db()).expect("reader");
     let listed = runs.load(Ordering::SeqCst);
     wait_for("a poll run during the pass", || {
-        let name: String = reader
+        // No row until the first poll is stored.
+        let name: Option<String> = reader
             .query_row("SELECT name FROM registry", [], |r| r.get(0))
-            .expect("row");
-        name["poll-".len()..].parse::<usize>().expect("run") > listed
+            .optional()
+            .expect("registry");
+        name.is_some_and(|n| n["poll-".len()..].parse::<usize>().expect("run") > listed)
     });
 
     meta.write_all(br#"{"agentType":"implementer","toolUseId":"toolu_1"}"#)
