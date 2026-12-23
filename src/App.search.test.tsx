@@ -27,7 +27,7 @@ vi.mock('@crawfordyoung/ui', async (importOriginal) => ({
   ...(await import('../tests/resizable-mock')),
 }))
 
-const ws = (id: number, name: string): api.Workstream => ({
+const makeTab = (id: number, name: string): api.Tab => ({
   id,
   name,
   fallback: false,
@@ -94,7 +94,7 @@ beforeEach(() => {
     return Promise.resolve(() => {})
   })
   vi.mocked(api.status).mockResolvedValue('live')
-  vi.mocked(api.workstreams).mockResolvedValue([ws(1, 'tab-one'), ws(2, 'tab-two')])
+  vi.mocked(api.tabs).mockResolvedValue([makeTab(1, 'tab-one'), makeTab(2, 'tab-two')])
   vi.mocked(api.needsYou).mockResolvedValue([])
   vi.mocked(api.liveGraph).mockResolvedValue({
     sessionId: 's-1',
@@ -290,7 +290,7 @@ describe('history console', () => {
     await node()
     fireEvent.mouseDown(screen.getByRole('tab', { name: /tab-two/ }), { button: 0 })
     await pick(/past-builder/)
-    vi.mocked(api.workstreams).mockResolvedValue([])
+    vi.mocked(api.tabs).mockResolvedValue([])
     act(() => listeners.forEach((l) => l()))
     await screen.findByText('No live sessions.')
     expect(within(panel()).getByRole('heading', { name: 'past-builder' })).toBeInTheDocument()
@@ -305,7 +305,7 @@ it('returns focus to the button of an open menu, which the palette closes', asyn
       agentId: null,
       waitingFor: null,
       sinceMs: 0,
-      workstream: 2,
+      tab: 2,
       bgId: null,
     },
   ])

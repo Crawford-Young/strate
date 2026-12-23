@@ -165,12 +165,12 @@ fn it_indexes_then_goes_live_with_registry_and_discovered_edges() {
     wait_for("a change", || changes.load(Ordering::SeqCst) > 0);
     let reader = Store::open_reader(temp.db()).expect("reader");
     wait_for("the dispatch edge", || {
-        let rows = views::workstreams(&reader).expect("workstreams");
+        let rows = views::tabs(&reader).expect("tabs");
         rows.first()
             .and_then(|w| views::live_graph(&reader, w.id).expect("graph"))
             .is_some_and(|g| g.live && g.edges.len() == 1)
     });
-    let rows = views::workstreams(&reader).expect("workstreams");
+    let rows = views::tabs(&reader).expect("tabs");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].name, "issue_alpha-1", "the charge key of its name");
     assert_eq!(rows[0].state, AgentState::Working);
@@ -192,7 +192,7 @@ fn a_subagent_dispatched_after_catch_up_gets_its_edge() {
     subagent(&temp, "a2", "toolu_1", "2026-10-08T10:00:30.000Z");
     let reader = Store::open_reader(temp.db()).expect("reader");
     wait_for("a2's edge", || {
-        let rows = views::workstreams(&reader).expect("workstreams");
+        let rows = views::tabs(&reader).expect("tabs");
         rows.first()
             .and_then(|w| views::live_graph(&reader, w.id).expect("graph"))
             .is_some_and(|g| {
@@ -314,7 +314,7 @@ fn a_transcript_regrown_while_a_discovery_pass_runs_is_read_again() {
 
     let reader = Store::open_reader(temp.db()).expect("reader");
     let tabs = || {
-        let rows = views::workstreams(&reader).expect("workstreams");
+        let rows = views::tabs(&reader).expect("tabs");
         rows.into_iter().map(|w| (w.id, w.live)).collect::<Vec<_>>()
     };
     wait_for("the live tab", || matches!(tabs()[..], [(_, true)]));
@@ -629,8 +629,8 @@ fn recorded_gh(
 fn wait_for_window(temp: &Temp) {
     let reader = Store::open_reader(temp.db()).expect("reader");
     wait_for("the window stored", || {
-        views::workstreams(&reader)
-            .expect("workstreams")
+        views::tabs(&reader)
+            .expect("tabs")
             .iter()
             .any(|w| w.name == "issue_alpha-1")
     });
@@ -704,7 +704,7 @@ fn requests_during_a_refresh_coalesce_and_never_block_the_other_sources() {
     );
     let reader = Store::open_reader(temp.db()).expect("reader");
     wait_for("the second window", || {
-        views::workstreams(&reader).expect("workstreams").len() == 2
+        views::tabs(&reader).expect("tabs").len() == 2
     });
     assert!(cached_repos(&temp).is_empty(), "still fetching");
     assert!(first.try_recv().is_err(), "not done while its fetch runs");
@@ -802,7 +802,7 @@ fn a_failing_or_missing_gh_is_recorded_per_repo_and_the_engine_carries_on() {
     );
     let reader = Store::open_reader(temp.db()).expect("reader");
     wait_for("ingest still runs", || {
-        views::workstreams(&reader).expect("workstreams").len() == 2
+        views::tabs(&reader).expect("tabs").len() == 2
     });
     engine.stop();
 

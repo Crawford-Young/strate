@@ -11,18 +11,18 @@ import {
   onStoreChanged,
   openCloudSession,
   status,
-  workstreams,
+  tabs,
   type CloudAgent,
   type GraphAgent,
   type LiveGraph,
-  type Workstream,
+  type Tab,
 } from './api'
 import { App } from './App'
 
 vi.mock('./api', () => ({
   agentTranscript: vi.fn(),
   status: vi.fn(),
-  workstreams: vi.fn(),
+  tabs: vi.fn(),
   liveGraph: vi.fn(),
   needsYou: vi.fn(),
   onStoreChanged: vi.fn(),
@@ -50,7 +50,7 @@ vi.mock('@crawfordyoung/ui', async (importOriginal) => ({
 const MIN = 60_000
 const WRITTEN = Date.parse('2026-12-03T10:00:00Z')
 
-const director: Workstream = {
+const director: Tab = {
   id: -1,
   name: 'Lorem director',
   fallback: false,
@@ -146,7 +146,7 @@ beforeEach(() => {
   resetGroups()
   listeners = []
   vi.mocked(status).mockReset().mockResolvedValue('live')
-  vi.mocked(workstreams).mockReset().mockResolvedValue([director])
+  vi.mocked(tabs).mockReset().mockResolvedValue([director])
   vi.mocked(liveGraph).mockReset().mockResolvedValue(graph)
   vi.mocked(needsYou).mockReset().mockResolvedValue([])
   vi.mocked(agentTranscript).mockReset()
@@ -264,7 +264,7 @@ describe('a cloud session launched from a local tab (#113)', () => {
   }
 
   async function openLaunch() {
-    vi.mocked(workstreams).mockResolvedValue([
+    vi.mocked(tabs).mockResolvedValue([
       {
         ...director,
         id: 7,

@@ -15,17 +15,17 @@ import {
 } from '@crawfordyoung/ui'
 import { ChevronDown } from 'lucide-react'
 import { useState } from 'react'
-import type { NeedsYou, Workstream } from './api'
+import type { NeedsYou, Tab } from './api'
 import { duration } from './format'
 import { useClock } from './hooks'
 
 interface NeedsYouChipProps {
   /** At least one: the header leaves the chip out when nothing waits. */
   waits: NeedsYou[]
-  /** Every workstream, live or not: names each wait. */
-  sessions: Workstream[]
-  /** The workstreams with a tab of their own. */
-  tabs: Workstream[]
+  /** Every tab, live or not: names each wait. */
+  sessions: Tab[]
+  /** The ones in the strip: live and not nested under another. */
+  tabs: Tab[]
   onGoToTab: (id: number) => void
 }
 
@@ -42,10 +42,10 @@ interface Row {
   action: Action
 }
 
-/** A wait's row: named for its workstream, acting on its tab or, a unit's, its director's. */
-function toRow(wait: NeedsYou, sessions: Workstream[], tabIds: Set<number>): Row {
-  const ws = sessions.find((w) => w.id === wait.workstream)
-  const tab = ws && [ws.id, ws.director].find((id) => id !== null && tabIds.has(id))
+/** A wait's row: named for its own tab, acting on that tab or, a unit's, its director's. */
+function toRow(wait: NeedsYou, sessions: Tab[], tabIds: Set<number>): Row {
+  const own = sessions.find((w) => w.id === wait.tab)
+  const tab = own && [own.id, own.director].find((id) => id !== null && tabIds.has(id))
   const action: Action =
     tab != null
       ? { kind: 'tab', tab }
@@ -67,7 +67,7 @@ function toRow(wait: NeedsYou, sessions: Workstream[], tabIds: Set<number>): Row
   return {
     key: `${wait.source}:${wait.sessionId}:${wait.agentId}`,
     name:
-      ws?.name ?? (wait.sessionId ? `session ${wait.sessionId.slice(0, 8)}` : 'unknown session'),
+      own?.name ?? (wait.sessionId ? `session ${wait.sessionId.slice(0, 8)}` : 'unknown session'),
     // A registry wait with nothing named is a background session blocked on you.
     // A parked job is a background session blocked on you, not a live wait.
     what:

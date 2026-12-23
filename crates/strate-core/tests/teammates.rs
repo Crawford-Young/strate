@@ -104,7 +104,7 @@ fn cold() -> Vec<Step> {
 
 /// The drawn teammates' names and states, by name.
 fn drawn(db: &Connection) -> Vec<(String, AgentState)> {
-    let rows = views::workstreams(db).expect("workstreams");
+    let rows = views::tabs(db).expect("tabs");
     let tab = rows
         .iter()
         .find(|w| w.name == "issue_team-repo-1")

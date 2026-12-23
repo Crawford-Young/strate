@@ -10,13 +10,13 @@ import {
   needsYou,
   onStoreChanged,
   status,
-  workstreams,
+  tabs,
   type GraphAgent,
   type LiveGraph,
   type NeedsYou,
+  type Tab,
   type TranscriptEntry,
   type TranscriptPage,
-  type Workstream,
 } from './api'
 import { App } from './App'
 import { PREFS_KEY } from './layout'
@@ -25,7 +25,7 @@ import { scrollBoxes, unpositioned } from '../tests/scroll-boxes'
 vi.mock('./api', () => ({
   agentTranscript: vi.fn(),
   status: vi.fn(),
-  workstreams: vi.fn(),
+  tabs: vi.fn(),
   liveGraph: vi.fn(),
   needsYou: vi.fn(),
   onStoreChanged: vi.fn(),
@@ -50,14 +50,14 @@ vi.mock('@crawfordyoung/ui', async (importOriginal) => ({
 }))
 
 const statusMock = vi.mocked(status)
-const workstreamsMock = vi.mocked(workstreams)
+const tabsMock = vi.mocked(tabs)
 const liveGraphMock = vi.mocked(liveGraph)
 const needsYouMock = vi.mocked(needsYou)
 const onStoreChangedMock = vi.mocked(onStoreChanged)
 const auditRollupMock = vi.mocked(auditRollup)
 const transcriptMock = vi.mocked(agentTranscript)
 
-function ws(over: Partial<Workstream> & Pick<Workstream, 'id' | 'name'>): Workstream {
+function makeTab(over: Partial<Tab> & Pick<Tab, 'id' | 'name'>): Tab {
   return {
     fallback: false,
     costUsd: null,
@@ -77,8 +77,8 @@ function ws(over: Partial<Workstream> & Pick<Workstream, 'id' | 'name'>): Workst
   }
 }
 
-const finished = ws({ id: 1, name: 'docs-cleanup', costUsd: 1.5, state: 'done' })
-const shell = ws({
+const finished = makeTab({ id: 1, name: 'docs-cleanup', costUsd: 1.5, state: 'done' })
+const shell = makeTab({
   id: 2,
   name: 'strate-17',
   costUsd: 3.1,
@@ -87,7 +87,13 @@ const shell = ws({
   live: true,
   startedAt: '2026-10-12T10:00:00Z',
 })
-const unnamed = ws({ id: 3, name: '/work/app@main', fallback: true, state: 'working', live: true })
+const unnamed = makeTab({
+  id: 3,
+  name: '/work/app@main',
+  fallback: true,
+  state: 'working',
+  live: true,
+})
 
 function agent(over: Partial<GraphAgent> & Pick<GraphAgent, 'id'>): GraphAgent {
   return {
@@ -190,7 +196,7 @@ beforeEach(() => {
   resetGroups()
   unlisten.mockReset()
   statusMock.mockReset().mockResolvedValue('live')
-  workstreamsMock.mockReset().mockResolvedValue([finished, shell, unnamed])
+  tabsMock.mockReset().mockResolvedValue([finished, shell, unnamed])
   liveGraphMock
     .mockReset()
     .mockImplementation((id) =>
@@ -230,15 +236,15 @@ describe('loading states', () => {
     await act(async () => {})
   })
 
-  it('shows an empty state with no workstreams', async () => {
-    workstreamsMock.mockResolvedValue([])
+  it('shows an empty state with no tabs', async () => {
+    tabsMock.mockResolvedValue([])
     render(<App />)
     expect(await screen.findByText('No live sessions.')).toBeInTheDocument()
     expect(screen.queryByRole('tab')).not.toBeInTheDocument()
   })
 
   it('shows the same empty state when every session has stopped', async () => {
-    workstreamsMock.mockResolvedValue([finished])
+    tabsMock.mockResolvedValue([finished])
     render(<App />)
     expect(await screen.findByText('No live sessions.')).toBeInTheDocument()
     expect(screen.queryByRole('tab')).not.toBeInTheDocument()
@@ -246,10 +252,10 @@ describe('loading states', () => {
   })
 
   it('reports a store error as an alert', async () => {
-    workstreamsMock.mockRejectedValue('no such table: workstreams')
+    tabsMock.mockRejectedValue('no such table: agents')
     render(<App />)
     expect(await screen.findByRole('alert')).toHaveTextContent(
-      "Couldn't read the store: no such table: workstreams",
+      "Couldn't read the store: no such table: agents",
     )
   })
 })
@@ -265,10 +271,7 @@ describe('orchestrator tabs', () => {
   })
 
   it('keeps units nested under a live director off the strip', async () => {
-    workstreamsMock.mockResolvedValue([
-      shell,
-      ws({ id: 4, name: 'unit-a', live: true, director: 2 }),
-    ])
+    tabsMock.mockResolvedValue([shell, makeTab({ id: 4, name: 'unit-a', live: true, director: 2 })])
     render(<App />)
     await screen.findByRole('tab', { name: /strate-17/ })
     expect(screen.getAllByRole('tab')).toHaveLength(1)
@@ -313,7 +316,7 @@ describe('orchestrator tabs', () => {
   })
 
   it('opens on the first tab', async () => {
-    workstreamsMock.mockResolvedValue([unnamed, shell])
+    tabsMock.mockResolvedValue([unnamed, shell])
     render(<App />)
     await screen.findByRole('tab', { name: /app@main/ })
     expect(screen.getByRole('tab', { selected: true })).toHaveAccessibleName(/app@main/)
@@ -378,21 +381,21 @@ describe('tab strip', () => {
 
 describe('refetching', () => {
   it('lands a slow read even when the store keeps changing, then reruns once', async () => {
-    const first = deferred<Workstream[]>()
-    const second = deferred<Workstream[]>()
-    workstreamsMock.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    const first = deferred<Tab[]>()
+    const second = deferred<Tab[]>()
+    tabsMock.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
     render(<App />)
     await act(async () => {})
     act(() => storeChanged())
     act(() => storeChanged())
     act(() => storeChanged())
-    expect(workstreamsMock).toHaveBeenCalledOnce()
+    expect(tabsMock).toHaveBeenCalledOnce()
     await act(async () => first.resolve([shell]))
     expect(screen.getByRole('tab', { name: /strate-17/ })).toBeInTheDocument()
-    expect(workstreamsMock).toHaveBeenCalledTimes(2)
+    expect(tabsMock).toHaveBeenCalledTimes(2)
     await act(async () => second.resolve([shell, unnamed]))
     expect(screen.getByRole('tab', { name: /app@main/ })).toBeInTheDocument()
-    expect(workstreamsMock).toHaveBeenCalledTimes(2)
+    expect(tabsMock).toHaveBeenCalledTimes(2)
   })
 
   it('refetches on store-changed and keeps the picked tab', async () => {
@@ -400,7 +403,7 @@ describe('refetching', () => {
     await screen.findByRole('tab', { name: /strate-17/ })
     selectTab(/app@main/)
     await screen.findByRole('button', { name: /app-main/ })
-    workstreamsMock.mockResolvedValue([finished, shell, { ...unnamed, name: '/work/app@next' }])
+    tabsMock.mockResolvedValue([finished, shell, { ...unnamed, name: '/work/app@next' }])
     act(() => storeChanged())
     expect(await screen.findByRole('tab', { name: /app@next/ })).toHaveAttribute(
       'aria-selected',
@@ -415,7 +418,7 @@ describe('refetching', () => {
     await screen.findByRole('tab', { name: /strate-17/ })
     selectTab(/app@main/)
     await screen.findByRole('button', { name: /app-main/ })
-    workstreamsMock.mockResolvedValue([finished, shell, { ...unnamed, live: false, state: 'done' }])
+    tabsMock.mockResolvedValue([finished, shell, { ...unnamed, live: false, state: 'done' }])
     act(() => storeChanged())
     await screen.findByRole('button', { name: /implementer/ })
     expect(screen.queryByRole('tab', { name: /app@main/ })).not.toBeInTheDocument()
@@ -427,12 +430,12 @@ describe('refetching', () => {
     await screen.findByRole('tab', { name: /strate-17/ })
     selectTab(/app@main/)
     fireEvent.click(await screen.findByRole('button', { name: /app-main/ }))
-    workstreamsMock.mockResolvedValue([finished, shell])
+    tabsMock.mockResolvedValue([finished, shell])
     act(() => storeChanged())
     await screen.findByRole('button', { name: /implementer/ })
     expect(screen.getByRole('tab', { selected: true })).toHaveAccessibleName(/strate-17/)
 
-    workstreamsMock.mockResolvedValue([finished, shell, unnamed])
+    tabsMock.mockResolvedValue([finished, shell, unnamed])
     act(() => storeChanged())
     await screen.findByRole('tab', { name: /app@main/ })
     expect(screen.getByRole('tab', { selected: true })).toHaveAccessibleName(/strate-17/)
@@ -447,11 +450,11 @@ describe('refetching', () => {
     await screen.findByRole('tab', { name: /strate-17/ })
     selectTab(/app@main/)
     await screen.findByRole('button', { name: /app-main/ })
-    workstreamsMock.mockResolvedValue([shell, { ...unnamed, director: 2 }])
+    tabsMock.mockResolvedValue([shell, { ...unnamed, director: 2 }])
     act(() => storeChanged())
     await screen.findByRole('button', { name: /implementer/ })
     expect(screen.getByRole('tab', { selected: true })).toHaveAccessibleName(/strate-17/)
-    workstreamsMock.mockResolvedValue([shell, unnamed])
+    tabsMock.mockResolvedValue([shell, unnamed])
     act(() => storeChanged())
     await screen.findByRole('tab', { name: /app@main/ })
     expect(screen.getByRole('tab', { selected: true })).toHaveAccessibleName(/strate-17/)
@@ -481,13 +484,13 @@ describe('needs-you chip', () => {
     agentId: null,
     waitingFor: null,
     sinceMs: null,
-    workstream: null,
+    tab: null,
     bgId: null,
     ...over,
   })
   // A background session blocked with no tab, and a permission prompt on a tabbed one.
-  const blocked = wait({ sessionId: 's-1', workstream: 1 })
-  const prompt = wait({ source: 'hook', sessionId: 's-3', waitingFor: 'Bash', workstream: 3 })
+  const blocked = wait({ sessionId: 's-1', tab: 1 })
+  const prompt = wait({ source: 'hook', sessionId: 's-3', waitingFor: 'Bash', tab: 3 })
   const chip = () => screen.queryByRole('button', { name: /^\d+ needs? you$/ })
 
   it('takes no space when nothing waits', async () => {
@@ -521,12 +524,12 @@ describe('needs-you chip', () => {
     // strate-17's own chain is at work. A session it spawned (unit-run) spawned a --bg session
     // (bg-run) two levels down, and only bg-run waits. Both chains nest under the root tab
     // (director = 2), and the store folds bg-run's wait into the root's row.
-    const root = ws({ ...shell, state: 'needs_you', needsYou: 1 })
-    const unit = ws({ id: 5, name: 'unit-run', live: true, state: 'working', director: 2 })
-    const spawned = ws({ id: 6, name: 'bg-run', live: true, state: 'needs_you', director: 2 })
-    workstreamsMock.mockResolvedValue([root, unnamed, unit, spawned])
+    const root = makeTab({ ...shell, state: 'needs_you', needsYou: 1 })
+    const unit = makeTab({ id: 5, name: 'unit-run', live: true, state: 'working', director: 2 })
+    const spawned = makeTab({ id: 6, name: 'bg-run', live: true, state: 'needs_you', director: 2 })
+    tabsMock.mockResolvedValue([root, unnamed, unit, spawned])
     needsYouMock.mockResolvedValue([
-      wait({ source: 'hook', sessionId: 's-6', waitingFor: 'Bash', workstream: 6 }),
+      wait({ source: 'hook', sessionId: 's-6', waitingFor: 'Bash', tab: 6 }),
     ])
     const orchestrator = (id: number, name: string, parent: number | null, sessionId: string) =>
       agent({ id, agentId: null, kind: 'orchestrator', name, parent, sessionId })
@@ -600,7 +603,7 @@ describe('session line', () => {
     expect(line('1h 3m')).toBeInTheDocument()
     await act(() => vi.advanceTimersByTimeAsync(60_000))
     expect(line('1h 4m')).toBeInTheDocument()
-    expect(workstreamsMock).toHaveBeenCalledOnce()
+    expect(tabsMock).toHaveBeenCalledOnce()
     expect(liveGraphMock).toHaveBeenCalledOnce()
   })
 })
@@ -1225,7 +1228,7 @@ describe('audit view', () => {
     render(<App />)
     await screen.findByRole('tab', { name: /strate-17/ })
     openAudit()
-    workstreamsMock.mockClear()
+    tabsMock.mockClear()
     liveGraphMock.mockClear()
     act(() => {
       storeChanged()
@@ -1233,11 +1236,11 @@ describe('audit view', () => {
       storeChanged()
     })
     await act(async () => {})
-    expect(workstreamsMock).not.toHaveBeenCalled()
+    expect(tabsMock).not.toHaveBeenCalled()
     expect(liveGraphMock).not.toHaveBeenCalled()
     back()
     await act(async () => {})
-    expect(workstreamsMock).toHaveBeenCalledTimes(1)
+    expect(tabsMock).toHaveBeenCalledTimes(1)
     expect(liveGraphMock).toHaveBeenCalledTimes(1)
     expect(liveGraphMock).toHaveBeenCalledWith(2)
   })
@@ -1246,10 +1249,10 @@ describe('audit view', () => {
     render(<App />)
     await screen.findByRole('tab', { name: /strate-17/ })
     openAudit()
-    workstreamsMock.mockClear()
+    tabsMock.mockClear()
     back()
     await act(async () => {})
-    expect(workstreamsMock).not.toHaveBeenCalled()
+    expect(tabsMock).not.toHaveBeenCalled()
   })
 
   it('keeps the picked tab and panel prefs across a visit', async () => {

@@ -608,7 +608,7 @@ fn the_fixture_home_draws_each_launch_under_the_agent_that_ran_it() {
         store.ingest(&batch(&path)).expect("ingest");
     }
     let db = Store::open_reader(t.db()).expect("reader");
-    let main = views::workstreams(&db).expect("tabs")[0].id;
+    let main = views::tabs(&db).expect("tabs")[0].id;
     let g = views::live_graph_with_done(&db, main)
         .expect("graph")
         .expect("some");
