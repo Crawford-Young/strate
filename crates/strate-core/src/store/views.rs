@@ -1463,16 +1463,22 @@ mod tests {
         drop(super::super::Store::open(&db).expect("open"));
         let conn = super::super::Store::open_reader(&db).expect("reader");
         let plan = super::super::query_plan(&conn, CHAIN_COSTS_SQL);
-        let events: Vec<&str> = plan
+        let reads: Vec<&str> = plan
             .iter()
             .map(String::as_str)
-            .filter(|step| matches!(step.split(' ').nth(1), Some("e" | "o")))
+            .filter(|step| step.starts_with("SCAN ") || step.starts_with("SEARCH "))
             .collect();
         assert_eq!(
-            events,
+            reads,
             [
+                "SCAN sessions",
+                "SEARCH meta USING COVERING INDEX sqlite_autoindex_meta_1 (key>? AND key<?)",
+                "SCAN stale",
+                "SCAN stale",
+                "SEARCH s USING INDEX sqlite_autoindex_sessions_1 (session_id=?)",
                 "SEARCH e USING COVERING INDEX events_session_requests (session_id=?)",
                 "SEARCH o USING COVERING INDEX events_requests (request_key=?)",
+                "SCAN (subquery-4)",
             ],
             "{plan:?}"
         );
