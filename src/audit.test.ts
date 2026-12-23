@@ -4,6 +4,7 @@ import {
   compact,
   dailyChart,
   dayRange,
+  groupGithubErrors,
   hasPath,
   hoursLabel,
   lastDays,
@@ -230,5 +231,66 @@ describe('breakdown colours', () => {
   it('measures $, or agent-hours in hours', () => {
     expect(measured(slice('a', 2.5, 90 * 60_000), 'usd')).toBe(2.5)
     expect(measured(slice('a', 2.5, 90 * 60_000), 'hours')).toBe(1.5)
+  })
+})
+
+describe('groupGithubErrors', () => {
+  const failed = (repo: string, error: string) => ({ repo, error })
+
+  it('says a single repo plainly, with its message as it came', () => {
+    const error = 'GitHub: no repository acme/web'
+    expect(groupGithubErrors([failed('web', error)])).toEqual([{ who: 'web', error }])
+    expect(groupGithubErrors([])).toEqual([])
+  })
+
+  it('says each message once, naming up to three repos', () => {
+    const same = (...repos: string[]) => groupGithubErrors(repos.map((r) => failed(r, 'gh: down')))
+    expect(same('a', 'b')).toEqual([{ who: '2 repos (a, b)', error: 'gh: down' }])
+    expect(same('a', 'b', 'c')).toEqual([{ who: '3 repos (a, b, c)', error: 'gh: down' }])
+    expect(same('a', 'b', 'c', 'd', 'e')).toEqual([
+      { who: '5 repos (a, b, c and 2 more)', error: 'gh: down' },
+    ])
+  })
+
+  it('puts the largest group first and keeps ties in the order they came', () => {
+    const groups = groupGithubErrors([
+      failed('a', 'first'),
+      failed('b', 'second'),
+      failed('c', 'third'),
+      failed('d', 'third'),
+    ])
+    expect(groups.map((g) => g.who)).toEqual(['2 repos (c, d)', 'a', 'b'])
+  })
+
+  it('groups messages that differ only by the repo they name, and keeps the owner', () => {
+    const cannot = (name: string) =>
+      `Could not resolve to a Repository with the name '${name}'. See github.com/${name}.`
+    expect(
+      groupGithubErrors([
+        failed('web', cannot('acme-labs/web')),
+        failed('api.v2', cannot('acme-labs/api.v2')),
+        failed('cli', cannot('other-org/cli')),
+      ]),
+    ).toEqual([
+      { who: '2 repos (web, api.v2)', error: cannot('acme-labs/<repo>') },
+      { who: 'cli', error: cannot('other-org/cli') },
+    ])
+  })
+
+  it('takes only owner/name for the repo, not the same word elsewhere', () => {
+    // Repos named like parts of gh's own text.
+    const error = 'Post "https://api.github.com/graphql": gh timed out'
+    expect(
+      groupGithubErrors([failed('graphql', error), failed('gh', error), failed('api', error)]),
+    ).toEqual([{ who: '3 repos (graphql, gh, api)', error }])
+    // A longer name that starts with the repo's is another repo.
+    expect(
+      groupGithubErrors([
+        failed('web', 'no repository o/web-old'),
+        failed('app', 'no repository o/web-old'),
+        failed('lib', 'no repository o/lib.js'),
+        failed('cli', 'no repository o/lib.js'),
+      ]).map((g) => g.who),
+    ).toEqual(['2 repos (web, app)', '2 repos (lib, cli)'])
   })
 })
