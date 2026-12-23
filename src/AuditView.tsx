@@ -333,20 +333,19 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
 function GithubBanner({ errors }: { errors: GithubError[] }) {
   return (
     <Alert variant="warning">
-      <AlertDescription>
-        <p>GitHub data is missing or stale.</p>
-        <ul
-          aria-label="GitHub errors"
-          tabIndex={0}
-          className="-mx-1 max-h-24 overflow-y-auto rounded px-1 whitespace-pre-wrap outline-none [overflow-wrap:anywhere] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-        >
-          {groupGithubErrors(errors).map((group) => (
-            <li key={group.who}>
-              {group.who}: {group.error}
-            </li>
-          ))}
-        </ul>
-      </AlertDescription>
+      <AlertDescription>GitHub data is missing or stale.</AlertDescription>
+      {/* Beside the description, not in it: that one is a <p>. */}
+      <ul
+        aria-label="GitHub errors"
+        tabIndex={0}
+        className="-mx-1 max-h-24 overflow-y-auto rounded px-1 text-sm whitespace-pre-wrap text-muted-foreground outline-none [overflow-wrap:anywhere] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      >
+        {groupGithubErrors(errors).map((group) => (
+          <li key={group.who}>
+            {group.who}: {group.error}
+          </li>
+        ))}
+      </ul>
     </Alert>
   )
 }

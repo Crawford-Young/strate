@@ -179,11 +179,14 @@ export interface ErrorGroup {
   readonly error: string
 }
 
-/** `error` with the `owner/repo` it names, under any owner, replaced by `<repo>`. */
+/** `error` with the name of its repo replaced by `<repo>`. The owner stays: a wrong one is the clue. */
 function withoutRepo(error: string, repo: string): string {
   const name = repo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   // The whole name only, after an owner: `gh` or `api` alone is also a word of gh's own text.
-  return error.replace(new RegExp(`(?<![\\w.-])[\\w-]+/${name}(?![\\w-]|\\.\\w)`, 'g'), '<repo>')
+  return error.replace(
+    new RegExp(`(?<![\\w.-])([\\w-]+/)${name}(?![\\w-]|\\.\\w)`, 'g'),
+    '$1<repo>',
+  )
 }
 
 function repoNames(repos: readonly string[]): string {

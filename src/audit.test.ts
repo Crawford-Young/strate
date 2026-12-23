@@ -262,15 +262,19 @@ describe('groupGithubErrors', () => {
     expect(groups.map((g) => g.who)).toEqual(['2 repos (c, d)', 'a', 'b'])
   })
 
-  it('groups messages that differ only by the repo they name', () => {
+  it('groups messages that differ only by the repo they name, and keeps the owner', () => {
     const cannot = (name: string) =>
-      `gh: exited with exit status: 1: gh: Could not resolve to a Repository with the name '${name}'.`
+      `Could not resolve to a Repository with the name '${name}'. See github.com/${name}`
     expect(
       groupGithubErrors([
         failed('web', cannot('acme/web')),
-        failed('api.v2', cannot('other-org/api.v2')),
+        failed('api.v2', cannot('acme/api.v2')),
+        failed('cli', cannot('other-org/cli')),
       ]),
-    ).toEqual([{ who: '2 repos (web, api.v2)', error: cannot('<repo>') }])
+    ).toEqual([
+      { who: '2 repos (web, api.v2)', error: cannot('acme/<repo>') },
+      { who: 'cli', error: cannot('other-org/cli') },
+    ])
   })
 
   it('takes only owner/name for the repo, not the same word elsewhere', () => {
