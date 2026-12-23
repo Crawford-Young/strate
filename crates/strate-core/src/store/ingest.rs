@@ -1146,6 +1146,8 @@ mod tests {
         let three = Some("2026-01-01T00:00:03Z".to_string());
         assert_eq!(start_after(main, 20, three.as_deref()), three);
         drop(conn);
+        // Windows does not remove a directory holding an open database.
+        drop(store);
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 
