@@ -2,10 +2,10 @@ import { Tabs } from '@crawfordyoung/ui'
 import { render, screen } from '@testing-library/react'
 import { createRef } from 'react'
 import { describe, expect, it, vi } from 'vitest'
-import type { NeedsYou, Workstream } from './api'
+import type { NeedsYou, Tab } from './api'
 import { Header } from './Header'
 
-const tabs: Workstream[] = [1, 2, 3, 4, 5].map((id) => ({
+const tabs: Tab[] = [1, 2, 3, 4, 5].map((id) => ({
   id,
   name: `ticket-strate-${id}`,
   fallback: false,
@@ -30,7 +30,7 @@ const waits: NeedsYou[] = [1, 2, 3].map((id) => ({
   agentId: null,
   waitingFor: 'AskUserQuestion',
   sinceMs: null,
-  workstream: id,
+  tab: id,
   bgId: null,
 }))
 

@@ -20,11 +20,11 @@ import {
   onStoreChanged,
   search,
   status,
-  workstreams,
+  tabs,
   type GraphAgent,
   type LiveGraph,
+  type Tab,
   type TranscriptEntry,
-  type Workstream,
 } from './api'
 import { App } from './App'
 import { AuditView } from './AuditView'
@@ -42,7 +42,7 @@ vi.mock('./api', () => ({
   openCloudSession: vi.fn(),
   search: vi.fn(),
   status: vi.fn(),
-  workstreams: vi.fn(),
+  tabs: vi.fn(),
   writeExport: vi.fn(),
 }))
 
@@ -70,7 +70,7 @@ async function violations(element: Element) {
   return results.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.html).join(' | ')}`)
 }
 
-const ws = (over: Partial<Workstream> & Pick<Workstream, 'id' | 'name'>): Workstream => ({
+const makeTab = (over: Partial<Tab> & Pick<Tab, 'id' | 'name'>): Tab => ({
   fallback: false,
   costUsd: 3.1,
   unpriced: 0,
@@ -228,10 +228,10 @@ beforeEach(() => {
   resetFlow()
   vi.mocked(onStoreChanged).mockResolvedValue(() => {})
   vi.mocked(status).mockResolvedValue('live')
-  vi.mocked(workstreams).mockResolvedValue([
-    ws({ id: 2, name: 'lead', state: 'needs_you', needsYou: 1 }),
-    ws({ id: 3, name: '/work/app@main', fallback: true }),
-    ws({ id: 4, name: 'remote', cloud: true }),
+  vi.mocked(tabs).mockResolvedValue([
+    makeTab({ id: 2, name: 'lead', state: 'needs_you', needsYou: 1 }),
+    makeTab({ id: 3, name: '/work/app@main', fallback: true }),
+    makeTab({ id: 4, name: 'remote', cloud: true }),
   ])
   vi.mocked(liveGraph).mockResolvedValue(graph)
   vi.mocked(needsYou).mockResolvedValue([
@@ -241,7 +241,7 @@ beforeEach(() => {
       agentId: null,
       waitingFor: 'permission prompt',
       sinceMs: 1_700_000_000_000,
-      workstream: 2,
+      tab: 2,
       bgId: 'bg-1',
     },
   ])
@@ -286,7 +286,7 @@ describe('LiveShell', () => {
   })
 
   it('has no violations with no live session', async () => {
-    vi.mocked(workstreams).mockResolvedValue([])
+    vi.mocked(tabs).mockResolvedValue([])
     render(<LiveShell hidden={false} auditButtonRef={{ current: null }} onOpenAudit={() => {}} />)
     await screen.findByText('No live sessions.')
     expect(await violations(document.body)).toEqual([])

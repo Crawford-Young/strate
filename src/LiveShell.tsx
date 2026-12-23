@@ -21,10 +21,10 @@ import {
   liveGraph,
   needsYou,
   status,
-  workstreams,
+  tabs,
   type GraphAgent,
   type SearchResult,
-  type Workstream,
+  type Tab,
 } from './api'
 import { Canvas, agentName } from './Canvas'
 import { CloudConsole } from './CloudConsole'
@@ -47,11 +47,11 @@ interface Selection {
 }
 const NONE: Selection = { tab: null, agent: null, link: null }
 
-/** A tab of its own: live and not nested under a director's tab. */
-const hasTab = (w: Workstream) => w.live && w.director === null
+/** Has its own place in the strip: live and not nested under a director's tab. */
+const inStrip = (w: Tab) => w.live && w.director === null
 
-const isLive = (sessions: Workstream[], id: number | null) =>
-  sessions.some((w) => hasTab(w) && w.id === id)
+const isLive = (sessions: Tab[], id: number | null) =>
+  sessions.some((w) => inStrip(w) && w.id === id)
 
 /** The search result the console shows in place of a picked node, and which of its rows. */
 interface History {
@@ -103,7 +103,7 @@ export function LiveShell({ ref, hidden, auditButtonRef, onOpenAudit }: LiveShel
   const version = useStoreVersion(hidden)
   const [selection, setSelection] = useState<Selection>(NONE)
   const overview = useLoad('overview', version, async () => {
-    const loaded = await Promise.all([status(), workstreams(), needsYou()])
+    const loaded = await Promise.all([status(), tabs(), needsYou()])
     // A pick whose session is gone is forgotten, with its node, so neither returns if the tab
     // reappears. Done as the data lands, in the same batch as the data, since that is the only time the live set changes.
     setSelection((s) => (s.tab === null || isLive(loaded[1], s.tab) ? s : NONE))
@@ -141,7 +141,7 @@ export function LiveShell({ ref, hidden, auditButtonRef, onOpenAudit }: LiveShel
     overview && 'value' in overview ? overview.value : [null, [], []]
   // Only live, top-level sessions get a tab: past ones belong to the audit view, and units
   // show on their director's canvas.
-  const liveSessions = sessions.filter(hasTab)
+  const liveSessions = sessions.filter(inStrip)
   const active = liveSessions.find((w) => w.id === selection.tab) ?? liveSessions[0] ?? null
   const activeKey = active && String(active.id)
   const picked = selection.agent

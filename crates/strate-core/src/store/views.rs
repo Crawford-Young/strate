@@ -18,7 +18,7 @@
 //! registry wait and a hook wait on one stop are one needs-you row, the
 //! hook's (#84).
 //!
-//! A tab ([`Workstream`]) is one `/clear` chain: the sessions of one
+//! A tab ([`Tab`]) is one `/clear` chain: the sessions of one
 //! process root with orchestrator records or a registry row not gone (a
 //! blocked background session's too, which is not live), its links. So a
 //! listed session has its tab before its transcript is ingested (#227).
@@ -35,7 +35,7 @@
 //! parent of the earliest of its links' orchestrators whose parent is an
 //! agent of another live tab, else of another tab, and that tab is its
 //! parent tab. A tab's root
-//! ([`Workstream::director`]) is the topmost live tab of its spawn
+//! ([`Tab::director`]) is the topmost live tab of its spawn
 //! ancestry, past any that is not live; a chain with no live ancestor keeps
 //! its own tab, and so does one in a cycle of spawners, so no tab hides
 //! another. Only a live tab with no root shows in the strip. Every
@@ -105,7 +105,7 @@ pub enum AgentState {
 /// One tab: a `/clear` chain.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Workstream {
+pub struct Tab {
     /// The chain's first link's orchestrator's row id.
     pub id: i64,
     /// The drawn link's orchestrator's charge key, else its name by the one
@@ -151,9 +151,9 @@ pub struct Workstream {
 /// One tab's $.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct WorkstreamCost {
+pub struct TabCost {
     /// The tab's id.
-    pub workstream: i64,
+    pub tab: i64,
     pub cost_usd: Option<f64>,
     pub unpriced: i64,
 }
@@ -169,8 +169,8 @@ pub struct NeedsYou {
     pub waiting_for: Option<String>,
     pub since_ms: Option<i64>,
     /// The tab of the session's own chain, at any depth; that tab's
-    /// [`Workstream::director`] is the root tab it counts toward.
-    pub workstream: Option<i64>,
+    /// [`Tab::director`] is the root tab it counts toward.
+    pub tab: Option<i64>,
     /// A parked background job's short id in the agent registry (`claude
     /// agents --json`), the `<id>` of `claude attach <id>` (#120); `None`
     /// on every other wait, and on a parked job the registry gave no id.
@@ -191,9 +191,9 @@ pub struct LiveGraph {
     pub agents: Vec<GraphAgent>,
     pub edges: Vec<GraphEdge>,
     /// The drawn session's registry row's process id; see
-    /// [`Workstream::pid`].
+    /// [`Tab::pid`].
     pub pid: Option<i64>,
-    /// That row's process start; see [`Workstream::started_at_ms`].
+    /// That row's process start; see [`Tab::started_at_ms`].
     pub started_at_ms: Option<i64>,
     /// The roster's freshness (#178) on a cloud tab's graph, and on a local
     /// one that draws a session the roster lists (#113).
@@ -351,7 +351,7 @@ struct Link {
 }
 
 /// A `/clear` chain with a tab: its links in start order (an unstarted one
-/// last), never empty. [`Tabs::by_root`] keys it by its process root.
+/// last), never empty. [`ChainIndex::by_root`] keys it by its process root.
 struct Chain {
     links: Vec<Link>,
 }
@@ -383,26 +383,26 @@ impl Chain {
 
 /// Every chain with a tab, and where each of their sessions and
 /// orchestrators is.
-struct Tabs {
+struct ChainIndex {
     chains: Vec<Chain>,
     by_session: HashMap<String, usize>,
     by_orchestrator: HashMap<i64, usize>,
     by_root: HashMap<String, usize>,
 }
 
-impl Tabs {
+impl ChainIndex {
     fn of_session(&self, session_id: &str) -> Option<&Chain> {
         self.by_session.get(session_id).map(|&i| &self.chains[i])
     }
 }
 
-/// [`tabs`]' query: each session with orchestrator records or a registry
-/// row not gone (running or blocked), by process root (else its own id), in
-/// start order. The registry half gives a listed session its tab while its
-/// transcript still waits for ingest (#227); once its row is gone, only its
-/// records keep it. Ingest is what fills the process root and the start, so
-/// a `/clear` chain's first link, and with it the tab's id, can change
-/// while indexing.
+/// [`chain_index`]'s query: each session with orchestrator records or a
+/// registry row not gone (running or blocked), by process root (else its own
+/// id), in start order. The registry half gives a listed session its tab
+/// while its transcript still waits for ingest (#227); once its row is gone,
+/// only its records keep it. Ingest is what fills the process root and the
+/// start, so a `/clear` chain's first link, and with it the tab's id, can
+/// change while indexing.
 const LINKS_SQL: &str = "SELECT ifnull(s.process_root, s.session_id), s.session_id, s.started_at,
          a.id
      FROM sessions AS s JOIN agents AS a ON a.session_id = s.session_id AND a.agent_id IS NULL
@@ -411,8 +411,8 @@ const LINKS_SQL: &str = "SELECT ifnull(s.process_root, s.session_id), s.session_
          OR s.session_id IN (SELECT session_id FROM registry WHERE gone = 0)
      ORDER BY 1, s.started_at IS NULL, s.started_at, s.session_id";
 
-fn tabs(conn: &Connection) -> Result<Tabs> {
-    let mut tabs = Tabs {
+fn chain_index(conn: &Connection) -> Result<ChainIndex> {
+    let mut index = ChainIndex {
         chains: Vec::new(),
         by_session: HashMap::new(),
         by_orchestrator: HashMap::new(),
@@ -431,15 +431,15 @@ fn tabs(conn: &Connection) -> Result<Tabs> {
     })?;
     for row in rows {
         let (root, link) = row?;
-        let at = *tabs.by_root.entry(root).or_insert_with(|| {
-            tabs.chains.push(Chain { links: Vec::new() });
-            tabs.chains.len() - 1
+        let at = *index.by_root.entry(root).or_insert_with(|| {
+            index.chains.push(Chain { links: Vec::new() });
+            index.chains.len() - 1
         });
-        tabs.by_session.insert(link.session_id.clone(), at);
-        tabs.by_orchestrator.insert(link.orchestrator, at);
-        tabs.chains[at].links.push(link);
+        index.by_session.insert(link.session_id.clone(), at);
+        index.by_orchestrator.insert(link.orchestrator, at);
+        index.chains[at].links.push(link);
     }
-    Ok(tabs)
+    Ok(index)
 }
 
 /// An orchestrator's state from its registry state, unless it waits on the
@@ -638,12 +638,16 @@ struct Tree {
 }
 
 /// Every tab's spawner, parent tab (the spawner's) and root ([`nest`]).
-fn tree(conn: &Connection, tabs: &Tabs, listings: &HashMap<String, Listing>) -> Result<Tree> {
+fn tree(
+    conn: &Connection,
+    index: &ChainIndex,
+    listings: &HashMap<String, Listing>,
+) -> Result<Tree> {
     let spawned: HashMap<i64, (i64, String, String)> = conn
         .prepare_cached(SPAWNERS_SQL)?
         .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?
         .collect::<Result<_>>()?;
-    let live: HashSet<i64> = tabs
+    let live: HashSet<i64> = index
         .chains
         .iter()
         .filter(|c| c.drawn(listings).1)
@@ -651,13 +655,13 @@ fn tree(conn: &Connection, tabs: &Tabs, listings: &HashMap<String, Listing>) -> 
         .collect();
     let mut spawners = HashMap::new();
     let mut parents = HashMap::new();
-    for chain in &tabs.chains {
+    for chain in &index.chains {
         let candidates: Vec<(i64, (i64, String))> = chain
             .links
             .iter()
             .filter_map(|link| {
                 let (spawner, kind, session) = spawned.get(&link.orchestrator)?;
-                let tab = tabs.of_session(session)?.id();
+                let tab = index.of_session(session)?.id();
                 (tab != chain.id()).then(|| (tab, (*spawner, kind.clone())))
             })
             .collect();
@@ -675,7 +679,7 @@ fn tree(conn: &Connection, tabs: &Tabs, listings: &HashMap<String, Listing>) -> 
 
 /// Adds each nested tab's own needs-you count and state to every tab of
 /// its ancestry up to its root, so a wait shows on each tab it nests under.
-fn fold_nested(rows: &mut [Workstream], nest: &Nest) {
+fn fold_nested(rows: &mut [Tab], nest: &Nest) {
     let at: HashMap<i64, usize> = rows.iter().enumerate().map(|(i, w)| (w.id, i)).collect();
     let own: Vec<(i64, i64, AgentState)> =
         rows.iter().map(|w| (w.id, w.needs_you, w.state)).collect();
@@ -719,14 +723,14 @@ const CHAIN_COSTS_SQL: &str = "WITH stale(id) AS MATERIALIZED (
 /// $ and unpriced requests per tab id, current whether or not the rollups
 /// are: each session that is stale (indexing, a live burst, a failed
 /// rollup) is summed from its requests, the others are not.
-fn chain_costs(conn: &Connection, tabs: &Tabs) -> Result<HashMap<i64, (Option<f64>, i64)>> {
+fn chain_costs(conn: &Connection, index: &ChainIndex) -> Result<HashMap<i64, (Option<f64>, i64)>> {
     let mut out = HashMap::new();
     let mut stmt = conn.prepare_cached(CHAIN_COSTS_SQL)?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?))))?;
     for row in rows {
         let (root, cost) = row?;
-        if let Some(&at) = tabs.by_root.get(&root) {
-            out.insert(tabs.chains[at].id(), cost);
+        if let Some(&at) = index.by_root.get(&root) {
+            out.insert(index.chains[at].id(), cost);
         }
     }
     Ok(out)
@@ -755,20 +759,20 @@ fn tab_name(conn: &Connection, link: &Link, names: &Names) -> Result<(String, bo
 }
 
 /// Every tab, live first, then by latest start.
-pub fn workstreams(conn: &Connection) -> Result<Vec<Workstream>> {
+pub fn tabs(conn: &Connection) -> Result<Vec<Tab>> {
     let listings = listings(conn)?;
-    let tabs = tabs(conn)?;
-    let tree = tree(conn, &tabs, &listings)?;
-    let costs = chain_costs(conn, &tabs)?;
+    let index = chain_index(conn)?;
+    let tree = tree(conn, &index, &listings)?;
+    let costs = chain_costs(conn, &index)?;
     let names = Names::load(conn)?;
     let mut needs: HashMap<i64, i64> = HashMap::new();
-    for row in waits(conn, &tabs)? {
-        if let Some(w) = row.workstream {
-            *needs.entry(w).or_default() += 1;
+    for row in waits(conn, &index)? {
+        if let Some(tab) = row.tab {
+            *needs.entry(tab).or_default() += 1;
         }
     }
-    let mut out = Vec::with_capacity(tabs.chains.len());
-    for chain in &tabs.chains {
+    let mut out = Vec::with_capacity(index.chains.len());
+    for chain in &index.chains {
         let id = chain.id();
         let (link, live) = chain.drawn(&listings);
         let listing = listings.get(&link.session_id);
@@ -776,7 +780,7 @@ pub fn workstreams(conn: &Connection) -> Result<Vec<Workstream>> {
         let (cost_usd, unpriced) = costs.get(&id).copied().unwrap_or((None, 0));
         let needs_you = needs.get(&id).copied().unwrap_or(0);
         let process = process_of(conn, &link.session_id)?;
-        out.push(Workstream {
+        out.push(Tab {
             pid: process.pid,
             started_at_ms: process.started_at_ms,
             kind: process.kind,
@@ -840,17 +844,17 @@ pub fn spend_today(conn: &Connection, now_ms: i64) -> Result<DaySpend> {
 }
 
 /// $ per tab, by tab id; a tab with no request has no row.
-pub fn workstream_costs(conn: &Connection) -> Result<Vec<WorkstreamCost>> {
-    let tabs = tabs(conn)?;
-    let mut out: Vec<WorkstreamCost> = chain_costs(conn, &tabs)?
+pub fn tab_costs(conn: &Connection) -> Result<Vec<TabCost>> {
+    let index = chain_index(conn)?;
+    let mut out: Vec<TabCost> = chain_costs(conn, &index)?
         .into_iter()
-        .map(|(workstream, (cost_usd, unpriced))| WorkstreamCost {
-            workstream,
+        .map(|(tab, (cost_usd, unpriced))| TabCost {
+            tab,
             cost_usd,
             unpriced,
         })
         .collect();
-    out.sort_by_key(|c| c.workstream);
+    out.sort_by_key(|c| c.tab);
     Ok(out)
 }
 
@@ -864,7 +868,7 @@ const SAME_STOP_MS: i64 = 5_000;
 /// latest links (#68). A registry wait is its process's latest link's (see
 /// [`listings`]), and a hook wait is listed only on a latest link, so each
 /// names that session and its own chain's tab; it counts toward that tab's
-/// root ([`Workstream::director`], else the tab itself), so the UI can
+/// root ([`Tab::director`], else the tab itself), so the UI can
 /// name the waiting chain and go to the root.
 ///
 /// One stop is one row (#84): a registry wait that started within
@@ -876,14 +880,14 @@ const SAME_STOP_MS: i64 = 5_000;
 /// A blocked cloud session (#178) is a `cloud` row on its root's cloud tab,
 /// in start order with the rest.
 pub fn needs_you(conn: &Connection) -> Result<Vec<NeedsYou>> {
-    let mut rows = waits(conn, &tabs(conn)?)?;
+    let mut rows = waits(conn, &chain_index(conn)?)?;
     rows.extend(super::cloud::waits(conn)?);
     rows.sort_by_key(|r| r.since_ms);
     Ok(rows)
 }
 
 /// [`needs_you`]'s rows, each on its chain's own tab.
-fn waits(conn: &Connection, tabs: &Tabs) -> Result<Vec<NeedsYou>> {
+fn waits(conn: &Connection, index: &ChainIndex) -> Result<Vec<NeedsYou>> {
     let mut stmt = conn.prepare_cached(
         "SELECT n.source, n.session_id, n.agent_id, n.waiting_for, n.since_ms,
              CASE WHEN r.kind = 'background' AND r.state IS 'blocked' AND r.bg_id <> ''
@@ -899,9 +903,9 @@ fn waits(conn: &Connection, tabs: &Tabs) -> Result<Vec<NeedsYou>> {
         let session_id: Option<String> = r.get(1)?;
         Ok(NeedsYou {
             source: r.get(0)?,
-            workstream: session_id
+            tab: session_id
                 .as_deref()
-                .and_then(|s| tabs.of_session(s))
+                .and_then(|s| index.of_session(s))
                 .map(Chain::id),
             session_id,
             agent_id: r.get(2)?,
@@ -1028,12 +1032,12 @@ struct Unit<'a> {
 /// finished chain is not drawn). Its orchestrator's edge is the spawn's
 /// [`graph_kind`].
 fn units<'a>(
-    tabs: &'a Tabs,
+    index: &'a ChainIndex,
     tree: &Tree,
     chain: &Chain,
     listings: &HashMap<String, Listing>,
 ) -> Vec<Unit<'a>> {
-    let mut out: Vec<Unit> = tabs
+    let mut out: Vec<Unit> = index
         .chains
         .iter()
         .filter(|u| {
@@ -1155,38 +1159,38 @@ fn session_totals(conn: &Connection, links: &[&Link]) -> Result<(Option<f64>, Op
     Ok(totals)
 }
 
-/// The running tree beneath tab `workstream` (any link's orchestrator id
+/// The running tree beneath `tab` (any link's orchestrator id
 /// reads as its tab): the link it draws, plus every live chain beneath it
 /// in the spawn tree at any depth, each chain's orchestrator under its
 /// spawner and its subagents and teammates. No worker that reads done is
 /// drawn. The cloud sessions its agents started hang under them (#113).
-/// `None` when `workstream` is no tab's. A negative `workstream` is a cloud
-/// tab: its roster tree (#178).
-pub fn live_graph(conn: &Connection, workstream: i64) -> Result<Option<LiveGraph>> {
-    graph(conn, workstream, false)
+/// `None` when `tab` is no tab's id. A negative `tab` is a cloud tab: its
+/// roster tree (#178).
+pub fn live_graph(conn: &Connection, tab: i64) -> Result<Option<LiveGraph>> {
+    graph(conn, tab, false)
 }
 
 /// [`live_graph`], keeping the finished workers of the sessions it draws
 /// (#245): each reads done, under its own dispatcher. A resting teammate
 /// reads done too. It draws the same sessions and links as [`live_graph`],
 /// and a cloud tab's graph is the same from both.
-pub fn live_graph_with_done(conn: &Connection, workstream: i64) -> Result<Option<LiveGraph>> {
-    graph(conn, workstream, true)
+pub fn live_graph_with_done(conn: &Connection, tab: i64) -> Result<Option<LiveGraph>> {
+    graph(conn, tab, true)
 }
 
-fn graph(conn: &Connection, workstream: i64, keep_done: bool) -> Result<Option<LiveGraph>> {
-    if workstream < 0 {
-        return super::cloud::graph(conn, workstream);
+fn graph(conn: &Connection, tab: i64, keep_done: bool) -> Result<Option<LiveGraph>> {
+    if tab < 0 {
+        return super::cloud::graph(conn, tab);
     }
-    let tabs = tabs(conn)?;
-    let Some(&at) = tabs.by_orchestrator.get(&workstream) else {
+    let index = chain_index(conn)?;
+    let Some(&at) = index.by_orchestrator.get(&tab) else {
         return Ok(None);
     };
-    let chain = &tabs.chains[at];
+    let chain = &index.chains[at];
     let listings = listings(conn)?;
-    let tree = tree(conn, &tabs, &listings)?;
+    let tree = tree(conn, &index, &listings)?;
     let (shown, live) = chain.drawn(&listings);
-    let units = units(&tabs, &tree, chain, &listings);
+    let units = units(&index, &tree, chain, &listings);
     let upto = chain
         .links
         .iter()
@@ -1536,23 +1540,23 @@ mod tests {
     fn a_chains_tab_costs_every_request_of_its_links() {
         let (dir, mut store) = seeded("views-chain-costs", CHAIN_COSTS);
         let read = |conn: &Connection| -> Vec<(i64, Option<f64>, i64)> {
-            workstream_costs(conn)
+            tab_costs(conn)
                 .expect("costs")
                 .into_iter()
-                .map(|c| (c.workstream, c.cost_usd, c.unpriced))
+                .map(|c| (c.tab, c.cost_usd, c.unpriced))
                 .collect()
         };
         let costs = read(&store.conn);
         // The p1 chain's tab is p1's orchestrator: k1, k2, k3's fuller
         // record and sub's k5; q's is k7.
         assert_eq!(costs, [(1, Some(27.0), 1), (4, Some(64.0), 0)]);
-        let mut tabs: Vec<(i64, Option<f64>, i64)> = workstreams(&store.conn)
-            .expect("workstreams")
+        let mut rows: Vec<(i64, Option<f64>, i64)> = tabs(&store.conn)
+            .expect("tabs")
             .into_iter()
             .map(|w| (w.id, w.cost_usd, w.unpriced))
             .collect();
-        tabs.sort_by_key(|t| t.0);
-        assert_eq!(tabs, costs, "the stub has no tab");
+        rows.sort_by_key(|t| t.0);
+        assert_eq!(rows, costs, "the stub has no tab");
         assert_eq!(store.roll_up().expect("roll up"), 4);
         assert_eq!(read(&store.conn), costs, "from the rollups");
         assert_eq!(live_graph(&store.conn, 5).expect("query"), None);
@@ -1570,16 +1574,16 @@ mod tests {
     type Figures = Vec<(i64, Option<f64>, i64)>;
 
     fn tab_figures(conn: &Connection) -> Figures {
-        workstream_costs(conn)
+        tab_costs(conn)
             .expect("costs")
             .into_iter()
-            .map(|c| (c.workstream, c.cost_usd, c.unpriced))
+            .map(|c| (c.tab, c.cost_usd, c.unpriced))
             .collect()
     }
 
     /// [`ALL_REQUEST_COSTS_SQL`]'s figures by tab id.
     fn request_figures(conn: &Connection) -> Figures {
-        let tabs = tabs(conn).expect("tabs");
+        let index = chain_index(conn).expect("chains");
         let mut out: Figures = conn
             .prepare(ALL_REQUEST_COSTS_SQL)
             .expect("prepare")
@@ -1587,8 +1591,8 @@ mod tests {
             .expect("query")
             .map(|row| row.expect("row"))
             .filter_map(|(root, usd, unpriced)| {
-                let &at = tabs.by_root.get(&root)?;
-                Some((tabs.chains[at].id(), usd, unpriced))
+                let &at = index.by_root.get(&root)?;
+                Some((index.chains[at].id(), usd, unpriced))
             })
             .collect();
         out.sort_by_key(|c| c.0);
@@ -1663,13 +1667,13 @@ mod tests {
         let want = request_figures(conn);
         assert_eq!(want.len(), 37, "40 sessions in two chains");
         assert_figures(&tab_figures(conn), &want, "one stale");
-        let mut tabs: Figures = workstreams(conn)
-            .expect("workstreams")
+        let mut rows: Figures = tabs(conn)
+            .expect("tabs")
             .into_iter()
             .map(|w| (w.id, w.cost_usd, w.unpriced))
             .collect();
-        tabs.sort_by_key(|t| t.0);
-        assert_figures(&tabs, &want, "the tab list");
+        rows.sort_by_key(|t| t.0);
+        assert_figures(&rows, &want, "the tab list");
         drop(store);
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
@@ -1786,8 +1790,8 @@ mod tests {
             records(&["c", "d", "n", "w", "x"])
         );
         let (dir, store) = seeded("views-tab-names", &sql);
-        let mut names: Vec<(i64, String, bool)> = workstreams(&store.conn)
-            .expect("workstreams")
+        let mut names: Vec<(i64, String, bool)> = tabs(&store.conn)
+            .expect("tabs")
             .into_iter()
             .map(|w| (w.id, w.name, w.fallback))
             .collect();
@@ -1824,7 +1828,7 @@ mod tests {
             records(&["c", "p"])
         );
         let (dir, store) = seeded("views-own-unit", &sql);
-        let rows = workstreams(&store.conn).expect("workstreams");
+        let rows = tabs(&store.conn).expect("tabs");
         assert_eq!(rows.len(), 1, "one chain, one tab: {rows:?}");
         assert_eq!(
             (rows[0].id, rows[0].session_id.as_deref(), rows[0].director),
@@ -1959,8 +1963,8 @@ mod tests {
                 ("directs", 1, 6)
             ]
         );
-        let directors: Vec<(i64, Option<i64>)> = workstreams(&store.conn)
-            .expect("workstreams")
+        let directors: Vec<(i64, Option<i64>)> = tabs(&store.conn)
+            .expect("tabs")
             .into_iter()
             .map(|w| (w.id, w.director))
             .collect();
@@ -2024,10 +2028,10 @@ mod tests {
             ('c-bg', 'background', 'c', NULL, '/work/x', 6600, NULL, 1, 10, 0);";
 
     #[test]
-    fn a_workstream_carries_its_sessions_registry_pid_and_start() {
+    fn a_tab_carries_its_sessions_registry_pid_and_start() {
         let sql = format!("{PIDS}{}", records(&["a", "b", "c", "d"]));
         let (dir, store) = seeded("views-pids", &sql);
-        let rows = workstreams(&store.conn).expect("workstreams");
+        let rows = tabs(&store.conn).expect("tabs");
         let of = |session: &str| {
             let w = rows
                 .iter()
@@ -2071,8 +2075,8 @@ mod tests {
     fn the_pid_and_start_serialize_as_camel_case_keys() {
         let sql = format!("{PIDS}{}", records(&["a", "d"]));
         let (dir, store) = seeded("views-pid-json", &sql);
-        let w = workstreams(&store.conn)
-            .expect("workstreams")
+        let w = tabs(&store.conn)
+            .expect("tabs")
             .into_iter()
             .find(|w| w.session_id.as_deref() == Some("a"))
             .expect("tab a");
@@ -2174,15 +2178,15 @@ mod tests {
     fn a_live_tree_nests_under_its_root_tab_at_any_depth() {
         let sql = format!("{TREE}{}", records(&["t", "b", "c", "e", "f"]));
         let (dir, store) = seeded("views-live-tree", &sql);
-        let mut tabs: Vec<(i64, bool, Option<i64>, i64, AgentState)> = workstreams(&store.conn)
-            .expect("workstreams")
+        let mut rows: Vec<(i64, bool, Option<i64>, i64, AgentState)> = tabs(&store.conn)
+            .expect("tabs")
             .into_iter()
             .map(|w| (w.id, w.live, w.director, w.needs_you, w.state))
             .collect();
-        tabs.sort_by_key(|t| t.0);
+        rows.sort_by_key(|t| t.0);
         use AgentState::*;
         assert_eq!(
-            tabs,
+            rows,
             [
                 (1, true, None, 1, NeedsYou),
                 (3, true, Some(1), 0, Working),
@@ -2196,7 +2200,7 @@ mod tests {
         let waits: Vec<(Option<String>, Option<i64>)> = needs_you(&store.conn)
             .expect("needs_you")
             .into_iter()
-            .map(|n| (n.agent_id, n.workstream))
+            .map(|n| (n.agent_id, n.tab))
             .collect();
         assert_eq!(
             waits,
@@ -2454,8 +2458,8 @@ mod tests {
             ]
         );
         // The header's and the tab's count read the same rows.
-        let counts: Vec<(Option<String>, i64, AgentState)> = workstreams(&store.conn)
-            .expect("workstreams")
+        let counts: Vec<(Option<String>, i64, AgentState)> = tabs(&store.conn)
+            .expect("tabs")
             .into_iter()
             .map(|w| (w.session_id, w.needs_you, w.state))
             .collect();
@@ -2522,7 +2526,7 @@ mod tests {
             records(&["b", "e", "i", "n"])
         );
         let (dir, store) = seeded("views-tab-kind-bg-id", &sql);
-        let rows = workstreams(&store.conn).expect("workstreams");
+        let rows = tabs(&store.conn).expect("tabs");
         let of = |s: &str| {
             let w = rows
                 .iter()
@@ -2718,7 +2722,7 @@ mod tests {
                 "startedAtMs"
             ]
         );
-        let mut got = keys(Workstream {
+        let mut got = keys(Tab {
             id: 1,
             name: "n".into(),
             fallback: false,
@@ -2764,7 +2768,7 @@ mod tests {
             agent_id: None,
             waiting_for: None,
             since_ms: None,
-            workstream: None,
+            tab: None,
             bg_id: None,
         });
         got.sort();
@@ -2776,17 +2780,17 @@ mod tests {
                 "sessionId",
                 "sinceMs",
                 "source",
-                "waitingFor",
-                "workstream"
+                "tab",
+                "waitingFor"
             ]
         );
-        let mut got = keys(WorkstreamCost {
-            workstream: 1,
+        let mut got = keys(TabCost {
+            tab: 1,
             cost_usd: None,
             unpriced: 0,
         });
         got.sort();
-        assert_eq!(got, ["costUsd", "unpriced", "workstream"]);
+        assert_eq!(got, ["costUsd", "tab", "unpriced"]);
         assert_eq!(
             keys(GraphEdge {
                 kind: "dispatch".into(),

@@ -4,7 +4,7 @@
 import { Button, TabsList } from '@crawfordyoung/ui'
 import { ChartColumnStacked } from 'lucide-react'
 import { useEffect, useRef, type CSSProperties, type RefObject } from 'react'
-import type { NeedsYou, Workstream } from './api'
+import type { NeedsYou, Tab } from './api'
 import { NeedsYouChip } from './NeedsYouChip'
 import { OrchestratorTab } from './OrchestratorTab'
 
@@ -26,10 +26,10 @@ const SCROLL_HINT: CSSProperties = {
 }
 
 interface HeaderProps {
-  /** Every workstream, live or not. */
-  sessions: Workstream[]
-  /** The ones with a tab. */
-  liveSessions: Workstream[]
+  /** Every tab, live or not. */
+  sessions: Tab[]
+  /** The ones in the strip. */
+  liveSessions: Tab[]
   waits: NeedsYou[]
   onGoToTab: (id: number) => void
   /** The selected tab's value, as the `Tabs` sees it. */
@@ -70,8 +70,8 @@ export function Header({
           }}
           className="relative h-full w-auto min-w-0 overflow-x-auto border-b-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         >
-          {liveSessions.map((ws) => (
-            <OrchestratorTab key={ws.id} ws={ws} />
+          {liveSessions.map((tab) => (
+            <OrchestratorTab key={tab.id} tab={tab} />
           ))}
         </TabsList>
       )}

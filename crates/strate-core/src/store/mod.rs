@@ -710,7 +710,7 @@ mod tests {
     fn tab_costs(conn: &Connection) -> Vec<[Option<i64>; 3]> {
         let nano = |usd: Option<f64>| usd.map(|usd| (usd * 1e9).round() as i64);
         let summed = "SELECT sum(cost_usd) FROM requests WHERE session_id = ?1";
-        views::workstreams(conn)
+        views::tabs(conn)
             .expect("tabs")
             .into_iter()
             .map(|tab| {

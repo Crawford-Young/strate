@@ -9,8 +9,8 @@ use rusqlite::Connection;
 use strate_core::engine::{Progress, Refresher, Status};
 use strate_core::store::Store;
 use strate_core::store::views::{
-    self, Audit, AuditFilter, LiveGraph, NeedsYou, NodeKind, Performance, SearchResult,
-    TimelineDay, TranscriptPage, Workstream, WorkstreamCost,
+    self, Audit, AuditFilter, LiveGraph, NeedsYou, NodeKind, Performance, SearchResult, Tab,
+    TabCost, TimelineDay, TranscriptPage,
 };
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
@@ -48,13 +48,13 @@ pub fn status(progress: State<'_, Arc<Progress>>) -> Status {
 /// Every tab (a `/clear` chain) with its $, state, needs-you count and
 /// drawn session.
 #[tauri::command(async)]
-pub fn workstreams(reader: State<'_, Reader>) -> Result<Vec<Workstream>, String> {
-    reader.read(views::workstreams)
+pub fn tabs(reader: State<'_, Reader>) -> Result<Vec<Tab>, String> {
+    reader.read(views::tabs)
 }
 
 #[tauri::command(async)]
-pub fn workstream_costs(reader: State<'_, Reader>) -> Result<Vec<WorkstreamCost>, String> {
-    reader.read(views::workstream_costs)
+pub fn tab_costs(reader: State<'_, Reader>) -> Result<Vec<TabCost>, String> {
+    reader.read(views::tab_costs)
 }
 
 #[tauri::command(async)]
@@ -62,11 +62,11 @@ pub fn needs_you(reader: State<'_, Reader>) -> Result<Vec<NeedsYou>, String> {
     reader.read(views::needs_you)
 }
 
-/// The running tree beneath tab `workstream`: its drawn link's agents,
+/// The running tree beneath `tab`: its drawn link's agents,
 /// never earlier links', plus every live chain beneath it at any depth.
 #[tauri::command(async)]
-pub fn live_graph(reader: State<'_, Reader>, workstream: i64) -> Result<Option<LiveGraph>, String> {
-    reader.read(|conn| views::live_graph(conn, workstream))
+pub fn live_graph(reader: State<'_, Reader>, tab: i64) -> Result<Option<LiveGraph>, String> {
+    reader.read(|conn| views::live_graph(conn, tab))
 }
 
 /// The agents and `/clear` chains matching all of `query`'s words (names,
@@ -191,7 +191,7 @@ mod tests {
         drop(Store::open(&db).expect("store"));
 
         let reader = Reader::open(&db).expect("reader");
-        assert_eq!(reader.read(views::workstreams), Ok(vec![]));
+        assert_eq!(reader.read(views::tabs), Ok(vec![]));
         assert_eq!(reader.read(|conn| views::live_graph(conn, 1)), Ok(None));
         assert_eq!(
             reader.read(|conn| views::search(conn, "lorem", 50)),
