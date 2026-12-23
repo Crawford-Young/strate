@@ -144,28 +144,66 @@ pub(super) fn batch(conn: &Connection, batch: &Batch) -> Result<BTreeSet<String>
     account::touched(conn, &owner.session_id, &requests)
 }
 
-/// The agent, not `?3`, of session `?1` whose first stored record holds
-/// tool_use `?2` (quoted). A record with a tool_use or a result always has a
-/// timestamp, and asking for one lets `events_timeline` answer: `events`
-/// rows hold the raw record ahead of `tool_uses`, so reading every row of a
-/// large session cost more than storing the batch (#144).
-const DISPATCHER_SQL: &str = "SELECT a.id FROM events AS e
-    JOIN agents AS a ON a.session_id = e.session_id AND a.agent_id IS e.agent_id
-    WHERE e.session_id = ?1 AND e.timestamp IS NOT NULL AND e.tool_uses IS NOT NULL
-        AND instr(e.tool_uses, ?2) > 0 AND a.id <> ?3
-    ORDER BY e.id LIMIT 1";
+/// SQL for the first stored (lowest id) event of session `$session` whose
+/// `$column` holds tool_use `?2` (quoted), `$and` narrowing which count.
+///
+/// `events` rows hold the raw record ahead of `tool_uses`, so reading every
+/// row of a large session cost more than storing the batch (#144). The
+/// timed records are answered by `events_timeline` alone. It leaves out the
+/// untimed ones, which can hold a tool_use too, and no index lists those:
+/// they are the session's ids less its timed ids, both read by index, and
+/// only their rows are read. Only ids before the timed match can win.
+macro_rules! first_holder {
+    ($session:literal, $column:literal, $and:literal) => {
+        concat!(
+            "(WITH timed AS MATERIALIZED (
+                SELECT min(id) AS id, ifnull(min(id), 9223372036854775807) AS bound FROM events
+                WHERE session_id = ",
+            $session,
+            " AND timestamp IS NOT NULL AND instr(",
+            $column,
+            ", ?2) > 0 ",
+            $and,
+            ")
+            SELECT ifnull((SELECT min(id) FROM events
+                WHERE id IN (
+                    SELECT id FROM events WHERE session_id = ",
+            $session,
+            " AND id < timed.bound
+                    EXCEPT
+                    SELECT id FROM events WHERE session_id = ",
+            $session,
+            " AND timestamp IS NOT NULL AND id < timed.bound)
+                AND instr(",
+            $column,
+            ", ?2) > 0 ",
+            $and,
+            "), timed.id) FROM timed)"
+        )
+    };
+}
+
+/// The agent of session `?1`, other than agent `?3`, whose record is the
+/// first stored to hold tool_use `?2` (quoted).
+const DISPATCHER_SQL: &str = concat!(
+    "SELECT a.id FROM events AS e
+     JOIN agents AS a ON a.session_id = e.session_id AND a.agent_id IS e.agent_id
+     WHERE e.id = ",
+    first_holder!("?1", "tool_uses", "AND agent_id IS NOT ?3")
+);
 
 /// Sets subagent `?1`'s dispatch result, while it has none, from its
-/// session's first stored record holding a result of tool_use `?2` (quoted),
-/// found by index as in [`DISPATCHER_SQL`].
-const STORED_RESULT_SQL: &str = "UPDATE agents SET dispatch_result = (
+/// session's first stored record holding a result of tool_use `?2` (quoted).
+const STORED_RESULT_SQL: &str = concat!(
+    "UPDATE agents SET dispatch_result = (
         SELECT CASE WHEN json_extract(e.raw, '$.toolUseResult.status') IS 'async_launched'
             THEN 'async_launched' ELSE 'answered' END
         FROM events AS e
-        WHERE e.id = (SELECT min(r.id) FROM events AS r
-            WHERE r.session_id = agents.session_id AND r.timestamp IS NOT NULL
-                AND r.tool_results IS NOT NULL AND instr(r.tool_results, ?2) > 0))
-    WHERE id = ?1 AND dispatch_result IS NULL";
+        WHERE e.id = ",
+    first_holder!("agents.session_id", "tool_results", ""),
+    ")
+    WHERE id = ?1 AND dispatch_result IS NULL"
+);
 
 /// Sets session `?1`'s start, its orchestrator's earliest record time. The
 /// records are walked in time order, ending at the orchestrator's first.
@@ -205,9 +243,10 @@ fn link_from_meta(
     let dispatcher = match &meta.tool_use_id {
         Some(tool_use_id) => conn
             .prepare_cached(DISPATCHER_SQL)?
-            .query_row(params![session_id, format!("\"{tool_use_id}\""), id], |r| {
-                r.get(0)
-            })
+            .query_row(
+                params![session_id, format!("\"{tool_use_id}\""), agent_id],
+                |r| r.get(0),
+            )
             .optional()?,
         None => None,
     };
@@ -222,12 +261,12 @@ fn link_from_meta(
     edge(conn, "dispatch", Some(parent), id, tool_use_id, None, None)
 }
 
-/// Sets `session_id`'s start ([`START_SQL`]) when its orchestrator's records
-/// may have moved (`started`), then links the orchestrators of every session
-/// on its process root, predecessor to successor in start order
-/// (`continuation` edges). Both are functions of the stored events.
-fn relink(conn: &Connection, session_id: &str, started: bool) -> Result<()> {
-    if started {
+/// Sets `session_id`'s start ([`START_SQL`]) when `orchestrator`: its
+/// orchestrator's records may have changed. Then links the orchestrators of
+/// every session on its process root, predecessor to successor in start
+/// order (`continuation` edges). Both are functions of the stored events.
+fn relink(conn: &Connection, session_id: &str, orchestrator: bool) -> Result<()> {
+    if orchestrator {
         conn.prepare_cached(START_SQL)?.execute([session_id])?;
     }
     let chain: Vec<i64> = conn
@@ -811,24 +850,24 @@ mod tests {
         let db = dir.join("strate.db");
         drop(Store::open(&db).expect("open"));
         let conn = Store::open_reader(&db).expect("reader");
-        assert_eq!(
-            query_plan(&conn, DISPATCHER_SQL),
-            [
-                "SEARCH a USING INDEX agents_key (session_id=?)",
-                "SEARCH e USING COVERING INDEX events_timeline (session_id=? AND agent_id=?)",
-                "USE TEMP B-TREE FOR ORDER BY",
-            ]
-        );
-        assert_eq!(
-            query_plan(&conn, STORED_RESULT_SQL),
-            [
-                "SEARCH agents USING INTEGER PRIMARY KEY (rowid=?)",
-                "CORRELATED SCALAR SUBQUERY 2",
-                "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
-                "CORRELATED SCALAR SUBQUERY 1",
-                "SEARCH r USING COVERING INDEX events_timeline (session_id=?)",
-            ]
-        );
+        // Every row read by index alone, but the untimed ones and the match.
+        let reads = |sql| {
+            let mut steps = query_plan(&conn, sql);
+            steps.retain(|step| step.starts_with("SEARCH") || step.starts_with("SCAN"));
+            steps
+        };
+        let holder = [
+            "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+            "SEARCH events USING COVERING INDEX events_timeline (session_id=?)",
+            "SCAN timed",
+            "SEARCH events USING INTEGER PRIMARY KEY (rowid=?)",
+            "SEARCH events USING COVERING INDEX events_agent (session_id=?)",
+            "SEARCH events USING COVERING INDEX events_session_time (session_id=? AND timestamp>?)",
+        ];
+        let agent = "SEARCH a USING INDEX agents_key (session_id=?)";
+        assert_eq!(reads(DISPATCHER_SQL), [&holder[..], &[agent]].concat());
+        let agent = "SEARCH agents USING INTEGER PRIMARY KEY (rowid=?)";
+        assert_eq!(reads(STORED_RESULT_SQL), [&[agent], &holder[..]].concat());
         // In time order, so it ends at the orchestrator's first record.
         assert_eq!(
             query_plan(&conn, START_SQL),
@@ -974,26 +1013,35 @@ mod tests {
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 
-    /// A dispatch whose results were stored before its edge takes the first.
-    #[test]
-    fn a_dispatch_linked_late_takes_its_first_stored_result() {
-        let dir = test_dir("ingest-first-result");
+    /// Stores `s1`'s orchestrator records, then subagent `w0`'s, between two
+    /// batches of subagent `w1` (dispatched by tool_use `t1`), whose own
+    /// records hold `t1` too and never make it its own dispatcher: `w1`'s
+    /// dispatcher (`None` the orchestrator) and dispatch result.
+    fn linked(name: &str, main: &[Value], w0: &[Value]) -> (Option<String>, Option<String>) {
+        let dir = test_dir(name);
         let mut store = Store::open(dir.join("strate.db")).expect("open");
-        let subagents = dir.join("projects/-work-x/s1/subagents");
+        let project = dir.join("projects/-work-x");
+        let subagents = project.join("s1/subagents");
         std::fs::create_dir_all(&subagents).expect("dirs");
         std::fs::write(
             subagents.join("agent-w1.meta.json"),
             r#"{"toolUseId":"t1"}"#,
         )
         .expect("meta");
-        let mut feed = |path: std::path::PathBuf, values: Vec<Value>| {
+        let w1 = [tool_use(TIME), tool_use(None)];
+        for (path, values) in [
+            (subagents.join("agent-w1.jsonl"), &w1[..]),
+            (project.join("s1.jsonl"), main),
+            (subagents.join("agent-w0.jsonl"), w0),
+            (subagents.join("agent-w1.jsonl"), &w1[..]),
+        ] {
             let path: std::sync::Arc<Path> = path.into();
             let events = (0..)
                 .zip(values)
                 .map(|(offset, value)| TailEvent::Record {
                     path: path.clone(),
                     offset,
-                    value,
+                    value: value.clone(),
                 })
                 .collect();
             store
@@ -1003,37 +1051,64 @@ mod tests {
                     checkpoint: None,
                 })
                 .expect("stored");
-        };
-        let result = |status: &str| {
-            serde_json::json!({"type": "user", "timestamp": "2026-01-01T00:00:02Z",
-                "message": {"content": [{"type": "tool_result", "tool_use_id": "t1"}]},
-                "toolUseResult": {"status": status}})
-        };
-        feed(
-            dir.join("projects/-work-x/s1.jsonl"),
-            vec![
-                serde_json::json!({"type": "assistant", "timestamp": "2026-01-01T00:00:01Z",
-                    "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Agent"}]}}),
-                result("async_launched"),
-                result("completed"),
-            ],
-        );
-        feed(
-            subagents.join("agent-w1.jsonl"),
-            vec![serde_json::json!({"type": "user", "timestamp": "2026-01-01T00:00:03Z"})],
-        );
+        }
         drop(store);
         let conn = Store::open_reader(dir.join("strate.db")).expect("reader");
-        let stored: Option<String> = conn
+        let found = conn
             .query_row(
-                "SELECT dispatch_result FROM agents WHERE agent_id = 'w1'",
+                "SELECT p.agent_id, w.dispatch_result FROM agents AS w
+                 JOIN edges AS d ON d.child = w.id AND d.kind = 'dispatch'
+                 JOIN agents AS p ON p.id = d.parent WHERE w.agent_id = 'w1'",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .expect("w1");
-        assert_eq!(stored.as_deref(), Some("async_launched"));
+            .expect("w1 is linked");
         drop(conn);
         std::fs::remove_dir_all(dir).expect("cleanup");
+        found
+    }
+
+    /// A record holding tool_use `t1`, at `time`.
+    fn tool_use(time: Option<&str>) -> Value {
+        serde_json::json!({"type": "assistant", "timestamp": time,
+            "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Agent"}]}})
+    }
+
+    /// A record holding a result of `t1`, at `time`.
+    fn tool_result(time: Option<&str>, status: &str) -> Value {
+        serde_json::json!({"type": "user", "timestamp": time,
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "t1"}]},
+            "toolUseResult": {"status": status}})
+    }
+
+    const TIME: Option<&str> = Some("2026-01-01T00:00:01Z");
+
+    /// The first stored record holding the tool_use names the dispatcher,
+    /// whether or not either record has a timestamp.
+    #[test]
+    fn a_dispatch_hangs_under_the_first_stored_holder_of_its_tool_use() {
+        for (first, later) in [(TIME, TIME), (None, TIME), (TIME, None), (None, None)] {
+            let (parent, _) = linked("ingest-holder", &[tool_use(first)], &[tool_use(later)]);
+            assert_eq!(parent, None, "the orchestrator: {first:?}, {later:?}");
+        }
+        let (parent, _) = linked("ingest-holder", &[], &[tool_use(None)]);
+        assert_eq!(parent.as_deref(), Some("w0"), "the only holder, untimed");
+    }
+
+    /// A dispatch whose results were stored before its edge takes the first,
+    /// whether or not either record has a timestamp.
+    #[test]
+    fn a_dispatch_linked_late_takes_its_first_stored_result() {
+        for (first, later) in [(TIME, TIME), (None, TIME), (TIME, None), (None, None)] {
+            let main = [
+                tool_use(TIME),
+                tool_result(first, "async_launched"),
+                tool_result(later, "completed"),
+            ];
+            let (_, result) = linked("ingest-first-result", &main, &[]);
+            let want = Some("async_launched");
+            assert_eq!(result.as_deref(), want, "{first:?}, {later:?}");
+        }
     }
 
     /// A subagent's record neither starts its session nor moves its start,

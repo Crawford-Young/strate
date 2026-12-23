@@ -290,9 +290,10 @@ impl Store {
 
 impl Ingest<'_> {
     /// Writes a batch's events and checkpoint into this transaction, then
-    /// relinks the batch's session: its start and its process root's
-    /// continuation edges. Then it re-resolves the agents the batch touched
-    /// in the agent model, recomputes the cost, time and context rollups of
+    /// relinks the batch's session: its start (an orchestrator's batch only,
+    /// since no other holds the records it is read from) and its process
+    /// root's continuation edges. Then it re-resolves the agents the batch
+    /// touched in the agent model, recomputes the cost, time and context rollups of
     /// that session, of any session sharing one of the batch's requests and
     /// of every session a deferred batch left stale (one whose rollup failed
     /// waits out its backoff unless the batch touched it:
