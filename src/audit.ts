@@ -103,11 +103,16 @@ export function repoChips(read: Audit | null, picked: string[]): string[] {
   return [...[...repos].sort(), ...(unlinked ? [UNLINKED] : [])]
 }
 
+/** How many colours a chart has: past them two series would share one. */
+const CHART_COLOURS = 6
+
 /**
  * The daily chart: one row per day `from..=to` (days with no work are empty) and one series
  * per top row of the tree (its repos, then Unlinked), so it charts what the tree shows under
- * any filter. Series keys are `s0`, `s1`…, since a chart reads a dotted key as a path and
- * slugs can hold dots.
+ * any filter. With more rows than colours, the largest on the measure keep a series and the
+ * rest add up in a last "N more", so no colour repeats and the day's tooltip stays short.
+ * Series keys are `s0`, `s1`…, since a chart reads a dotted key as a path and slugs can hold
+ * dots.
  */
 export function dailyChart(
   read: Audit,
@@ -116,17 +121,35 @@ export function dailyChart(
   to: string,
 ): { data: StackedBarDatum[]; series: StackedBarSeries[] } {
   const rows = read.root.children
-  const series = rows.map((n, i) => ({ key: `s${i}`, label: n.label }))
-  const byDay = rows.map((n) => new Map(n.metrics.byDay.map((s) => [s.key, s])))
+  const named =
+    rows.length <= CHART_COLOURS
+      ? rows
+      : [...rows]
+          .sort((a, b) => measured(b.metrics, measure) - measured(a.metrics, measure))
+          .slice(0, CHART_COLOURS - 1)
+  const largest = new Set(named)
+  const parts = rows.filter((n) => largest.has(n)).map((n) => ({ label: n.label, nodes: [n] }))
+  const rest = rows.filter((n) => !largest.has(n))
+  if (rest.length > 0) parts.push({ label: `${rest.length} more`, nodes: rest })
+
+  const byDay = parts.map(({ nodes }) => {
+    const days = new Map<string, number>()
+    for (const n of nodes) {
+      for (const s of n.metrics.byDay) {
+        days.set(s.key, (days.get(s.key) ?? 0) + measured(s, measure))
+      }
+    }
+    return days
+  })
   const data = dayRange(from, to).map((day) => {
     const row: Record<string, string | number> = { day }
     byDay.forEach((days, i) => {
-      const s = days.get(day)
-      if (s) row[`s${i}`] = measured(s, measure)
+      const value = days.get(day)
+      if (value !== undefined) row[`s${i}`] = value
     })
     return row
   })
-  return { data, series }
+  return { data, series: parts.map(({ label }, i) => ({ key: `s${i}`, label })) }
 }
 
 /**
