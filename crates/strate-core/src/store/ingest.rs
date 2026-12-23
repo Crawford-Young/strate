@@ -84,10 +84,15 @@ pub(super) fn batch(conn: &Connection, batch: &Batch) -> Result<BTreeSet<String>
             }
             // The file was rewritten: its uuid-less events would block the
             // new content at the same offsets. Events with a uuid stay and
-            // dedupe against the re-read.
+            // dedupe against the re-read. Another session holding a deleted
+            // request may now be the one charged for it.
             TailEvent::Reset { .. } => {
-                conn.prepare_cached("DELETE FROM events WHERE file = ?1 AND uuid IS NULL")?
-                    .execute([&file])?;
+                let mut delete = conn.prepare_cached(
+                    "DELETE FROM events WHERE file = ?1 AND uuid IS NULL RETURNING request_key",
+                )?;
+                for key in delete.query_map([&file], |r| r.get::<_, Option<String>>(0))? {
+                    requests.extend(key?);
+                }
             }
             TailEvent::Malformed { .. } | TailEvent::Error { .. } | TailEvent::CaughtUp => {}
         }
