@@ -261,7 +261,7 @@ struct Transcript {
     /// Bytes through the last complete line, and the lines in them.
     offset: u64,
     lines: usize,
-    /// [`CheckWindow::hash`] of the bytes before `offset`.
+    /// [`CheckWindow::memory_hash`] of the bytes before `offset`.
     check: u64,
     complete: Records,
     /// The line after `offset` that has no newline yet.
@@ -277,7 +277,7 @@ impl Transcript {
         if self.offset > 0 {
             let before = CheckWindow::read_before(&mut reader, self.offset)?;
             *bytes_read += before.len();
-            if before.hash() == self.check {
+            if before.memory_hash() == self.check {
                 window = before;
             } else {
                 *self = Self::default();
@@ -290,7 +290,7 @@ impl Transcript {
             line.clear();
             let n = reader.read_until(b'\n', &mut line)?;
             if n == 0 {
-                self.check = window.hash();
+                self.check = window.memory_hash();
                 return Ok(());
             }
             *bytes_read += n as u64;
