@@ -9,6 +9,8 @@ import {
   type ButtonProps,
 } from '@crawfordyoung/ui'
 import type { LucideIcon } from 'lucide-react'
+import { useRef } from 'react'
+import { passEscape } from './hooks'
 
 interface IconButtonProps extends Pick<ButtonProps, 'onClick' | 'className'> {
   label: string
@@ -16,15 +18,24 @@ interface IconButtonProps extends Pick<ButtonProps, 'onClick' | 'className'> {
 }
 
 export function IconButton({ label, icon: Icon, ...props }: IconButtonProps) {
+  const ref = useRef<HTMLButtonElement>(null)
   return (
     <TooltipProvider>
       <Tooltip>
         <TooltipTrigger asChild>
-          <Button variant="ghost" size="icon" aria-label={label} {...props}>
+          <Button ref={ref} variant="ghost" size="icon" aria-label={label} {...props}>
             <Icon aria-hidden className="size-4" />
           </Button>
         </TooltipTrigger>
-        <TooltipContent>{label}</TooltipContent>
+        <TooltipContent
+          // Focus alone shows the tooltip, so on the button Esc also does what it does without one.
+          // Hovered with focus elsewhere (in a popover, say), it only hides the tooltip.
+          onEscapeKeyDown={(e) => {
+            if (e.target === ref.current) passEscape(e)
+          }}
+        >
+          {label}
+        </TooltipContent>
       </Tooltip>
     </TooltipProvider>
   )

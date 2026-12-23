@@ -133,9 +133,11 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
   const breakdownRef = useRef<HTMLElement>(null)
   // Focus goes back to the row the detail showed, or to the table when that row is collapsed.
   // Looked up after the close renders, since the table redraws its rows on a selection change.
-  const closeDetail = () => {
-    const path = JSON.stringify((shown as NonNullable<typeof shown>).path)
+  const closeDetail = (moveFocus: boolean) => {
     flushSync(() => setSelected(null))
+    // The resize handle goes with the detail, though it is not in it.
+    if (!moveFocus && document.activeElement !== document.body) return
+    const path = JSON.stringify((shown as NonNullable<typeof shown>).path)
     const breakdown = breakdownRef.current as HTMLElement
     const rows = breakdown.querySelectorAll<HTMLElement>('button[data-path]')
     const row = [...rows].find((b) => b.dataset.path === path)

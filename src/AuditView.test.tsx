@@ -904,7 +904,7 @@ describe('tree table', () => {
     await show()
     rollupMock.mockImplementation(() => new Promise(() => {}))
     pick('14d')
-    expect(rowButton('acme/web')).toBeDisabled()
+    expect(rowButton('acme/web')).toHaveAttribute('aria-disabled', 'true')
   })
 
   it('drops the selection once its row is gone from the new rollup', async () => {
@@ -989,6 +989,95 @@ describe('row detail', () => {
       ['repo', 'acme/web'],
       ['issue', '13'],
     ])
+  })
+
+  const esc = () => fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+  const noDetail = () =>
+    expect(screen.queryByRole('complementary', { name: 'Row detail' })).toBeNull()
+
+  /** The timeline's scroll box, a stop of the keyboard's. */
+  const timeline = () => within(detail()).getByRole('region', { name: '#11 Fix' })
+  const fix = () => screen.getByRole('button', { name: '#11 Fix' })
+
+  it('closes on Esc from the timeline, focus on its row', async () => {
+    await show()
+    selectFix()
+    timeline().focus()
+    esc()
+    noDetail()
+    expect(fix()).toHaveFocus()
+  })
+
+  it('closes on Esc from elsewhere and leaves focus there', async () => {
+    await show()
+    selectFix()
+    reposButton().focus()
+    // A trip through the row and back would scroll the page to the row.
+    const moved = vi.fn()
+    document.addEventListener('focusin', moved)
+    esc()
+    document.removeEventListener('focusin', moved)
+    noDetail()
+    expect(reposButton()).toHaveFocus()
+    expect(moved).not.toHaveBeenCalled()
+  })
+
+  it('closes on Esc from the resize handle, which goes too, focus on its row', async () => {
+    await show()
+    selectFix()
+    screen.getByRole('separator').focus()
+    esc()
+    noDetail()
+    expect(fix()).toHaveFocus()
+  })
+
+  it('keeps focus on a row name when picking it closes and opens the detail', async () => {
+    await show()
+    selectFix()
+    fix().focus()
+    fireEvent.click(fix())
+    noDetail()
+    expect(fix()).toHaveFocus()
+    fireEvent.click(fix())
+    expect(detail()).toBeInTheDocument()
+    expect(fix()).toHaveFocus()
+  })
+
+  it('keeps its detail through an Esc pressed while Audit is hidden', async () => {
+    const { rerender } = await show()
+    selectFix()
+    rerender(<AuditView hidden onBack={() => {}} />)
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+    rerender(<AuditView hidden={false} onBack={() => {}} />)
+    expect(detail()).toBeInTheDocument()
+    await flush()
+  })
+
+  it('leaves the first Esc to an open popover', async () => {
+    await show()
+    selectFix()
+    fireEvent.click(reposButton())
+    fireEvent.keyDown(screen.getByRole('dialog', { name: 'Filter by repo' }), { key: 'Escape' })
+    expect(reposButton()).toHaveAttribute('aria-expanded', 'false')
+    expect(detail()).toBeInTheDocument()
+  })
+
+  it('closes on Esc onto its row while a new filter is read, and stays there once it lands', async () => {
+    await show()
+    selectFix()
+    let land = () => {}
+    rollupMock.mockImplementation(
+      () => new Promise((resolve) => (land = () => resolve(structuredClone(tree)))),
+    )
+    pick('14d')
+    timeline().focus()
+    esc()
+    noDetail()
+    expect(fix()).toHaveFocus()
+    expect(fix()).toHaveAttribute('aria-disabled', 'true')
+    await act(async () => land())
+    expect(fix()).toHaveAttribute('aria-disabled', 'false')
+    expect(fix()).toHaveFocus()
   })
 
   it('closes with its close button, or by selecting the row again', async () => {

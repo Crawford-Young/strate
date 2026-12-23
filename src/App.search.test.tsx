@@ -321,6 +321,140 @@ it('returns focus to the button of an open menu, which the palette closes', asyn
   await waitFor(() => expect(chip).toHaveFocus())
 })
 
+describe('Esc and the console', () => {
+  const esc = (init = {}) =>
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape', ...init })
+  const consoleOpen = () => screen.queryByRole('complementary', { name: 'Console' }) !== null
+  const openConsole = async () => {
+    render(<App />)
+    fireEvent.click(await node())
+    expect(consoleOpen()).toBe(true)
+  }
+
+  /** The transcript's scroll box, a stop of the keyboard's. */
+  const transcript = () => within(panel()).findByRole('region', { name: 'live-lead' })
+
+  it('closes it from the transcript, focus on the node it showed, as × does', async () => {
+    await openConsole()
+    ;(await transcript()).focus()
+    esc()
+    expect(consoleOpen()).toBe(false)
+    expect(await node()).toHaveFocus()
+  })
+
+  it('closes it with focus nowhere, focus on the node it showed', async () => {
+    await openConsole()
+    ;(document.activeElement as HTMLElement).blur()
+    expect(document.body).toHaveFocus()
+    esc()
+    expect(consoleOpen()).toBe(false)
+    expect(await node()).toHaveFocus()
+  })
+
+  it('closes it from elsewhere and leaves focus there', async () => {
+    await openConsole()
+    const audit = screen.getByRole('button', { name: 'Open audit' })
+    audit.focus()
+    // A trip through the node and back would pop up the button's tooltip.
+    const moved = vi.fn()
+    document.addEventListener('focusin', moved)
+    esc()
+    document.removeEventListener('focusin', moved)
+    expect(consoleOpen()).toBe(false)
+    expect(audit).toHaveFocus()
+    expect(moved).not.toHaveBeenCalled()
+  })
+
+  it('closes it from × in one Esc, its own tooltip open', async () => {
+    await openConsole()
+    act(() => within(panel()).getByRole('button', { name: 'Close console' }).focus())
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('Close console')
+    esc()
+    expect(consoleOpen()).toBe(false)
+    expect(await node()).toHaveFocus()
+  })
+
+  it('lets a tooltip hovered while focus is elsewhere take the first Esc', async () => {
+    await openConsole()
+    // Shows it as hovering does, focus staying on the node.
+    fireEvent.focus(within(panel()).getByRole('button', { name: 'Close console' }))
+    await screen.findByRole('tooltip')
+    ;(await transcript()).focus()
+    esc()
+    expect(consoleOpen()).toBe(true)
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
+    esc()
+    expect(consoleOpen()).toBe(false)
+  })
+
+  it('waits for the handle to be let go', async () => {
+    await openConsole()
+    ;(await transcript()).focus()
+    // The drag reaches the app through the handle's `data-separator`, after the event.
+    await act(async () => void fireEvent.pointerDown(screen.getByRole('separator')))
+    esc()
+    expect(consoleOpen()).toBe(true)
+    await act(async () => void fireEvent.pointerUp(window))
+    esc()
+    expect(consoleOpen()).toBe(false)
+  })
+
+  it('stays put on any other key, and on a held Esc, which closed something else', async () => {
+    await openConsole()
+    esc({ key: 'Enter' })
+    esc({ repeat: true })
+    expect(consoleOpen()).toBe(true)
+  })
+
+  it('leaves focus alone when no console is open', async () => {
+    render(<App />)
+    await node()
+    const audit = screen.getByRole('button', { name: 'Open audit' })
+    audit.focus()
+    esc()
+    expect(audit).toHaveFocus()
+  })
+
+  it('lets the search palette take the first Esc', async () => {
+    await openConsole()
+    fireEvent.keyDown(document.body, { key: 'k', ctrlKey: true })
+    const input = await screen.findByRole('combobox', { name: 'Search agents' })
+    fireEvent.keyDown(input, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(consoleOpen()).toBe(true)
+    esc()
+    expect(consoleOpen()).toBe(false)
+  })
+
+  it('lets an open popover take the first Esc', async () => {
+    vi.mocked(api.needsYou).mockResolvedValue([
+      {
+        source: 'registry',
+        sessionId: 's-2',
+        agentId: null,
+        waitingFor: null,
+        sinceMs: 0,
+        tab: 2,
+        bgId: null,
+      },
+    ])
+    await openConsole()
+    fireEvent.click(await screen.findByRole('button', { name: /needs you/ }))
+    const row = await screen.findByRole('button', { name: /Go to tab/ })
+    fireEvent.keyDown(row, { key: 'Escape' })
+    await waitFor(() => expect(row).not.toBeInTheDocument())
+    expect(consoleOpen()).toBe(true)
+  })
+
+  it('stays open behind Audit', async () => {
+    await openConsole()
+    fireEvent.click(screen.getByRole('button', { name: 'Open audit' }))
+    esc()
+    fireEvent.click(await screen.findByRole('button', { name: 'Back to live' }))
+    expect(consoleOpen()).toBe(true)
+  })
+})
+
 describe('from Audit', () => {
   const openAudit = async () => {
     render(<App />)

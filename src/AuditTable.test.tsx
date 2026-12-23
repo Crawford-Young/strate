@@ -56,7 +56,13 @@ describe('AuditTable', () => {
     const picked: unknown[] = []
     render(table([web], { onSelect: (p) => picked.push(p), disabled: true }))
     const name = screen.getByRole('button', { name: 'acme/web' })
-    expect(name).toBeDisabled()
+    // Not `disabled`, which can't take focus: closing the detail hands focus to its row.
+    expect(name).toHaveAttribute('aria-disabled', 'true')
+    expect(name).toHaveClass(
+      'aria-disabled:cursor-not-allowed',
+      'not-aria-disabled:hover:underline',
+    )
+    expect(name).not.toHaveClass('hover:underline')
     fireEvent.click(name)
     expect(picked).toEqual([])
   })
