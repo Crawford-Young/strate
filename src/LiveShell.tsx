@@ -32,7 +32,7 @@ import { AgentTranscript } from './Console'
 import { Header } from './Header'
 import { COVERED_RING } from './focus'
 import { daySpan } from './format'
-import { useLoad, useStoreVersion } from './hooks'
+import { useEscape, useLoad, useStoreVersion } from './hooks'
 import { IconButton } from './IconButton'
 import { MIN_SIZE, type Layout } from './layout'
 import { IconEmptyState } from './States'
@@ -222,13 +222,18 @@ export function LiveShell({ ref, hidden, auditButtonRef, onOpenAudit }: LiveShel
     setAgent(id)
     panels.open('console')
   }
-  const closeConsole = () => {
-    // The console unmounts once collapsed; keep focus on the node it showed.
-    const canvas = canvasRef.current as HTMLElement
-    const card = canvas.querySelector<HTMLElement>(`[data-agent="${agentId}"]`)
-    ;(card ?? canvas).focus()
+  const closeConsole = (moveFocus: boolean) => {
+    if (moveFocus) {
+      // The console unmounts once collapsed; keep focus on the node it showed.
+      const canvas = canvasRef.current as HTMLElement
+      const card = canvas.querySelector<HTMLElement>(`[data-agent="${agentId}"]`)
+      ;(card ?? canvas).focus()
+    }
     panels.close('console')
   }
+  const consoleRef = useRef<HTMLElement>(null)
+  // Not mid-drag: the library still holds the handle and would open the console again.
+  useEscape(!hidden && !resizing && panels.prefs.console.open, consoleRef, closeConsole)
   // However the console closes (×, drag), what it showed goes with it.
   const onLayout = (layout: Layout) => {
     if (layout.console === 0) {
@@ -288,7 +293,11 @@ export function LiveShell({ ref, hidden, auditButtonRef, onOpenAudit }: LiveShel
           className="relative"
         >
           {panels.prefs.console.open && (
-            <aside aria-label="Console" className="flex h-full flex-col bg-surface">
+            <aside
+              ref={consoleRef}
+              aria-label="Console"
+              className="flex h-full flex-col bg-surface"
+            >
               <div className="flex h-10 flex-none items-center gap-2 border-b border-border px-3">
                 <div className="flex min-w-0 flex-1 flex-col">
                   <h2
@@ -322,7 +331,7 @@ export function LiveShell({ ref, hidden, auditButtonRef, onOpenAudit }: LiveShel
                 <IconButton
                   label="Close console"
                   icon={X}
-                  onClick={closeConsole}
+                  onClick={() => closeConsole(true)}
                   className="size-7"
                 />
               </div>

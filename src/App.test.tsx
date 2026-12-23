@@ -297,15 +297,13 @@ describe('orchestrator tabs', () => {
     expect(tab(/strate-17/)).toHaveAccessibleName('needs you strate-17 $3.10')
   })
 
-  it('flags names that fell back to cwd and branch', async () => {
+  it('flags the tabs with no charge as unlinked', async () => {
     render(<App />)
     await screen.findByRole('tab', { name: /app@main/ })
-    expect(within(tab(/app@main/)).getByTitle(/no \/rename yet/)).toHaveTextContent(
-      '/work/app@main',
-    )
-    expect(tab(/app@main/)).toHaveAccessibleName(/\/work\/app@main \(unnamed\)/)
-    expect(within(tab(/strate-17/)).queryByTitle(/no \/rename yet/)).not.toBeInTheDocument()
-    expect(tab(/strate-17/)).not.toHaveAccessibleName(/unnamed/)
+    expect(within(tab(/app@main/)).getByTitle(/Unlinked/)).toHaveTextContent('/work/app@main')
+    expect(tab(/app@main/)).toHaveAccessibleName(/\/work\/app@main \(unlinked\)/)
+    expect(within(tab(/strate-17/)).queryByTitle(/Unlinked/)).not.toBeInTheDocument()
+    expect(tab(/strate-17/)).not.toHaveAccessibleName(/unlinked/)
   })
 
   it('opens on the first live session', async () => {

@@ -3,7 +3,7 @@ import { Cloud } from 'lucide-react'
 import type { Tab } from './api'
 import { STATE_LABEL, money, nodeState } from './format'
 
-const UNNAMED = 'Unnamed: no /rename yet, so named from its cwd and branch'
+const UNLINKED = 'Unlinked: its orchestrator is charged to no repo, epic, issue, PR or topic'
 
 /** One orchestrator tab: status dot, name (cut off when long), total $ and a needs-you badge. */
 export function OrchestratorTab({ tab }: { tab: Tab }) {
@@ -18,12 +18,12 @@ export function OrchestratorTab({ tab }: { tab: Tab }) {
       <span
         className={tab.fallback ? 'italic text-muted-foreground' : undefined}
         // Its own line: a direction override in the name ends at the line break.
-        title={tab.fallback ? `${tab.name}\n${UNNAMED}` : tab.name}
+        title={tab.fallback ? `${tab.name}\n${UNLINKED}` : tab.name}
       >
         {/* A box of its own (`block`), not only <bdi>'s isolate: a stray U+2069 or U+2029 in a
             name ends an inline isolate, and the override after it reaches the text around it. */}
         <bdi className="block max-w-[32ch] truncate">{tab.name}</bdi>
-        {tab.fallback && <span className="sr-only"> (unnamed)</span>}
+        {tab.fallback && <span className="sr-only"> (unlinked)</span>}
         {!tab.fallback && tab.cloud && <span className="sr-only"> (cloud)</span>}
       </span>
       <span className="font-sans text-xs tabular-nums text-muted-foreground">

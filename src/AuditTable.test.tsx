@@ -56,7 +56,13 @@ describe('AuditTable', () => {
     const picked: unknown[] = []
     render(table([web], { onSelect: (p) => picked.push(p), disabled: true }))
     const name = screen.getByRole('button', { name: 'acme/web' })
-    expect(name).toBeDisabled()
+    // Not `disabled`, which can't take focus: closing the detail hands focus to its row.
+    expect(name).toHaveAttribute('aria-disabled', 'true')
+    expect(name).toHaveClass(
+      'aria-disabled:cursor-not-allowed',
+      'not-aria-disabled:hover:underline',
+    )
+    expect(name).not.toHaveClass('hover:underline')
     fireEvent.click(name)
     expect(picked).toEqual([])
   })
@@ -298,7 +304,7 @@ describe('breakdown columns', () => {
     render(table([busy], { root: tree, measure: 'hours' }))
     const r = within(row('acme/web'))
     expect(r.getByRole('img', { name: /^By day/ })).toHaveAccessibleName(
-      `By day: ${d5} 1h, ${d6} 0h, ${d7} 1h`,
+      `By day: ${d5} 1h, ${d6} 0m, ${d7} 1h`,
     )
     expect(r.getByRole('img', { name: /^By role/ })).toHaveAccessibleName(
       'By role: implementer 2h (100%)',

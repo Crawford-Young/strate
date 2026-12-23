@@ -21,7 +21,10 @@ export type AgentKind = 'orchestrator' | 'subagent' | 'teammate'
 export interface Tab {
   id: number
   name: string
-  /** The name is the cwd/branch fallback, not a user-set name. */
+  /**
+   * Its orchestrator has no charge (Unlinked), so the name is not a charge key: it is the session's
+   * title or registry name, which you may have set, else its cwd and branch, else its session id.
+   */
   fallback: boolean
   /** Sum of priced requests; null with none. */
   costUsd: number | null
@@ -413,9 +416,9 @@ export interface OutcomeDay {
 export interface Outcome {
   /** Every local day of the range, in order, the quiet ones too. */
   days: OutcomeDay[]
-  /** The range's $ on no issue or epic charge. */
+  /** The range's $ on no known issue or epic: a PR the GitHub cache links to no issue is here. */
   unlinkedUsd: number
-  /** Charges whose $ is on no issue or epic (Unlinked counting as one). */
+  /** Charges with work in the range, $ or not, on no known issue or epic (Unlinked counts as one). */
   unlinkedCharges: number
   /** The range's $ on issues not closed (or not in the GitHub cache). */
   openUsd: number
