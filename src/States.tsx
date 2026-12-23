@@ -19,6 +19,5 @@ export function LoadingState({ message }: { message: string }) {
 }
 
 export function IconEmptyState({ icon: Icon, message }: { icon: LucideIcon; message: string }) {
-  // Important, since EmptyState sizes a direct svg child itself, with a stronger selector.
-  return <EmptyState icon={<Icon className="size-6!" />} message={message} />
+  return <EmptyState icon={<Icon />} message={message} />
 }
