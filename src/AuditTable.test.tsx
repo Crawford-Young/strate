@@ -83,6 +83,82 @@ describe('AuditTable', () => {
   })
 })
 
+describe('layout', () => {
+  const NUMERIC = [
+    'Elapsed',
+    'Active',
+    'Agent-hours (wall)',
+    'Waiting on you',
+    '$',
+    'Tokens',
+    'Sessions',
+    'Agents',
+    'Peer messages',
+    'Progress',
+  ]
+
+  it('pads every header and cell compactly', () => {
+    render(table([web]))
+    for (const cell of [
+      ...screen.getAllByRole('columnheader'),
+      ...within(row('acme/web')).getAllByRole('cell'),
+    ])
+      expect(cell).toHaveClass('px-2.5', 'py-2')
+  })
+
+  it('sets the numeric columns, and only them, right-aligned in tabular mono', () => {
+    render(table([web]))
+    const cells = within(row('acme/web')).getAllByRole('cell')
+    const numeric = screen.getAllByRole('columnheader').filter((h, i) => {
+      const right = h.classList.contains('text-right')
+      expect((cells[i] as HTMLElement).classList.contains('text-right')).toBe(right)
+      if (right) expect(cells[i]).toHaveClass('font-mono', 'tabular-nums')
+      return right
+    })
+    expect(numeric.map((h) => h.textContent)).toEqual(NUMERIC)
+  })
+
+  it('keeps the header and a row to one line, letting only a long title wrap', () => {
+    render(table([web]))
+    for (const cell of [
+      ...screen.getAllByRole('columnheader'),
+      ...within(row('acme/web')).getAllByRole('cell'),
+    ])
+      expect(cell).toHaveClass('whitespace-nowrap')
+    // The name is as wide as its text up to a cap, and wraps past it; the badge never shrinks.
+    const name = screen.getByRole('button', { name: 'acme/web' })
+    expect(name).toHaveClass('w-max', 'max-w-64', 'shrink-0', 'whitespace-normal', 'wrap-anywhere')
+  })
+
+  it('pads the Name column as the library indents from, so every level steps the same', () => {
+    render(table([web]))
+    fireEvent.click(screen.getByRole('button', { name: 'Expand repo acme/web' }))
+    const name = within(row('acme/web')).getAllByRole('cell')[0]
+    expect(name).toHaveClass('pl-4')
+    // pl-4 is the 1rem the nested row's indent starts from.
+    const nested = within(row('#1 Fix')).getAllByRole('cell')[0] as HTMLElement
+    expect(nested.style.paddingLeft).toBe('calc(1rem + 1 * 1.5rem)')
+    expect(screen.getByRole('columnheader', { name: 'Name' })).toHaveClass('pl-4')
+  })
+
+  it('marks the selected row, and only it, for the row-wide tint', () => {
+    const marked = () =>
+      screen
+        .getAllByRole('row')
+        .filter((r) => r.querySelector('[data-state=selected]'))
+        .map((r) => within(r).getAllByRole('cell')[0]?.textContent)
+    const { container, rerender } = render(table([web, api]))
+    expect(marked()).toEqual([])
+    rerender(table([web, api], { selected: [['repo', 'acme/api']] }))
+    expect(marked()).toEqual([expect.stringContaining('acme/api')])
+    // Every cell takes the tint, the pinned Name one included, which is opaque.
+    const tint = '[&_tr:has([data-state=selected])>td]:bg-surface-raised'
+    expect([...container.querySelectorAll('div')].some((d) => d.classList.contains(tint))).toBe(
+      true,
+    )
+  })
+})
+
 describe('level badges', () => {
   it('names the level of every row, agents straight under the PR, Unlinked as no issue', () => {
     const chain = node('repo', 'acme/web', {}, [

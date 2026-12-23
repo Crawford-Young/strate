@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use file_id::FileId;
@@ -49,6 +49,71 @@ impl FileIdentity {
 pub struct Checkpoint {
     pub offset: u64,
     pub identity: FileIdentity,
+    /// [`check_hash`] of the [`CHECK`] bytes before `offset` (all of them
+    /// when there are fewer); `None` for a checkpoint stored before this
+    /// existed, which is trusted once and then gets one. A grown file whose
+    /// bytes there differ was truncated and regrown past `offset` (#209),
+    /// which neither size nor identity tells from an append.
+    pub check: Option<u64>,
+}
+
+/// How many bytes before an offset tell a transcript that grew from one
+/// truncated and regrown past its old length (#137, #209), which no size,
+/// mtime or identity tells apart. Every record of a session ends in the same
+/// fields (`cwd`, `sessionId`, `version`, `gitBranch`), so a short window
+/// matches any record's end; on the real store (2026-12) a record's `uuid`
+/// sits a median ~400 B and a p99 ~20 KB before its end, so one page reaches
+/// it for ~96% of records and otherwise lies in the record's own content. The
+/// cost is one page per grown transcript per read.
+pub(crate) const CHECK: usize = 4096;
+
+/// The last [`CHECK`] bytes (at least) before an offset, for the tailer's
+/// checkpoints and the discovery scanner alike. Only each line's own last
+/// [`CHECK`] bytes are copied, so a long line costs no more than a short one.
+#[derive(Debug, Default)]
+pub(crate) struct CheckWindow {
+    bytes: Vec<u8>,
+}
+
+impl CheckWindow {
+    /// Reads the [`CHECK`] bytes before `offset` (all of them when there are
+    /// fewer), leaving `file` at `offset`. A file that shrank under the read
+    /// gives a short window.
+    pub fn read_before(file: &mut (impl Read + Seek), offset: u64) -> io::Result<Self> {
+        let start = offset.saturating_sub(CHECK as u64);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        file.take(offset - start).read_to_end(&mut bytes)?;
+        Ok(Self { bytes })
+    }
+
+    /// The bytes held: what [`Self::read_before`] read, until a push.
+    pub fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    /// Moves the window past `line`, the bytes that follow it.
+    pub fn push(&mut self, line: &[u8]) {
+        self.bytes
+            .extend_from_slice(&line[line.len().saturating_sub(CHECK)..]);
+        if self.bytes.len() > 2 * CHECK {
+            self.bytes.drain(..self.bytes.len() - CHECK);
+        }
+    }
+
+    /// The hash of the last [`CHECK`] bytes (all of them when there are
+    /// fewer).
+    pub fn hash(&self) -> u64 {
+        check_hash(&self.bytes[self.bytes.len().saturating_sub(CHECK)..])
+    }
+}
+
+/// A hash of `bytes` that is stable across toolchains (FNV-1a), because it
+/// is stored.
+fn check_hash(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// A [`Checkpoint`] per transcript path. The tailer starts from the store's
@@ -73,5 +138,52 @@ mod tests {
         assert_ne!(FileIdentity::of(&b).expect("id b"), id_a);
         assert!(FileIdentity::of(&dir.join("missing")).is_err());
         fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// The published FNV-1a 64 vectors: stores hold this hash
+    /// (`offsets.check_hash`), so another one would re-read every transcript
+    /// that grows.
+    #[test]
+    fn the_stored_hash_is_fnv_1a() {
+        assert_eq!(check_hash(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(check_hash(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(check_hash(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    /// Lines longer and shorter than the window, pushed one by one, hash as
+    /// the last [`CHECK`] bytes of the whole, and so does a window read back
+    /// from the file.
+    #[test]
+    fn a_window_hashes_the_last_bytes_however_they_arrived() {
+        let lines = [
+            vec![b'a'; 10],
+            vec![b'b'; 3 * CHECK],
+            vec![b'c'; CHECK - 1],
+            vec![b'd'; 700],
+            vec![b'e'; CHECK],
+            vec![b'f'; 5],
+        ];
+        let mut pushed = CheckWindow::default();
+        let mut whole = Vec::new();
+        for line in &lines {
+            pushed.push(line);
+            whole.extend_from_slice(line);
+            let last = &whole[whole.len().saturating_sub(CHECK)..];
+            assert_eq!(pushed.hash(), check_hash(last), "after {}", whole.len());
+
+            let mut file = io::Cursor::new(&whole);
+            let offset = whole.len() as u64;
+            let read = CheckWindow::read_before(&mut file, offset).expect("read");
+            assert_eq!(read.len(), last.len() as u64);
+            assert_eq!(read.hash(), pushed.hash());
+            assert_eq!(file.position(), offset, "left at the offset");
+        }
+    }
+
+    #[test]
+    fn a_window_read_past_the_end_of_a_shrunk_file_comes_back_short() {
+        let mut file = io::Cursor::new(b"abc");
+        let read = CheckWindow::read_before(&mut file, 10).expect("read");
+        assert_eq!(read.len(), 3);
     }
 }

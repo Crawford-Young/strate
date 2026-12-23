@@ -207,7 +207,7 @@ const STALE: &str = "rollup_stale:";
 
 /// Marks the given sessions stale, for [`roll_up_stale`]: a catch-up
 /// batch leaves its rollups to the end of the burst. The mark commits with
-/// the batch, so one left by an exit is rolled up on the next open.
+/// the batch, so one left by an exit is rolled up in the next run.
 pub(super) fn defer<'a>(conn: &Connection, ids: impl IntoIterator<Item = &'a str>) -> Result<()> {
     let mut stmt =
         conn.prepare_cached("INSERT OR IGNORE INTO meta (key, value) VALUES (?1, '')")?;
@@ -217,13 +217,26 @@ pub(super) fn defer<'a>(conn: &Connection, ids: impl IntoIterator<Item = &'a str
     Ok(())
 }
 
+/// [`defer`] for every session.
+fn defer_all(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO meta (key, value) SELECT ?1 || session_id, '' FROM sessions",
+        [STALE],
+    )
+    .map(drop)
+}
+
 /// Recomputes every session marked stale ([`rollup`]) whose retry is due
-/// at `now` ([`Retries::due`]); returns how many it recomputed.
+/// at `now` ([`Retries::due`]), starting none once `budget` is spent but
+/// always one; returns how many it recomputed and whether any due session
+/// is left.
 pub(super) fn roll_up_stale(
     conn: &Connection,
     retries: &mut Retries,
     now: Instant,
-) -> Result<usize> {
+    budget: Duration,
+) -> Result<(usize, bool)> {
+    let started = Instant::now();
     let ids: Vec<String> = conn
         .prepare_cached(
             "SELECT substr(key, length(?1) + 1) FROM meta
@@ -236,7 +249,14 @@ pub(super) fn roll_up_stale(
         .map(String::as_str)
         .filter(|id| retries.due(id, now))
         .collect();
-    rollup(conn, due, retries, now)
+    let mut taken = 0;
+    let slice = due.iter().copied().take_while(|_| {
+        let take = taken == 0 || started.elapsed() < budget;
+        taken += usize::from(take);
+        take
+    });
+    let done = rollup(conn, slice, retries, now)?;
+    Ok((done, taken < due.len()))
 }
 
 /// Recomputes the rollups and audit cells of the given sessions and their
@@ -302,7 +322,7 @@ const RETRY_CAP: Duration = Duration::from_secs(300);
 /// batches of other sessions. Nothing wakes for the backoff; the first
 /// roll-up after it, such as any live batch's, retries the session. A
 /// success forgets it. This lives in memory, so a new [`super::Store`]
-/// tries every stale session once on open. A session is logged as it
+/// tries every stale session at once. A session is logged as it
 /// starts failing, so one that recovers and fails again is logged again
 /// (#181).
 #[derive(Debug)]
@@ -403,7 +423,7 @@ pub(super) fn system_zone() -> String {
         })
 }
 
-/// The zone the stored days are in. Store::open writes meta `tz` before any
+/// The zone the stored days are in. [`owe`] writes meta `tz` before any
 /// rollup, so the UTC fallback only covers a name this build cannot load.
 pub(super) fn zone(conn: &Connection) -> Result<TimeZone> {
     Ok(meta(conn, "tz")?
@@ -428,7 +448,8 @@ fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
 
 /// What the stored fields and cells hold, under meta `rollup`. Bump it when
 /// [`fields`] or the cells gain something a store accounted by an older
-/// build lacks: the next open re-reads and recomputes everything once.
+/// build lacks: a store at another version is re-read and recomputed once
+/// ([`owe`]).
 /// 2: `audit_cells.ask_ms`. 3: the notification, SendMessage and API-error
 /// event columns and the agents' outcome, follow-ups and context peak (v8).
 /// 4: the sent and peer msg_id event columns, and `directs` from them (v9).
@@ -437,93 +458,135 @@ fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
 /// (v26, #179).
 const ROLLUP_VERSION: &str = "6";
 
-/// Recomputes every rollup and audit cell unless the store was last
-/// accounted at the vendored prices, at [`cost::PRICING_LOGIC_VERSION`], in
-/// `zone` (an IANA name), at [`ROLLUP_VERSION`] and under the vendored
-/// context-window table ([`cost::WINDOWS_JSON`]). A new price list,
-/// pricing-logic version or rollup version also re-reads every event's
-/// accounting fields from `raw` and rebuilds the message edges from them. A store
-/// from before v3 (no prices) or v6 (no zone) is filled here too. A session
-/// whose recompute fails is backed off in `retries` ([`rollup`]).
-pub(super) fn refresh(conn: &Connection, zone: &str, retries: &mut Retries) -> Result<()> {
-    let repriced = meta(conn, "prices")?.as_deref() != Some(cost::PRICES_JSON)
-        || meta(conn, "pricing_logic")?.as_deref() != Some(cost::PRICING_LOGIC_VERSION);
-    let rezoned = meta(conn, "tz")?.as_deref() != Some(zone);
-    let reversioned = meta(conn, "rollup")?.as_deref() != Some(ROLLUP_VERSION);
+/// Writes down what the store owes when it was last accounted by a build
+/// with another price list, [`cost::PRICING_LOGIC_VERSION`] or
+/// [`ROLLUP_VERSION`] (or by none), in another zone than `zone` (an IANA
+/// name), or under another context-window table ([`cost::WINDOWS_JSON`]):
+/// the first three a re-read of every event ([`reread`]), which leaves every
+/// session stale, the others the stale marks alone. It does none of that
+/// work. The marks and meta commit together, so a stop at any point leaves
+/// the rest owed (#228). Returns whether a re-read is owed, from here or
+/// from an earlier run.
+pub(super) fn owe(conn: &Connection, zone: &str) -> Result<bool> {
+    let differs =
+        |key, want: &str| -> Result<bool> { Ok(meta(conn, key)?.as_deref() != Some(want)) };
+    let repriced = differs("prices", cost::PRICES_JSON)?
+        || differs("pricing_logic", cost::PRICING_LOGIC_VERSION)?;
+    let mut owed = reread_from(conn)?.is_some();
+    if repriced || (!owed && differs("rollup", ROLLUP_VERSION)?) {
+        let newest: i64 =
+            conn.query_row("SELECT ifnull(max(id), 0) FROM events", [], |r| r.get(0))?;
+        set_reread_from(conn, newest)?;
+        set_meta(conn, "prices", cost::PRICES_JSON)?;
+        set_meta(conn, "pricing_logic", cost::PRICING_LOGIC_VERSION)?;
+        owed = newest > 0;
+        if !owed {
+            // A new store: with nothing to read, the re-read ends here.
+            reread(conn, Duration::ZERO)?;
+        }
+    }
     // context_pct and the context peaks divide by the window table, so a new
     // table needs the rollups again but not a re-read of the events (#156).
-    let rewindowed = meta(conn, "windows")?.as_deref() != Some(cost::WINDOWS_JSON);
-    if !repriced && !rezoned && !reversioned && !rewindowed {
-        return Ok(());
+    if differs("tz", zone)? || differs("windows", cost::WINDOWS_JSON)? {
+        defer_all(conn)?;
+        set_meta(conn, "tz", zone)?;
+        set_meta(conn, "windows", cost::WINDOWS_JSON)?;
     }
-    if repriced || reversioned {
-        reread_fields(conn)?;
-        model::messages(conn)?;
-    }
-    set_meta(conn, "tz", zone)?;
-    let ids: Vec<String> = conn
-        .prepare("SELECT session_id FROM sessions ORDER BY session_id")?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<_>>()?;
-    rollup(
-        conn,
-        ids.iter().map(String::as_str),
-        retries,
-        Instant::now(),
-    )?;
-    set_meta(conn, "rollup", ROLLUP_VERSION)?;
-    set_meta(conn, "pricing_logic", cost::PRICING_LOGIC_VERSION)?;
-    set_meta(conn, "windows", cost::WINDOWS_JSON)?;
-    set_meta(conn, "prices", cost::PRICES_JSON)
+    Ok(owed)
 }
 
-/// Re-reads every event's accounting fields from `raw`.
-fn reread_fields(conn: &Connection) -> Result<()> {
-    let mut after = 0i64;
+/// The newest event a re-read has yet to read; `None` with none under way
+/// at this rollup version. Meta `rollup` holds it as `<version>@<id>` until
+/// the re-read ends, so to any build at another version, or from before
+/// #228, the store is simply not at its own.
+fn reread_from(conn: &Connection) -> Result<Option<i64>> {
+    Ok(meta(conn, "rollup")?.and_then(|v| {
+        v.strip_prefix(ROLLUP_VERSION)?
+            .strip_prefix('@')?
+            .parse()
+            .ok()
+    }))
+}
+
+fn set_reread_from(conn: &Connection, id: i64) -> Result<()> {
+    set_meta(conn, "rollup", &format!("{ROLLUP_VERSION}@{id}"))
+}
+
+/// How many events a re-read loads at once.
+const REREAD_PAGE: i64 = 100;
+
+/// Goes on with the re-read the store owes, if any: re-reads events'
+/// accounting fields from `raw`, starting none once `budget` is spent but
+/// always one, and writes down where it stopped. Returns whether one was
+/// owed. It goes from the newest event to the oldest, so it never reaches
+/// one stored since it began, which has this build's fields. After the
+/// oldest it rebuilds what reads those fields: the message edges, or the
+/// whole model if another version built it. It leaves every session stale.
+pub(super) fn reread(conn: &Connection, budget: Duration) -> Result<bool> {
+    let Some(mut from) = reread_from(conn)? else {
+        return Ok(false);
+    };
+    let started = Instant::now();
+    let mut any = false;
     loop {
         let rows: Vec<(i64, String)> = conn
             .prepare_cached(
                 "SELECT id, raw FROM events
-                 WHERE id > ?1 AND type IN ('assistant', 'user', 'queue-operation', 'attachment')
-                 ORDER BY id LIMIT 1000",
+                 WHERE id <= ?1 AND type IN ('assistant', 'user', 'queue-operation', 'attachment')
+                 ORDER BY id DESC LIMIT ?2",
             )?
-            .query_map([after], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([from, REREAD_PAGE], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_>>()?;
-        let Some(&(last, _)) = rows.last() else {
-            return Ok(());
-        };
-        for (id, raw) in rows {
-            let f = fields(&serde_json::from_str(&raw).unwrap_or(Value::Null));
-            conn.prepare_cached(
-                "UPDATE events SET request_key = ?2, model = ?3, usage = ?4, output_tokens = ?5,
-                     cost_usd = ?6, tool_uses = ?7, tool_results = ?8, prompt = ?9,
-                     notification_task = ?10, notification_status = ?11, message_to = ?12,
-                     api_error = ?13, sent_msg_id = ?14, peer_msg_id = ?15, peer_name = ?16,
-                     peer_message = ?17
-                 WHERE id = ?1",
-            )?
-            .execute(params![
-                id,
-                f.request_key,
-                f.model,
-                f.usage,
-                f.output_tokens,
-                f.cost_usd,
-                f.tool_uses,
-                f.tool_results,
-                f.prompt,
-                f.notification_task,
-                f.notification_status,
-                f.message_to,
-                f.api_error,
-                f.sent_msg_id,
-                f.peer_msg_id,
-                f.peer_name,
-                f.peer_message
-            ])?;
+        if rows.is_empty() {
+            if !model::refresh(conn)? {
+                model::messages(conn)?;
+            }
+            defer_all(conn)?;
+            set_meta(conn, "rollup", ROLLUP_VERSION)?;
+            return Ok(true);
         }
-        after = last;
+        for (id, raw) in rows {
+            if any && started.elapsed() >= budget {
+                set_reread_from(conn, id)?;
+                return Ok(true);
+            }
+            reread_event(conn, id, &raw)?;
+            any = true;
+            from = id - 1;
+        }
     }
+}
+
+fn reread_event(conn: &Connection, id: i64, raw: &str) -> Result<()> {
+    let f = fields(&serde_json::from_str(raw).unwrap_or(Value::Null));
+    conn.prepare_cached(
+        "UPDATE events SET request_key = ?2, model = ?3, usage = ?4, output_tokens = ?5,
+             cost_usd = ?6, tool_uses = ?7, tool_results = ?8, prompt = ?9,
+             notification_task = ?10, notification_status = ?11, message_to = ?12,
+             api_error = ?13, sent_msg_id = ?14, peer_msg_id = ?15, peer_name = ?16,
+             peer_message = ?17
+         WHERE id = ?1",
+    )?
+    .execute(params![
+        id,
+        f.request_key,
+        f.model,
+        f.usage,
+        f.output_tokens,
+        f.cost_usd,
+        f.tool_uses,
+        f.tool_results,
+        f.prompt,
+        f.notification_task,
+        f.notification_status,
+        f.message_to,
+        f.api_error,
+        f.sent_msg_id,
+        f.peer_msg_id,
+        f.peer_name,
+        f.peer_message
+    ])
+    .map(drop)
 }
 
 /// A stored event as the time model reads it.

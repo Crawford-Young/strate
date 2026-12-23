@@ -203,6 +203,161 @@ fn a_subagent_dispatched_after_catch_up_gets_its_edge() {
     engine.stop();
 }
 
+/// Writes session `s-alpha` with a subagent whose meta is a named pipe,
+/// which holds a discovery pass open until the test closes it. The
+/// subagent's transcript is empty, so only discovery reads the meta.
+#[cfg(unix)]
+fn held_meta(temp: &Temp) -> PathBuf {
+    temp.write("s-alpha.jsonl", &session_lines());
+    let pipe = temp
+        .write("s-alpha/subagents/agent-a1.jsonl", "")
+        .with_file_name("agent-a1.meta.json");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.expect("mkfifo").success());
+    pipe
+}
+
+/// Waits until a discovery pass is reading `pipe`, and returns its write
+/// end: opening one waits for its reader.
+#[cfg(unix)]
+fn pass_in(pipe: PathBuf) -> std::fs::File {
+    let (opened, pass) = std::sync::mpsc::channel();
+    thread::spawn(move || opened.send(OpenOptions::new().write(true).open(pipe)));
+    pass.recv_timeout(PATIENCE)
+        .expect("a discovery pass reads the meta")
+        .expect("pipe")
+}
+
+/// A discovery pass reads every transcript, seconds of work on a large
+/// config dir; registry polls keep landing while one runs (#227).
+#[cfg(unix)]
+#[test]
+fn registry_polls_are_applied_while_a_discovery_pass_runs() {
+    use rusqlite::OptionalExtension;
+
+    let temp = Temp::new("slow-discovery");
+    let pipe = held_meta(&temp);
+
+    // Each run lists s-alpha under a new name.
+    let runs = Arc::new(AtomicUsize::new(0));
+    let polled = runs.clone();
+    let runner: Runner = Box::new(move || {
+        let n = polled.fetch_add(1, Ordering::SeqCst);
+        Ok(format!(
+            r#"[{{"pid":4101,"cwd":"/work/alpha","kind":"interactive","startedAt":1791000000000,
+                "sessionId":"s-alpha","name":"poll-{n}","status":"busy"}}]"#
+        )
+        .into_bytes())
+    });
+    let (_changes, on_change) = counter();
+    let engine = Engine::start(temp.config(Some(runner), None), on_change).expect("start");
+
+    let mut meta = pass_in(pipe);
+
+    let reader = Store::open_reader(temp.db()).expect("reader");
+    let listed = runs.load(Ordering::SeqCst);
+    wait_for("a poll run during the pass", || {
+        // No row until the first poll is stored.
+        let name: Option<String> = reader
+            .query_row("SELECT name FROM registry", [], |r| r.get(0))
+            .optional()
+            .expect("registry");
+        name.is_some_and(|n| n["poll-".len()..].parse::<usize>().expect("run") > listed)
+    });
+
+    meta.write_all(br#"{"agentType":"implementer","toolUseId":"toolu_1"}"#)
+        .expect("meta");
+    drop(meta);
+    wait_for("the pass's edge", || {
+        reader
+            .query_row("SELECT count(*) FROM edges", [], |r| r.get::<_, i64>(0))
+            .expect("edges")
+            == 1
+    });
+    engine.stop();
+}
+
+/// `stop` leaves a discovery pass still reading to end on its own (#227).
+#[cfg(unix)]
+#[test]
+fn stop_returns_while_a_discovery_pass_runs() {
+    let temp = Temp::new("stop-mid-discovery");
+    let pipe = held_meta(&temp);
+    let (_changes, on_change) = counter();
+    let engine = Engine::start(temp.config(None, None), on_change).expect("start");
+    let meta = pass_in(pipe);
+
+    let (stopped, stop) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        engine.stop();
+        stopped.send(())
+    });
+    stop.recv_timeout(PATIENCE)
+        .expect("stop returns with the pass still held open");
+    drop(meta);
+}
+
+/// A transcript truncated and regrown past its offset (#209) while a
+/// discovery pass still reads (#227) is ingested again from 0 at once: its
+/// session keeps its live tab, no record doubles, and the pass's edge lands
+/// after.
+#[cfg(unix)]
+#[test]
+fn a_transcript_regrown_while_a_discovery_pass_runs_is_read_again() {
+    let temp = Temp::new("regrown-mid-discovery");
+    let pipe = held_meta(&temp);
+    let (_changes, on_change) = counter();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let engine = Engine::start(temp.config(Some(registry(runs)), None), on_change).expect("start");
+    let mut meta = pass_in(pipe);
+
+    let reader = Store::open_reader(temp.db()).expect("reader");
+    let tabs = || {
+        let rows = views::workstreams(&reader).expect("workstreams");
+        rows.into_iter().map(|w| (w.id, w.live)).collect::<Vec<_>>()
+    };
+    wait_for("the live tab", || matches!(tabs()[..], [(_, true)]));
+    let before = tabs();
+
+    // Over the old bytes in one write, so the file is never seen shorter:
+    // only the check before the offset tells it from an append.
+    let user = |uuid: &str| {
+        line(serde_json::json!({"type": "user", "uuid": uuid,
+            "timestamp": "2026-10-08T10:01:00.000Z", "cwd": "/work/alpha",
+            "message": {"role": "user", "content": "Dolor sit amet."}}))
+    };
+    let regrown = [user("u3"), session_lines(), user("u4")].concat();
+    OpenOptions::new()
+        .write(true)
+        .open(temp.root().join("projects/-work-alpha/s-alpha.jsonl"))
+        .expect("open")
+        .write_all(regrown.as_bytes())
+        .expect("rewrite");
+
+    let stored = || {
+        let mut stmt = reader
+            .prepare("SELECT ifnull(uuid, 'title') FROM events ORDER BY 1")
+            .expect("prepare");
+        let rows = stmt.query_map([], |r| r.get(0)).expect("query");
+        rows.map(|u| u.expect("uuid")).collect::<Vec<String>>()
+    };
+    wait_for("the rewrite stored", || stored().contains(&"u4".into()));
+    assert_eq!(stored(), ["title", "u1", "u2", "u3", "u4"], "each once");
+    assert_eq!(tabs(), before, "the same live tab");
+
+    let edges = || -> i64 {
+        reader
+            .query_row("SELECT count(*) FROM edges", [], |r| r.get(0))
+            .expect("edges")
+    };
+    assert_eq!(edges(), 0, "the pass is still held open");
+    meta.write_all(br#"{"agentType":"implementer","toolUseId":"toolu_1"}"#)
+        .expect("meta");
+    drop(meta);
+    wait_for("the pass's edge", || edges() == 1);
+    engine.stop();
+}
+
 #[test]
 fn a_restart_reads_no_indexed_bytes() {
     let temp = Temp::new("restart");
@@ -220,6 +375,100 @@ fn a_restart_reads_no_indexed_bytes() {
     wait_for("live again", || progress.status() == Status::Live);
     assert_eq!(progress.bytes_read(), 0);
     engine.stop();
+}
+
+/// Runs an engine to live over `s-alpha` and stops it, then applies `sql`
+/// to its store: what an older build, or an exit mid catch-up, left behind.
+fn left_behind(temp: &Temp, sql: &str) -> PathBuf {
+    let session = temp.write("s-alpha.jsonl", &session_lines());
+    let engine = Engine::start(temp.config(None, None), || {}).expect("start");
+    let progress = engine.progress();
+    wait_for("live", || progress.status() == Status::Live);
+    engine.stop();
+    write_sql(temp, sql);
+    session
+}
+
+fn write_sql(temp: &Temp, sql: &str) {
+    rusqlite::Connection::open(temp.db())
+        .expect("db")
+        .execute_batch(sql)
+        .expect(sql);
+}
+
+/// Starts an engine whose store owes work that a trigger, `fail`, makes
+/// fail: `Engine::start` returns an engine only if it did not wait for that
+/// work. Once healed, the next record has the engine finish it, which
+/// `done` (SQL giving 1) sees.
+fn starts_without_waiting(temp: &Temp, session: &PathBuf, done: &str) {
+    let engine = Engine::start(temp.config(None, None), || {}).expect("start waited for the work");
+    let progress = engine.progress();
+    wait_for("live past the failure", || {
+        progress.status() == Status::Live
+    });
+    let reader = Store::open_reader(temp.db()).expect("reader");
+    let is_done = || {
+        reader
+            .query_row(done, [], |r| r.get::<_, i64>(0))
+            .expect(done)
+            == 1
+    };
+    assert!(!is_done(), "the work failed");
+
+    write_sql(temp, "DROP TRIGGER fail");
+    OpenOptions::new()
+        .append(true)
+        .open(session)
+        .expect("append")
+        .write_all(
+            line(serde_json::json!({"type": "user", "uuid": "u3",
+                "timestamp": "2026-10-08T10:01:00.000Z", "message": {"content": "Lorem."}}))
+            .as_bytes(),
+        )
+        .expect("write");
+    wait_for("the work done", is_done);
+    engine.stop();
+}
+
+/// A store an older build accounted owes a re-read of every event. The
+/// engine thread does it, not `Engine::start` (#228).
+#[test]
+fn start_does_not_wait_for_the_re_read_of_an_older_builds_store() {
+    let temp = Temp::new("start-older");
+    let session = left_behind(
+        &temp,
+        "UPDATE meta SET value = '0' WHERE key = 'rollup';
+         UPDATE events SET cost_usd = NULL, request_key = NULL, usage = NULL;
+         UPDATE sessions SET cost_usd = 99;
+         CREATE TRIGGER fail BEFORE UPDATE OF request_key ON events
+         BEGIN SELECT RAISE(ABORT, 'lorem'); END;",
+    );
+    // haiku: (1000 * 1 + 100 * 5) / 1e6 = $0.0015.
+    starts_without_waiting(
+        &temp,
+        &session,
+        "SELECT (SELECT abs(cost_usd - 0.0015) < 1e-9 FROM events WHERE uuid = 'u2') IS 1
+             AND (SELECT abs(cost_usd - 0.0015) < 1e-9 FROM sessions) IS 1",
+    );
+}
+
+/// The rollups an exit mid catch-up left stale are the engine thread's too
+/// (#228, edge-deck#98).
+#[test]
+fn start_does_not_wait_for_rollups_an_exit_left_stale() {
+    let temp = Temp::new("start-stale");
+    let session = left_behind(
+        &temp,
+        "INSERT INTO meta (key, value) VALUES ('rollup_stale:s-alpha', '');
+         UPDATE sessions SET cost_usd = 99;
+         CREATE TRIGGER fail BEFORE UPDATE OF run_ms ON sessions
+         BEGIN SELECT RAISE(ROLLBACK, 'lorem'); END;",
+    );
+    starts_without_waiting(
+        &temp,
+        &session,
+        "SELECT abs(cost_usd - 0.0015) < 1e-9 FROM sessions",
+    );
 }
 
 #[test]

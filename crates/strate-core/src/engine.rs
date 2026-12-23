@@ -8,7 +8,8 @@
 //! ([`Store::open_reader`]), which WAL lets query the last commit while a
 //! write is open. Nothing here runs on the host's UI thread:
 //! [`Engine::start`] only opens the store, starts the sources and spawns
-//! the thread.
+//! the thread, which also does what an upgrade or an exit mid catch-up left
+//! the store owing (#228).
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -21,7 +22,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cloud::{self, Roster, Source};
-use crate::discovery::{Link, Scanner};
+use crate::discovery::{Graph, Link, Scanner};
 use crate::github::{self, Fetched, Target};
 use crate::hooks::{Hook, HookOptions, HookReceiver};
 use crate::registry::{PollOptions, RegistryEvent, RegistryPoller, Runner};
@@ -52,6 +53,10 @@ const INSERT_RETRY_MAX: Duration = Duration::from_secs(30);
 /// How long a batch's insert may keep failing before the batch is dropped,
 /// so one the store never takes cannot stall ingest for good (#192).
 const INSERT_GIVE_UP: Duration = Duration::from_secs(300);
+
+/// How long one slice of settling runs before the loop takes what else came
+/// in ([`Ingest::settle`], #227).
+const SETTLE_SLICE: Duration = Duration::from_millis(100);
 
 /// Longest the thread sleeps with nothing pending.
 const IDLE: Duration = Duration::from_secs(3600);
@@ -113,9 +118,14 @@ impl Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
-    /// The initial scan is still running.
+    /// The initial scan is still running, or what it or an earlier run left
+    /// to do: after an upgrade that is a re-read of every stored event and
+    /// a rollup of every session (#228). Until it ends the views read each
+    /// session's last rollup.
     Indexing,
-    /// Caught up; changes arrive as they happen.
+    /// Caught up and rolled up; changes arrive as they happen. The first
+    /// discovery pass starts here, so its dispatch and teammate edges come
+    /// with a later change.
     Live,
 }
 
@@ -128,8 +138,11 @@ pub struct Progress {
 }
 
 impl Progress {
-    /// [`Status::Live`] once the initial scan has caught up, else
-    /// [`Status::Indexing`]. It never goes back to indexing in this run.
+    /// [`Status::Live`] once the initial scan has caught up and every rollup
+    /// owed ran, or failed (that is logged, and it is tried again with later
+    /// batches), which can be before the first discovery pass's edges are
+    /// stored; else [`Status::Indexing`]. It never goes back to indexing in this
+    /// run.
     pub fn status(&self) -> Status {
         if self.live.load(Ordering::Acquire) {
             Status::Live
@@ -144,8 +157,8 @@ impl Progress {
     }
 }
 
-/// A running engine. Dropping it stops everything, as [`Engine::stop`]
-/// does.
+/// A running engine. Dropping it stops it as [`Engine::stop`] does, which
+/// leaves a discovery pass still reading to end on its own.
 pub struct Engine {
     stop: Option<Sender<()>>,
     worker: Option<JoinHandle<()>>,
@@ -186,11 +199,19 @@ impl Engine {
     /// Opens the store at `config.db` (creating it), starts the tailer from
     /// its committed offsets, the registry poller and the opted-in hook
     /// receiver, and spawns the thread that writes what they deliver.
-    /// `on_change` runs on that thread after the store changed, at most
-    /// once per `config.debounce`.
+    /// It returns with the store migrated, so a [`Store::open_reader`]
+    /// connection works from here on, but it does not wait for the re-read
+    /// and rollups an upgrade, a new zone or an exit mid catch-up left owed
+    /// (#228): the thread does them once caught up, in slices, with registry
+    /// polls and hooks stored between them, and [`Progress::status`] reads
+    /// [`Status::Indexing`] until then. If they fail, that is logged, not
+    /// returned here. What it does wait for is the migrations and, when only
+    /// the agent model's version changed, that model's rebuild.
+    /// `on_change` runs on the engine thread after the store changed, at
+    /// most once per `config.debounce`.
     pub fn start(config: Config, on_change: impl FnMut() + Send + 'static) -> io::Result<Self> {
         let root = std::path::absolute(&config.root)?;
-        let mut store = Store::open(&config.db).map_err(io::Error::other)?;
+        let mut store = Store::open_pending(&config.db).map_err(io::Error::other)?;
         let cloud_source = config.cloud.as_ref().map(|c| c.source.clone());
         store
             .cloud_retain(cloud_source.as_ref().map(Source::to_string).as_deref())
@@ -235,6 +256,8 @@ impl Engine {
             progress: progress.clone(),
             notify: Throttle::new(config.debounce),
             hold_cap: HOLD_CAP,
+            settling: Settling::Idle,
+            slice: SETTLE_SLICE,
             unstored: None,
             discovery: Discovery::new(config.rediscover_after),
             fetcher,
@@ -289,7 +312,8 @@ impl Engine {
     }
 
     /// Stops the poller, the hook receiver and the tailer, then the engine
-    /// thread, once any write in flight commits.
+    /// thread, once any write in flight commits. A discovery pass still
+    /// reading is left to end on its own; its graph is dropped.
     pub fn stop(mut self) {
         self.stop.take();
         let worker = self.worker.take().expect("worker runs until stop");
@@ -514,9 +538,17 @@ struct Discovery {
     linked: HashSet<PathBuf>,
     tries: HashMap<PathBuf, u8>,
     /// Keeps what each transcript gave the last pass, so a pass reads only
-    /// what changed since (#121). Each engine owns its own (#137).
+    /// what changed since (#121). Each engine owns its own (#137). The pass
+    /// running has it.
     scanner: Scanner,
+    /// Where the pass running hands back the scanner and what it found;
+    /// `None` with none running. A first pass reads every transcript, so
+    /// passes run on a thread of their own (#227).
+    scanning: Option<Receiver<Scan>>,
 }
+
+/// A finished discovery pass.
+type Scan = (Scanner, io::Result<Graph>);
 
 impl Discovery {
     fn new(after: Duration) -> Self {
@@ -527,6 +559,7 @@ impl Discovery {
             linked: HashSet::new(),
             tries: HashMap::new(),
             scanner: Scanner::new(),
+            scanning: None,
         }
     }
 
@@ -546,8 +579,9 @@ impl Discovery {
         }
     }
 
+    /// The wait before the next pass; `None` with none due or one running.
     fn wait(&self, now: Instant) -> Option<Duration> {
-        self.due.then(|| {
+        (self.due && self.scanning.is_none()).then(|| {
             self.last.map_or(Duration::ZERO, |last| {
                 (last + self.after).saturating_duration_since(now)
             })
@@ -567,6 +601,19 @@ struct Unstored {
     at: Instant,
 }
 
+/// How far the catch-up's rollups, and the work an earlier run left owed,
+/// are ([`Ingest::settle`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settling {
+    /// Not begun, or done.
+    Idle,
+    /// Under way: the loop runs a slice each time round. Meanwhile it takes
+    /// no batch from the tailer, so none adds to them.
+    Running,
+    /// A slice failed with work left: the next roll-up goes on with it.
+    Failed,
+}
+
 struct Ingest<F> {
     root: PathBuf,
     store: Store,
@@ -574,6 +621,9 @@ struct Ingest<F> {
     notify: Throttle,
     /// [`HOLD_CAP`]; shorter in tests.
     hold_cap: Duration,
+    settling: Settling,
+    /// [`SETTLE_SLICE`]; shorter in tests.
+    slice: Duration,
     /// The batch whose insert failed, if any. While it is kept the loop
     /// takes no batch from the tailer, which waits, so it costs one batch of
     /// memory and every file's batches are stored in order.
@@ -620,12 +670,20 @@ impl<F: FnMut()> Ingest<F> {
                 .unstored
                 .as_ref()
                 .map(|u| u.at.saturating_duration_since(now));
-            let wait = [self.notify.wait(now), self.discovery.wait(now), cap, retry]
-                .into_iter()
-                .flatten()
-                .min()
-                .unwrap_or(IDLE);
-            let taking = if self.unstored.is_some() {
+            let settling = self.settling == Settling::Running;
+            let wait = [
+                self.notify.wait(now),
+                self.discovery.wait(now),
+                cap,
+                retry,
+                settling.then_some(Duration::ZERO),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(IDLE);
+            let scanning = self.discovery.scanning.clone().unwrap_or_else(never);
+            let taking = if self.unstored.is_some() || settling {
                 &paused
             } else {
                 &batches
@@ -666,6 +724,7 @@ impl<F: FnMut()> Ingest<F> {
                     Ok(read) => self.cloud(&read),
                     Err(_) => cloud = never(),
                 },
+                recv(scanning) -> scan => self.discovered(scan.ok()),
                 default(wait) => {}
             }
             self.progress
@@ -674,6 +733,9 @@ impl<F: FnMut()> Ingest<F> {
             let now = Instant::now();
             if self.unstored.as_ref().is_some_and(|u| now >= u.at) {
                 self.retry_insert(now, !batches.is_empty());
+            }
+            if settling {
+                self.settle();
             }
             if self.discovery.wait(now) == Some(Duration::ZERO) {
                 self.discover(now);
@@ -700,12 +762,7 @@ impl<F: FnMut()> Ingest<F> {
     /// #192); a hold it leaves still ends at the cap.
     fn batch(&mut self, batch: &Batch, more: bool) {
         if batch.events.contains(&TailEvent::CaughtUp) {
-            if !self.roll_up() {
-                self.hold();
-            }
-            self.progress.live.store(true, Ordering::Release);
-            self.discovery.due = true;
-            self.notify.mark();
+            self.settle();
             return;
         }
         if self.progress.live.load(Ordering::Acquire) {
@@ -726,6 +783,35 @@ impl<F: FnMut()> Ingest<F> {
             return;
         }
         self.stored(more);
+    }
+
+    /// Does one slice of what the store owes: the re-read of an older
+    /// build's store (#228), then what the catch-up or an earlier run left
+    /// stale. That is seconds of work on a large config dir, so registry
+    /// polls and hooks land between the slices (#227). With none left, or on
+    /// a failure, which holds the signal, the engine is live and the first
+    /// discovery is due. Returns whether none is left.
+    fn settle(&mut self) -> bool {
+        self.notify.mark();
+        match self.store.roll_up_for(self.slice) {
+            Ok(true) => {
+                self.settling = Settling::Running;
+                return false;
+            }
+            Ok(false) => {
+                self.settling = Settling::Idle;
+                self.notify.held = None;
+            }
+            Err(e) => {
+                eprintln!("strate: rollup failed: {e}");
+                self.settling = Settling::Failed;
+                self.hold();
+            }
+        }
+        if !self.progress.live.swap(true, Ordering::AcqRel) {
+            self.discovery.due = true;
+        }
+        self.settling == Settling::Idle
     }
 
     /// Tries the kept batch's insert again at `now`. A failure backs it off
@@ -802,8 +888,12 @@ impl<F: FnMut()> Ingest<F> {
     /// Recomputes every session a deferred batch left stale; whether that
     /// ran. A session whose own rollup fails stays stale without failing
     /// it, and is skipped until its own records arrive or its backoff runs
-    /// out ([`Store::roll_up`], #173).
+    /// out ([`Store::roll_up`], #173). With settling unfinished it goes on
+    /// with that instead, a slice at a time.
     fn roll_up(&mut self) -> bool {
+        if self.settling != Settling::Idle {
+            return self.settle();
+        }
         self.store
             .roll_up()
             .inspect_err(|e| eprintln!("strate: rollup failed: {e}"))
@@ -914,10 +1004,37 @@ impl<F: FnMut()> Ingest<F> {
         }
     }
 
+    /// Starts a discovery pass on its own thread; [`Self::discovered`] takes
+    /// what it found.
     fn discover(&mut self, now: Instant) {
         self.discovery.due = false;
         self.discovery.last = Some(now);
-        let graph = match self.discovery.scanner.discover(&self.root) {
+        let mut scanner = std::mem::take(&mut self.discovery.scanner);
+        let root = self.root.clone();
+        let (done, scanning) = bounded(1);
+        self.discovery.scanning = Some(scanning);
+        let started = thread::Builder::new()
+            .name("strate-discover".into())
+            .spawn(move || {
+                let graph = scanner.discover(&root);
+                let _engine_stopped = done.send((scanner, graph));
+            });
+        // Its end of the channel went with it: `discovered` hears that next.
+        if let Err(e) = started {
+            eprintln!("strate: starting discovery failed: {e}");
+        }
+    }
+
+    /// Takes back the scanner and stores what the pass found; `None` when
+    /// its thread ended without a result, and the scanner went with it.
+    fn discovered(&mut self, scan: Option<Scan>) {
+        self.discovery.scanning = None;
+        let Some((scanner, graph)) = scan else {
+            eprintln!("strate: the discovery thread ended without a result");
+            return;
+        };
+        self.discovery.scanner = scanner;
+        let graph = match graph {
             Ok(graph) => graph,
             Err(e) => {
                 eprintln!("strate: discovery failed: {e}");
@@ -930,6 +1047,9 @@ impl<F: FnMut()> Ingest<F> {
             .filter(|s| matches!(s.link, Link::Dispatch { .. } | Link::Teammate { .. }))
             .map(|s| s.path.clone())
             .collect();
+        if graph.sessions.is_empty() && graph.subagents.is_empty() && graph.teams.is_empty() {
+            return; // Nothing to store, so no change to signal.
+        }
         match self.store.ingest_graph(&graph) {
             Ok(()) => self.notify.mark(),
             Err(e) => eprintln!("strate: storing discovery failed: {e}"),
@@ -1086,11 +1206,13 @@ mod tests {
         on_change: F,
     ) -> Ingest<F> {
         Ingest {
-            store: Store::open(dir.join("strate.db")).expect("store"),
+            store: Store::open_pending(dir.join("strate.db")).expect("store"),
             root: dir,
             progress: Arc::default(),
             notify: Throttle::new(Duration::ZERO),
             hold_cap: HOLD_CAP,
+            settling: Settling::Idle,
+            slice: SETTLE_SLICE,
             unstored: None,
             discovery: Discovery::new(Duration::ZERO),
             fetcher,
@@ -1123,6 +1245,16 @@ mod tests {
             }],
             checkpoint: None,
         }
+    }
+
+    /// A registry poll listing one live session.
+    fn appeared() -> RegistryEvent {
+        let entry = crate::registry::parse_snapshot(
+            br#"[{"pid":1,"cwd":"/w","kind":"interactive","startedAt":1,"status":"busy"}]"#,
+        )
+        .expect("entry")
+        .remove(0);
+        RegistryEvent::Appeared { entry, at_ms: 1 }
     }
 
     fn caught_up(root: &Path) -> Batch {
@@ -1190,12 +1322,179 @@ mod tests {
         );
     }
 
+    /// The rollup backlog of a catch-up goes a slice at a time: a registry
+    /// poll that comes while some sessions are rolled up and others still
+    /// stale is stored before the rest are, and the engine reads live only
+    /// once none is stale (#227).
+    #[test]
+    fn a_registry_poll_lands_between_the_rollups_of_a_catch_up() {
+        let dir = temp("settle");
+        let db = Store::open(dir.join("strate.db")).map(drop);
+        db.expect("store");
+        let reader = Store::open_reader(dir.join("strate.db")).expect("reader");
+        let count =
+            move |sql: &str| -> i64 { reader.query_row(sql, [], |r| r.get(0)).expect("count") };
+        let (poll, registry) = unbounded();
+        let (seen, signals) = unbounded();
+        let progress = Arc::new(Progress::default());
+        let status = progress.clone();
+        let mut polled = false;
+        let on_change = move || {
+            let stale = count("SELECT count(*) FROM meta WHERE key GLOB 'rollup_stale:*'");
+            let rolled = count("SELECT count(*) FROM sessions WHERE run_ms IS NOT NULL");
+            let listed = count("SELECT count(*) FROM registry");
+            if stale > 0 && rolled > 0 && !polled {
+                polled = true;
+                poll.send(appeared()).expect("polled");
+            }
+            let _ = seen.send((stale, listed, status.status()));
+        };
+        let mut ingest = ingest_in(dir.clone(), None, on_change);
+        ingest.progress = progress;
+        ingest.slice = Duration::ZERO;
+        let (feed, batches) = unbounded();
+        for n in 0..5 {
+            feed.send(session_batch(&dir, &format!("s{n}"), 0, "00:00"))
+                .expect("queued");
+        }
+        feed.send(caught_up(&dir)).expect("queued");
+        let (stop, worker) = run_loop_with(ingest, &dir, batches, registry);
+        let mut observed = Vec::new();
+        while observed.last().is_none_or(|&(_, _, s)| s != Status::Live) {
+            let signal = signals.recv_timeout(Duration::from_secs(10));
+            observed.push(signal.expect("goes live"));
+        }
+        drop(stop);
+        worker.join().expect("loop");
+        assert!(
+            observed
+                .iter()
+                .any(|&(stale, listed, _)| stale > 0 && listed == 1),
+            "the poll waited for every rollup: {observed:?}"
+        );
+        assert!(
+            observed
+                .iter()
+                .all(|&(stale, _, s)| s == Status::Indexing || stale == 0),
+            "live with a rollup stale: {observed:?}"
+        );
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// An older build's store is re-read a slice at a time too: a registry
+    /// poll is stored before every event is, and the engine reads live only
+    /// once all are and no session is stale (#228).
+    #[test]
+    fn a_registry_poll_lands_before_an_older_store_is_all_re_read() {
+        let dir = temp("re-read");
+        let mut store = Store::open(dir.join("strate.db")).expect("store");
+        for n in 0..5 {
+            store
+                .ingest(&session_batch(&dir, &format!("s{n}"), 0, "00:00"))
+                .expect("stored");
+        }
+        drop(store);
+        rusqlite::Connection::open(dir.join("strate.db"))
+            .expect("db")
+            .execute_batch(
+                "UPDATE meta SET value = '0' WHERE key = 'rollup';
+                 UPDATE events SET prompt = NULL;",
+            )
+            .expect("outdated");
+        let reader = Store::open_reader(dir.join("strate.db")).expect("reader");
+        let count =
+            move |sql: &str| -> i64 { reader.query_row(sql, [], |r| r.get(0)).expect("count") };
+        let (poll, registry) = unbounded();
+        let (seen, signals) = unbounded();
+        let progress = Arc::new(Progress::default());
+        let status = progress.clone();
+        let mut polled = false;
+        let on_change = move || {
+            let unread = count("SELECT count(*) FROM events WHERE prompt IS NULL");
+            let stale = count("SELECT count(*) FROM meta WHERE key GLOB 'rollup_stale:*'");
+            let listed = count("SELECT count(*) FROM registry");
+            if !polled {
+                polled = true;
+                poll.send(appeared()).expect("polled");
+            }
+            let _ = seen.send((unread, stale, listed, status.status()));
+        };
+        let mut ingest = ingest_in(dir.clone(), None, on_change);
+        ingest.progress = progress;
+        ingest.slice = Duration::ZERO;
+        let (feed, batches) = unbounded();
+        feed.send(caught_up(&dir)).expect("queued");
+        let (stop, worker) = run_loop_with(ingest, &dir, batches, registry);
+        let mut observed: Vec<(i64, i64, i64, Status)> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while observed.last().is_none_or(|&(.., s)| s != Status::Live) {
+            assert!(Instant::now() < deadline, "never live: {observed:?}");
+            let signal = signals.recv_timeout(Duration::from_secs(10));
+            observed.push(signal.expect("goes live"));
+        }
+        drop(stop);
+        worker.join().expect("loop");
+        assert!(
+            observed
+                .iter()
+                .any(|&(unread, _, listed, _)| unread > 0 && listed == 1),
+            "the poll waited for the re-read: {observed:?}"
+        );
+        assert!(
+            observed
+                .iter()
+                .all(|&(unread, stale, _, s)| s == Status::Indexing || unread + stale == 0),
+            "live with work owed: {observed:?}"
+        );
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// Settling that failed goes on in slices too: the failure's hold ends
+    /// with one slice, not with all that is left at once (#228).
+    #[test]
+    fn a_failed_settling_goes_on_a_slice_at_a_time() {
+        let mut ingest = ingest("settle-resumes", None);
+        ingest.slice = Duration::ZERO;
+        let root = ingest.root.clone();
+        for sid in ["s1", "s2", "s3"] {
+            ingest.batch(&session_batch(&root, sid, 0, "00:00"), false);
+        }
+        fail_s1_rollups(&root);
+        ingest.batch(&caught_up(&root), false);
+        assert_eq!(ingest.progress.status(), Status::Live, "live past it");
+        heal_s1_rollups(&root);
+        let reader = Store::open_reader(root.join("strate.db")).expect("reader");
+        let rolled = || -> i64 {
+            reader
+                .query_row(
+                    "SELECT count(*) FROM sessions WHERE run_ms IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("rolled")
+        };
+        assert_eq!(rolled(), 0);
+        ingest.lift_hold(Instant::now() + HOLD_CAP);
+        assert_eq!(rolled(), 1, "one slice");
+        assert!(ingest.notify.take(Instant::now()), "the signal goes");
+    }
+
     /// Runs `ingest`'s real loop on its own thread over `batches`, with no
     /// other source. Dropping the sender stops it.
     fn run_loop<F: FnMut() + Send + 'static>(
         ingest: Ingest<F>,
         dir: &Path,
         batches: Receiver<Batch>,
+    ) -> (Sender<()>, JoinHandle<()>) {
+        run_loop_with(ingest, dir, batches, never())
+    }
+
+    /// [`run_loop`] with registry polls from `registry`.
+    fn run_loop_with<F: FnMut() + Send + 'static>(
+        ingest: Ingest<F>,
+        dir: &Path,
+        batches: Receiver<Batch>,
+        registry: Receiver<RegistryEvent>,
     ) -> (Sender<()>, JoinHandle<()>) {
         let (tailer, _tailed) =
             Tailer::start(dir, Default::default(), TailOptions::default()).expect("tailer");
@@ -1206,7 +1505,7 @@ mod tests {
             poller: None,
             receiver: None,
             batches,
-            registry: never(),
+            registry,
             hooks: never(),
             refresh,
             fetched: never(),
@@ -1965,11 +2264,16 @@ mod tests {
             ingest_in(dir, None, || {})
         });
         let now = Instant::now();
-        a.discover(now);
+        let pass = |ingest: &mut Ingest<_>| {
+            ingest.discover(now);
+            let scan = ingest.discovery.scanning.clone().expect("a pass runs");
+            ingest.discovered(Some(scan.recv().expect("the pass ends")));
+        };
+        pass(&mut a);
         let read = a.discovery.scanner.bytes_read();
         assert!(read > 0, "a first pass reads the transcript");
-        b.discover(now);
-        a.discover(now);
+        pass(&mut b);
+        pass(&mut a);
         assert_eq!(a.discovery.scanner.bytes_read(), read, "nothing changed");
         let dirs = [a.root.clone(), b.root.clone()];
         drop((a, b));

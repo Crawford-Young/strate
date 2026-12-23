@@ -214,10 +214,61 @@ describe('useAudit', () => {
     rollupMock.mockRejectedValueOnce('bad day')
     const { result, rerender } = setup(week, true)
     await settle()
-    expect(result.current).toEqual({ audit: null, error: 'bad day', pending: true })
+    expect(result.current).toEqual({ audit: null, error: 'bad day', pending: false })
     rerender({ filter: lorem, active: true })
     await settle()
     expect(result.current.error).toBeNull()
     expect(shown(result)).toBe('lorem#2')
+  })
+
+  it('keeps the last value of a filter whose reread fails, with the error', async () => {
+    const { result, bump } = setup(week, true)
+    await settle()
+    rollupMock.mockRejectedValueOnce('bad day')
+    act(() => bump())
+    await settle()
+    expect(shown(result)).toBe('all#1')
+    expect(result.current.error).toBe('bad day')
+    expect(result.current.pending).toBe(false)
+  })
+
+  it('is pending again while a failed read is retried after a version bump', async () => {
+    rollupMock.mockRejectedValueOnce('bad day')
+    const { result, bump } = setup(week, true)
+    await settle()
+    act(() => bump())
+    expect(result.current.pending).toBe(true)
+    await settle()
+    expect(result.current.error).toBeNull()
+    expect(result.current.pending).toBe(false)
+  })
+
+  it('retries a failed filter on return to it, pending and without the old error', async () => {
+    const { result, rerender } = setup(week, true)
+    await settle()
+    rollupMock.mockRejectedValueOnce('bad day')
+    rerender({ filter: lorem })
+    await settle()
+    expect(result.current.pending).toBe(false)
+    rerender({ filter: week })
+    rerender({ filter: lorem })
+    expect(result.current.error).toBeNull()
+    expect(result.current.pending).toBe(true)
+    await settle()
+    expect(shown(result)).toBe('lorem#3')
+    expect(result.current.pending).toBe(false)
+  })
+
+  it('stays pending when a read fails with a reread queued behind it', async () => {
+    let fail!: () => void
+    rollupMock.mockImplementationOnce(
+      () => new Promise((_, reject) => (fail = () => reject('bad day'))),
+    )
+    rollupMock.mockImplementationOnce(() => new Promise(() => {}))
+    const { result, bump } = setup(week, true)
+    await settle()
+    act(() => bump())
+    await act(async () => fail())
+    expect(result.current.pending).toBe(true)
   })
 })

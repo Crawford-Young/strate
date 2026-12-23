@@ -372,6 +372,78 @@ fn the_live_graph_is_the_live_session_only_with_states_and_context() {
     );
 }
 
+/// The second read keeps what [`views::live_graph`] leaves to the Audit
+/// (#245): a finished worker reads done under its dispatcher, and the worker
+/// it dispatched stays under it.
+#[test]
+fn the_graph_with_done_keeps_finished_workers_under_their_dispatchers() {
+    let temp = Temp::new("with-done");
+    let (mut store, reader) = temp.open();
+    fill(&mut store);
+    store
+        .ingest(&batch(
+            "s-alpha/subagents/agent-a3.jsonl",
+            &[reply("u7", "2026-10-08T10:00:25.000Z", 2000, 0, &[])],
+        ))
+        .expect("a3");
+    let mut a3 = dispatched("s-alpha", "a3", "toolu_3");
+    a3.link = Link::Dispatch {
+        parent: AgentRef::Subagent {
+            session_id: "s-alpha".into(),
+            agent_id: "a1".into(),
+        },
+        tool_use_id: "toolu_3".into(),
+    };
+    store
+        .ingest_graph(&Graph {
+            subagents: vec![a3],
+            ..Graph::default()
+        })
+        .expect("graph");
+    let rows = views::workstreams(&reader).expect("workstreams");
+    let alpha = by_name(&rows, ALPHA).id;
+
+    let graph = views::live_graph_with_done(&reader, alpha)
+        .expect("query")
+        .expect("a graph");
+    let drawn: Vec<(Option<&str>, AgentState)> = graph
+        .agents
+        .iter()
+        .map(|a| (a.agent_id.as_deref(), a.state))
+        .collect();
+    // Still the drawn link only: never s-old's a0.
+    assert_eq!(
+        drawn,
+        [
+            (None, AgentState::Working),
+            (Some("a1"), AgentState::Done),
+            (Some("a2"), AgentState::NeedsYou),
+            (Some("a3"), AgentState::Working),
+        ]
+    );
+    let [head, a1, a2, a3]: [i64; 4] = std::array::from_fn(|i| graph.agents[i].id);
+    let edge = |parent, child| GraphEdge {
+        kind: "dispatch".into(),
+        parent,
+        child,
+    };
+    assert_eq!(graph.edges, [edge(head, a1), edge(head, a2), edge(a1, a3)]);
+    assert_eq!(graph.agents[3].parent, Some(a1));
+
+    // The live read is as before: no a1, and a3 moves up past it.
+    let live = views::live_graph(&reader, alpha)
+        .expect("query")
+        .expect("a graph");
+    let ids: Vec<i64> = live.agents.iter().map(|a| a.id).collect();
+    assert_eq!(ids, [head, a2, a3]);
+    assert_eq!(live.edges, [edge(head, a2), edge(head, a3)]);
+
+    assert_eq!(
+        views::live_graph_with_done(&reader, 9999).expect("query"),
+        None
+    );
+}
+
 #[test]
 fn a_tab_with_no_live_link_draws_its_latest_link_as_done() {
     let temp = Temp::new("ended");
@@ -448,6 +520,71 @@ fn stale_and_finished_registry_entries_are_not_live() {
         .expect("query")
         .expect("a graph");
     assert!(!graph.live);
+}
+
+/// A session the registry lists has its tab before any of its transcript is
+/// ingested (#227). Ingesting a session that is no `/clear` link leaves its
+/// tab as it was.
+#[test]
+fn a_listed_session_has_its_tab_before_its_transcript_is_ingested() {
+    let temp = Temp::new("listed-first");
+    let (mut store, reader) = temp.open();
+    let ended = parse_snapshot(
+        br#"[{"pid":4103,"cwd":"/work/gamma","kind":"interactive","startedAt":1791000000000,
+            "sessionId":"s-gamma","name":"gamma-3","status":"busy"}]"#,
+    )
+    .expect("entry")
+    .remove(0);
+    store
+        .apply_registry(&[
+            appeared(
+                r#"{"pid":4101,"cwd":"/work/alpha","kind":"interactive","startedAt":1791000000000,
+                    "sessionId":"s-alpha","name":"alpha-1","status":"busy"}"#,
+            ),
+            appeared(
+                r#"{"pid":4102,"cwd":"/work/beta","kind":"interactive","startedAt":1791000000000,
+                    "sessionId":"s-beta","name":"beta-2","status":"waiting","waitingFor":"permission"}"#,
+            ),
+            RegistryEvent::Appeared {
+                entry: ended.clone(),
+                at_ms: 5000,
+            },
+            RegistryEvent::Gone {
+                entry: ended,
+                last_seen_ms: 5000,
+            },
+        ])
+        .expect("registry");
+
+    let tabs = || {
+        let rows = views::workstreams(&reader).expect("workstreams");
+        rows.into_iter()
+            .map(|w| (w.session_id.expect("session"), (w.id, w.live, w.state)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = tabs();
+    assert_eq!(before.len(), 2, "gamma ended: {before:?}");
+    let (alpha, live, state) = before["s-alpha"];
+    assert_eq!((live, state), (true, AgentState::Working));
+    let (beta, live, state) = before["s-beta"];
+    assert_eq!((live, state), (true, AgentState::NeedsYou));
+    let graph = views::live_graph(&reader, alpha)
+        .expect("query")
+        .expect("alpha's graph");
+    assert!(graph.live);
+    assert_eq!(graph.agents.len(), 1);
+    assert_eq!(graph.agents[0].name.as_deref(), Some("alpha-1"));
+    let waits = views::needs_you(&reader).expect("needs_you");
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0].workstream, Some(beta));
+
+    store
+        .ingest(&batch(
+            "s-alpha.jsonl",
+            &[prompt("u1", "2026-10-08T10:00:00.000Z")],
+        ))
+        .expect("transcript");
+    assert_eq!(tabs(), before, "no /clear, so the same tabs");
 }
 
 #[test]

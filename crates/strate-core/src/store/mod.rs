@@ -24,7 +24,7 @@ pub use github::{GhRepo, gh_issues, gh_repos, gh_reverts};
 
 use std::cell::RefCell;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
@@ -35,6 +35,10 @@ use crate::registry::RegistryEvent;
 use crate::tail::{Batch, Checkpoint, FileIdentity, Offsets};
 
 pub type Result<T> = rusqlite::Result<T>;
+
+/// How long one transaction of [`Store::open`]'s re-read and rollups runs,
+/// so how much of them an interrupted open loses.
+const OPEN_SLICE: Duration = Duration::from_secs(1);
 
 /// The writer connection.
 pub struct Store {
@@ -52,11 +56,24 @@ pub struct Ingest<'a> {
 
 impl Store {
     /// Opens (or creates) the db at `path` in WAL mode with
-    /// `synchronous=NORMAL` and foreign keys on, then applies any pending
-    /// migrations and brings the rollups and the agent model up to date. A
-    /// session whose rollup fails stays stale and fails nothing else (see
-    /// [`Store::roll_up`]); every stale one is tried once here, since the
-    /// retry backoff is per `Store`. Audit days are in the machine's zone.
+    /// `synchronous=NORMAL` and foreign keys on. When it returns:
+    ///
+    /// - every migration is applied;
+    /// - every event's accounting fields, every rollup and audit cell and
+    ///   the agent model are what this build makes of the stored records, at
+    ///   its prices and in the machine's zone, whatever build, price list or
+    ///   zone the store was last written with and wherever that run stopped;
+    /// - except a session whose rollup failed: it was tried once, fails
+    ///   nothing else, keeps its last rollup and stays stale
+    ///   ([`Store::roll_up`]).
+    ///
+    /// So it blocks for as long as that takes: seconds per GB of transcripts
+    /// after an upgrade that re-reads the events, next to nothing once
+    /// current. The re-read and the rollups commit about once a second, so
+    /// an open that is killed or fails goes on from there at the next one,
+    /// and a reader meanwhile finds some sessions recomputed and others at
+    /// their last rollup (#228). [`crate::engine::Engine::start`] does not
+    /// wait for them.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_in(path, &account::system_zone())
     }
@@ -65,6 +82,23 @@ impl Store {
     /// `America/Toronto`. A store last accounted in another zone has every
     /// rollup recomputed. Fails, opening nothing, on a zone jiff cannot load.
     pub fn open_in(path: impl AsRef<Path>, zone: &str) -> Result<Self> {
+        let mut store = Self::open_pending_in(path, zone)?;
+        // One `now` for every slice, so a session that fails is not due again.
+        let now = Instant::now();
+        while store.settle(OPEN_SLICE, now)? {}
+        Ok(store)
+    }
+
+    /// [`Store::open`] without the re-read and the rollups: the store owes
+    /// them, on disk, until [`Store::roll_up_for`] returns false. Until then
+    /// its rollups are those of the last run, or of another build, and only
+    /// [`Store::ingest_deferred`] may store batches. A model of another
+    /// version is rebuilt here, or by the re-read when one is owed.
+    pub(crate) fn open_pending(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_pending_in(path, &account::system_zone())
+    }
+
+    fn open_pending_in(path: impl AsRef<Path>, zone: &str) -> Result<Self> {
         jiff::tz::TimeZone::get(zone).map_err(|e| {
             rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISUSE),
@@ -88,11 +122,12 @@ impl Store {
         }
         // A store from before v3 or v6, or accounted with another price list,
         // in another zone or at another rollup version.
-        account::refresh(&tx.tx, zone, &mut tx.retries.borrow_mut())?;
-        // Rollups a deferred batch left stale when the last run exited.
-        tx.roll_up()?;
-        // A store from before v21, or built by another model version.
-        model::refresh(&tx.tx)?;
+        let rereading = account::owe(&tx.tx, zone)?;
+        // A store from before v21, or built by another model version. The
+        // model reads the event fields, so a re-read rebuilds it at its end.
+        if !rereading {
+            model::refresh(&tx.tx)?;
+        }
         tx.commit()?;
         Ok(store)
     }
@@ -110,7 +145,7 @@ impl Store {
     pub fn offsets(&self) -> Result<Offsets> {
         let mut stmt = self
             .conn
-            .prepare("SELECT path, byte_offset, volume, file_index FROM offsets")?;
+            .prepare("SELECT path, byte_offset, volume, file_index, check_hash FROM offsets")?;
         let rows = stmt.query_map([], |r| {
             let index: String = r.get(3)?;
             let index = index.parse().map_err(|e| {
@@ -122,6 +157,7 @@ impl Store {
                     volume: r.get::<_, i64>(2)? as u64,
                     index,
                 },
+                check: r.get::<_, Option<i64>>(4)?.map(|h| h as u64),
             };
             Ok((r.get::<_, String>(0)?.into(), checkpoint))
         })?;
@@ -174,9 +210,26 @@ impl Store {
         Ok(n)
     }
 
+    /// One slice of what the store owes, in one transaction: a part of the
+    /// re-read [`Store::open_pending`] left (#228) or, once that is done, of
+    /// [`Store::roll_up`] (#227). Starts no event's re-read or session's
+    /// recompute once `budget` is spent, but always does one; returns
+    /// whether any is left.
+    pub(crate) fn roll_up_for(&mut self, budget: Duration) -> Result<bool> {
+        self.settle(budget, Instant::now())
+    }
+
+    /// [`Self::roll_up_for`], with the sessions due at `now`.
+    fn settle(&mut self, budget: Duration, now: Instant) -> Result<bool> {
+        let tx = self.transaction()?;
+        let more = account::reread(&tx.tx, budget)? || tx.roll_up_for(budget, now)?.1;
+        tx.commit()?;
+        Ok(more)
+    }
+
     /// Backs a session's first failed rollup off for `first` instead of 1 s.
     #[cfg(test)]
-    pub(crate) fn set_retry_after(&mut self, first: std::time::Duration) {
+    pub(crate) fn set_retry_after(&mut self, first: Duration) {
         self.retries = RefCell::new(account::Retries::new(first));
     }
 
@@ -267,7 +320,15 @@ impl Ingest<'_> {
 
     /// Recomputes the stale sessions that are due ([`Store::roll_up`]).
     fn roll_up(&self) -> Result<usize> {
-        account::roll_up_stale(&self.tx, &mut self.retries.borrow_mut(), Instant::now())
+        self.roll_up_for(Duration::MAX, Instant::now())
+            .map(|(done, _)| done)
+    }
+
+    /// The stale sessions due at `now`, within `budget`: how many it
+    /// recomputed, and whether any is left.
+    fn roll_up_for(&self, budget: Duration, now: Instant) -> Result<(usize, bool)> {
+        let mut retries = self.retries.borrow_mut();
+        account::roll_up_stale(&self.tx, &mut retries, now, budget)
     }
 
     /// Writes a discovery graph into this transaction.
@@ -300,7 +361,6 @@ mod tests {
     use super::*;
     use crate::tail::{TailEvent, test_dir};
     use std::sync::Arc;
-    use std::time::Duration;
 
     /// The first wait in the retry tests: long enough that only a roll-up
     /// at a chosen `now` can outwait it.
@@ -362,9 +422,53 @@ mod tests {
         /// [`Store::roll_up`] as if at `now`.
         fn roll_up_at(&mut self, now: Instant) -> Result<usize> {
             let tx = self.store.transaction()?;
-            let n = account::roll_up_stale(&tx.tx, &mut tx.retries.borrow_mut(), now)?;
+            let retries = &mut tx.retries.borrow_mut();
+            let (n, _) = account::roll_up_stale(&tx.tx, retries, now, Duration::MAX)?;
             tx.commit()?;
             Ok(n)
+        }
+    }
+
+    /// The user records of s1 an older build's re-read has not reached: only
+    /// `account::fields` sets `prompt`.
+    const UNREAD: &str = "SELECT count(*) FROM events WHERE prompt IS NULL";
+    /// The records re-read before the marker, and not again since: a re-read
+    /// clears `model`.
+    const MARKED: &str = "SELECT count(*) FROM events WHERE model = 'marker'";
+    const STALE: &str = "SELECT count(*) FROM meta WHERE key LIKE 'rollup_stale:%'";
+
+    impl S1 {
+        /// Three records of s1, as a build at another rollup version left
+        /// them: rolled up, without the event fields this build reads.
+        fn outdated(name: &str) -> Self {
+            let mut s1 = Self::new(name);
+            for offset in [0, 10, 20] {
+                s1.stale(offset);
+            }
+            assert_eq!(s1.store.roll_up(), Ok(1));
+            s1.sql(
+                "UPDATE meta SET value = '0' WHERE key = 'rollup';
+                 UPDATE events SET prompt = NULL;
+                 UPDATE sessions SET run_ms = 99;",
+            );
+            s1
+        }
+
+        fn reopen_pending(&mut self) {
+            self.store = Store::open_pending(self.dir.join("strate.db")).expect("pending");
+        }
+
+        /// One record re-read and marked, two left.
+        fn stopped_part_way(&mut self) {
+            self.reopen_pending();
+            assert_eq!(self.one(UNREAD), 3, "opening re-read nothing");
+            assert_eq!(self.store.roll_up_for(Duration::ZERO), Ok(true));
+            assert_eq!(self.one(UNREAD), 2, "a slice re-reads one at least");
+            self.sql("UPDATE events SET model = 'marker' WHERE prompt = 1");
+        }
+
+        fn one(&self, sql: &str) -> i64 {
+            self.store.conn.query_row(sql, [], |r| r.get(0)).expect(sql)
         }
     }
 
@@ -500,6 +604,101 @@ mod tests {
         assert_eq!(ask(&store), 99);
         drop(store);
         std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// The re-read commits its place with each slice, so one a stop cut
+    /// short goes on from there, whoever opens the store next (#228). A
+    /// record stored meanwhile is never re-read: this build wrote it.
+    #[test]
+    fn a_re_read_cut_short_goes_on_where_it_stopped() {
+        let mut s1 = S1::outdated("re-read-resumes");
+        s1.stopped_part_way();
+        s1.stale(30);
+        s1.sql("UPDATE events SET model = 'marker' WHERE byte_offset = 30");
+
+        s1.reopen_pending();
+        assert_eq!(s1.one(UNREAD), 2, "opening re-read nothing");
+        assert_eq!(s1.store.roll_up_for(Duration::ZERO), Ok(true));
+        assert_eq!(s1.one(UNREAD), 1);
+        assert_eq!(
+            s1.one("SELECT run_ms FROM sessions"),
+            99,
+            "rolled up only once every event is re-read"
+        );
+
+        s1.store = Store::open(s1.dir.join("strate.db")).expect("open");
+        assert_eq!((s1.one(UNREAD), s1.one(STALE)), (0, 0), "open finished it");
+        assert_eq!(s1.one("SELECT run_ms FROM sessions"), 0, "rolled up");
+        assert_eq!(s1.one(MARKED), 2, "neither re-read again");
+        assert_eq!(s1.store.roll_up_for(Duration::ZERO), Ok(false), "all done");
+    }
+
+    /// A re-read another build left part-way read other fields or prices,
+    /// so none of it counts.
+    #[test]
+    fn a_re_read_another_build_left_part_way_starts_over() {
+        for (name, other) in [
+            ("version", "value = 'x' || value WHERE key = 'rollup'"),
+            ("prices", "value = 'other' WHERE key = 'prices'"),
+            ("logic", "value = 'other' WHERE key = 'pricing_logic'"),
+        ] {
+            let mut s1 = S1::outdated(&format!("re-read-{name}"));
+            s1.stopped_part_way();
+            s1.sql(&format!("UPDATE meta SET {other}"));
+            s1.store = Store::open(s1.dir.join("strate.db")).expect("open");
+            assert_eq!((s1.one(UNREAD), s1.one(MARKED)), (0, 0), "{name}");
+        }
+    }
+
+    /// A new store owes nothing, so the first catch-up is not re-read.
+    #[test]
+    fn a_new_store_owes_no_re_read() {
+        let dir = test_dir("re-read-new");
+        let store = Store::open_pending(dir.join("strate.db")).expect("pending");
+        let mut s1 = S1 { dir, store };
+        s1.stale(0);
+        s1.sql("UPDATE events SET model = 'marker'");
+        assert_eq!(s1.store.roll_up_for(Duration::ZERO), Ok(false));
+        assert_eq!((s1.one(MARKED), s1.one(STALE)), (1, 0));
+    }
+
+    /// What another zone owes is written down when the store is opened, so
+    /// it survives a stop before any of it is done (#228).
+    #[test]
+    fn a_new_zones_rollups_wait_for_a_slice_and_survive_a_stop() {
+        const DAY: &str = "SELECT CAST(substr(max(day), 9) AS INTEGER) FROM audit_cells";
+        let mut s1 = S1::new("rezone-pending");
+        let db = s1.dir.join("strate.db");
+        s1.stale(0);
+        s1.store = Store::open_in(&db, "UTC").expect("UTC");
+        assert_eq!(s1.one(DAY), 3);
+        for _ in 0..2 {
+            s1.store = Store::open_pending_in(&db, "Pacific/Kiritimati").expect("pending");
+            assert_eq!((s1.one(DAY), s1.one(STALE)), (3, 1), "left for a slice");
+        }
+        s1.store = Store::open_in(&db, "Pacific/Kiritimati").expect("open");
+        assert_eq!((s1.one(DAY), s1.one(STALE)), (4, 0));
+    }
+
+    /// The model reads the event fields a re-read fills, so a store behind
+    /// on both is re-read first.
+    #[test]
+    fn a_model_rebuild_waits_for_the_re_read() {
+        let mut s1 = S1::outdated("model-after-re-read");
+        s1.sql(
+            r#"INSERT INTO agents (id, session_id, agent_id, kind)
+                   VALUES (9, 's1', 'a1', 'subagent');
+               INSERT INTO edges (kind, parent, child, tool_use_id)
+                   SELECT 'dispatch', min(id), 9, 'toolu_1' FROM agents;
+               UPDATE events SET raw = '{"type":"user","message":{"content":[
+                   {"type":"tool_result","tool_use_id":"toolu_1"}]}}' WHERE byte_offset = 0;
+               UPDATE meta SET value = '0' WHERE key = 'model';"#,
+        );
+        s1.store = Store::open(s1.dir.join("strate.db")).expect("open");
+        assert_eq!(
+            s1.one("SELECT dispatch_result = 'answered' FROM agents WHERE id = 9"),
+            1
+        );
     }
 
     #[test]

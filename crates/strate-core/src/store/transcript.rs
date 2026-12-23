@@ -12,9 +12,16 @@
 //!   are found anywhere in the text, one entry per block in text order, its
 //!   `sender` the block's `teammate_id`, or `from-name` (else `from`) for a
 //!   cross-session one, none when the tag names no one; the text before,
-//!   between and after blocks is an entry of its own, no sender. Every
-//!   `<system-reminder>` and `<side-sessions-event>` block is stripped first;
-//!   a record with nothing left is none.
+//!   between and after blocks is an entry of its own, no sender. Only the
+//!   text decides what a block is: an open tag with no closing tag of its name
+//!   after it is plain text, tag and all, else its block runs to the first
+//!   such close, over any open tag between; and a closed block a human quotes
+//!   reads as sent, from whoever its tag names (a slash command's record stays
+//!   one `/name args` entry, whatever its args quote). Every
+//!   `<system-reminder>` and `<side-sessions-event>` block is stripped first
+//!   (a block's open tag starts a line; a mention mid-sentence is text, see
+//!   `without_blocks`); a record with nothing left, or only one
+//!   `<side-sessions-event>` tag, is none.
 //! - A `user` record of origin `peer` (#138; every real one is `isMeta`) is
 //!   a message from another session or a teammate: it gives only its
 //!   teammate-message and cross-session-message blocks, each with its
@@ -324,7 +331,10 @@ impl Transcript {
                 self.add(&timestamp, TranscriptBody::User { text, sender });
             }
         } else if !trimmed.is_empty()
-            && !trimmed.starts_with("<side-sessions-event")
+            // A lone event tag, which has no close to strip it by.
+            && !trimmed
+                .strip_prefix("<side-sessions-event")
+                .is_some_and(|rest| open_end(rest).is_some_and(|end| end + 1 == rest.len()))
             && !trimmed.starts_with("<command-")
             && !trimmed.starts_with("<local-command-")
         {
@@ -400,8 +410,8 @@ fn prompt_text(content: &Value) -> String {
             .collect(),
     };
     without_blocks(
-        &without_blocks(&texts.join("\n"), "system-reminder"),
-        "side-sessions-event",
+        &texts.join("\n"),
+        &["system-reminder", "side-sessions-event"],
     )
 }
 
@@ -521,6 +531,12 @@ fn attribute(attrs: &str, names: &[&str]) -> Option<String> {
 /// The first closed `<tag ...>…</tag>` block in `text`: where it starts and
 /// ends, its open tag's attributes and its inner text. The tag name ends at
 /// whitespace or `>`, so `<tag-s` is another tag.
+///
+/// The first open tag takes the first close after it. So an open tag with no
+/// close is no block, and one left unclosed before a closed block of the same
+/// name takes that block's close: one block, under the first tag's sender,
+/// the second open tag in its text. That is the rule that keeps a block which
+/// only mentions its own open tag whole; the two read alike.
 fn next_block<'a>(text: &'a str, tag: &str) -> Option<(usize, usize, &'a str, &'a str)> {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
@@ -585,22 +601,46 @@ fn tag_blocks(text: &str, around: bool) -> Option<Vec<(Option<String>, String)>>
     any.then_some(out)
 }
 
-/// `text` without its closed `<tag ...>…</tag>` blocks, wherever they sit.
-fn without_blocks(text: &str, tag: &str) -> String {
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
+/// `text` without its `<tag ...>…</tag>` blocks of any of `tags`, in one
+/// pass. An open tag opens one only where it starts a line (whitespace and
+/// removed blocks aside), so a mention mid-sentence is text. Each closing tag
+/// ends the nearest open one of its name before it, so balanced nesting goes
+/// whole and an earlier, repeated open tag stays as text, as does any tag
+/// left unpaired outside a block (#234).
+fn without_blocks(text: &str, tags: &[&str]) -> String {
+    let tags: Vec<(String, String)> = tags
+        .iter()
+        .map(|tag| (format!("<{tag}"), format!("</{tag}>")))
+        .collect();
     let mut out = text.to_string();
+    // Each unpaired open tag: where it starts and which tag it is.
+    let mut opens: Vec<(usize, usize)> = Vec::new();
     let mut from = 0;
-    while let Some(at) = out[from..].find(&open).map(|i| i + from) {
-        let after = &out[at + open.len()..];
-        let named = after.starts_with(|c: char| c == '>' || c.is_whitespace());
-        let end = named.then(|| open_end(after)).flatten().and_then(|e| {
-            let body = at + open.len() + e + 1;
-            out[body..].find(&close).map(|c| body + c + close.len())
-        });
-        match end {
-            Some(end) => out.replace_range(at..end, ""),
-            None => from = at + open.len(),
+    while let Some(at) = out[from..].find('<').map(|i| i + from) {
+        from = at + 1;
+        for (tag, (open, close)) in tags.iter().enumerate() {
+            if out[at..].starts_with(close.as_str()) {
+                if let Some(i) = opens.iter().rposition(|&(_, t)| t == tag) {
+                    let start = opens[i].0;
+                    // Any open after it is inside the block.
+                    opens.truncate(i);
+                    out.replace_range(start..at + close.len(), "");
+                    from = start;
+                }
+                break;
+            }
+            if let Some(after) = out[at..].strip_prefix(open.as_str()) {
+                let named = after.starts_with(|c: char| c == '>' || c.is_whitespace());
+                let before = out[..at].trim_end_matches(|c: char| c != '\n' && c.is_whitespace());
+                if named
+                    && (before.is_empty() || before.ends_with('\n'))
+                    && let Some(end) = open_end(after)
+                {
+                    opens.push((at, tag));
+                    from = at + open.len() + end + 1;
+                }
+                break;
+            }
         }
     }
     out
@@ -1094,6 +1134,86 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_unclosed_open_tag_is_plain_text_tag_and_all() {
+        let teammate = "<teammate-message teammate_id=\"a\">\nLorem ipsum.";
+        let cross = "<cross-session-message from=\"uds:x\">\nDolor sit.";
+        let after = format!("{}\n{teammate}", tm(" teammate_id=\"b\"", "Amet."));
+        let got = entries(&[
+            user(1, json!(teammate)),
+            user(2, json!(cross)),
+            user(3, json!(after)),
+        ]);
+        assert_eq!(
+            got,
+            [
+                said(1, teammate),
+                said(2, cross),
+                sent(3, "Amet.", "b"),
+                said(3, teammate),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unclosed_tag_takes_the_next_close_of_its_name_as_one_block() {
+        let same = format!(
+            "<teammate-message teammate_id=\"a\">\nLorem.\n{}",
+            tm(" teammate_id=\"b\"", "Ipsum.")
+        );
+        let other = format!(
+            "<cross-session-message from=\"uds:x\">\nLorem.\n{}",
+            tm(" teammate_id=\"b\"", "Ipsum.")
+        );
+        let got = entries(&[user(1, json!(same)), user(2, json!(other))]);
+        assert_eq!(
+            got,
+            [
+                sent(
+                    1,
+                    "Lorem.\n<teammate-message teammate_id=\"b\">\nIpsum.",
+                    "a"
+                ),
+                said(2, "<cross-session-message from=\"uds:x\">\nLorem."),
+                sent(2, "Ipsum.", "b"),
+            ],
+            "one name merges under the first sender; another name stays apart"
+        );
+    }
+
+    #[test]
+    fn a_peer_record_gives_nothing_for_an_unclosed_tag_alone() {
+        let unclosed = "<teammate-message teammate_id=\"a\">\nLorem.";
+        let merged = format!("{unclosed}\n{}", tm(" teammate_id=\"b\"", "Ipsum."));
+        let records = [
+            meta(1, Some("peer"), json!(unclosed)),
+            meta(2, Some("peer"), json!(merged)),
+        ];
+        assert_eq!(
+            entries(&records),
+            [sent(
+                2,
+                "Lorem.\n<teammate-message teammate_id=\"b\">\nIpsum.",
+                "a"
+            )]
+        );
+        assert_eq!(records.map(|r| peer_messages(&r)), [0, 1]);
+    }
+
+    #[test]
+    fn a_closed_block_a_human_quotes_reads_as_sent() {
+        let quoted = format!("Lorem ipsum: `{}` dolor?", tm(" teammate_id=\"a\"", "Sit."));
+        let got = entries(&[from(1, "human", json!(quoted))]);
+        assert_eq!(
+            got,
+            [
+                said(1, "Lorem ipsum: `"),
+                sent(1, "Sit.", "a"),
+                said(1, "` dolor?"),
+            ]
+        );
+    }
+
     /// The synthetic sender session (`generate.sh`): `(key, text, sender)` of
     /// each prompt entry.
     #[test]
@@ -1197,6 +1317,100 @@ mod tests {
                 sent(3, "Amet.", "a"),
                 sent(5, "Elit.", "a"),
                 said(6, "Adipiscing."),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_mentioned_open_tag_keeps_the_users_text_before_a_real_block() {
+        for tag in ["system-reminder", "side-sessions-event"] {
+            let block = format!("<{tag}>\nLorem.\n</{tag}>");
+            let mid = format!("Ipsum <{tag}> dolor.");
+            let first = format!("<{tag}> sit amet.");
+            let got = entries(&[
+                user(1, json!(format!("{mid}\n{block}"))),
+                user(2, json!(format!("{first}\n{block}"))),
+                user(3, json!(format!("{mid}\n{block}\nElit.\n{block}"))),
+            ]);
+            assert_eq!(
+                got,
+                [
+                    said(1, &mid),
+                    said(2, &first),
+                    said(3, &format!("{mid}\n\nElit.")),
+                ],
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lone_side_sessions_tag_is_no_prompt() {
+        let lone = "<side-sessions-event kind=\"x\" />";
+        let got = entries(&[user(1, json!(lone)), from(2, "human", json!(lone))]);
+        assert_eq!(got, []);
+    }
+
+    #[test]
+    fn a_removed_block_of_either_tag_leaves_the_line_start() {
+        let event = "<side-sessions-event kind=\"x\">E</side-sessions-event>";
+        let reminder = "<system-reminder>R</system-reminder>";
+        // An unpaired tag inside a removed block of the other tag goes with it.
+        let inner = "<system-reminder>\n<side-sessions-event>\n</system-reminder>";
+        let got = entries(&[
+            user(1, json!(format!("{event}{reminder}\nLorem."))),
+            user(2, json!(format!("{reminder}{event}\nIpsum."))),
+            user(3, json!(format!("{inner}\nDolor </side-sessions-event>"))),
+        ]);
+        assert_eq!(
+            got,
+            [
+                said(1, "Lorem."),
+                said(2, "Ipsum."),
+                said(3, "Dolor </side-sessions-event>"),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_whole_side_sessions_tag_is_dropped() {
+        let prose = "<side-sessions-event> wraps Vec<T>";
+        let cut = "<side-sessions-event";
+        let got = entries(&[user(1, json!(prose)), user(2, json!(cut))]);
+        assert_eq!(got, [said(1, prose), said(2, cut)]);
+    }
+
+    #[test]
+    fn nested_repeated_and_mid_line_tags() {
+        let open = "<system-reminder>";
+        let close = "</system-reminder>";
+        let block = format!("{open}\nLorem.\n{close}");
+        let got = entries(&[
+            // Balanced nesting is one block.
+            user(
+                1,
+                json!(format!("{open}\nA.\n{block}\nB.\n{close}\nIpsum.")),
+            ),
+            // A mention inside a block's body opens nothing.
+            user(
+                2,
+                json!(format!("{open}\nThe {open} tag.\n{close}\nDolor.")),
+            ),
+            // Blocks back to back on one line are each stripped.
+            user(3, json!(format!("  {open}A.{close}{open}B.{close}Sit."))),
+            // A pair quoted mid-line is the user's text.
+            user(4, json!(format!("Amet {open}x{close}."))),
+            // A close with no open is text.
+            user(5, json!(format!("Elit {close}\n{block}"))),
+        ]);
+        assert_eq!(
+            got,
+            [
+                said(1, "Ipsum."),
+                said(2, "Dolor."),
+                said(3, "Sit."),
+                said(4, &format!("Amet {open}x{close}.")),
+                said(5, &format!("Elit {close}")),
             ]
         );
     }

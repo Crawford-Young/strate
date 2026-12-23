@@ -3,8 +3,6 @@
 // what the roster says of it. Audit is the only full-screen view:
 // while it shows, this view stays mounted, `hidden` instead, so its state survives the visit.
 import {
-  Button,
-  EmptyState,
   ResizableHandle,
   ResizablePanel,
   ResizablePanelGroup,
@@ -15,15 +13,18 @@ import {
   SelectValue,
   Tabs,
 } from '@crawfordyoung/ui'
-import { X } from 'lucide-react'
+import { CloudOff, MousePointerClick, X } from 'lucide-react'
 import { useEffect, useRef, useState, type RefObject } from 'react'
 import { liveGraph, needsYou, status, workstreams, type GraphAgent, type Workstream } from './api'
 import { Canvas, agentName } from './Canvas'
 import { CloudConsole } from './CloudConsole'
 import { AgentTranscript } from './Console'
 import { Header } from './Header'
+import { COVERED_RING } from './focus'
 import { useLoad, useStoreVersion } from './hooks'
+import { IconButton } from './IconButton'
 import { MIN_SIZE, type Layout } from './layout'
+import { IconEmptyState } from './States'
 import { usePanels } from './usePanels'
 
 /** The tab and node the user picked; `tab` null means "none yet", so the first live tab shows. */
@@ -185,7 +186,7 @@ export function LiveShell({ hidden, auditButtonRef, onOpenAudit }: LiveShellProp
           <main
             ref={canvasRef}
             tabIndex={-1}
-            className="relative h-full overflow-hidden bg-background outline-none"
+            className={`relative h-full overflow-hidden bg-background outline-none ${COVERED_RING}`}
           >
             <Canvas
               error={error}
@@ -237,18 +238,18 @@ export function LiveShell({ hidden, auditButtonRef, onOpenAudit }: LiveShellProp
                     </SelectContent>
                   </Select>
                 )}
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  aria-label="Close console"
+                <IconButton
+                  label="Close console"
+                  icon={X}
                   onClick={closeConsole}
                   className="size-7"
-                >
-                  <X aria-hidden className="size-4" />
-                </Button>
+                />
               </div>
               {viewed === null ? (
-                <EmptyState message="Select an agent to see its transcript." />
+                <IconEmptyState
+                  icon={MousePointerClick}
+                  message="Select an agent to see its transcript."
+                />
               ) : selectedAgent?.cloud ? (
                 <CloudConsole
                   key={viewed}
@@ -259,7 +260,7 @@ export function LiveShell({ hidden, auditButtonRef, onOpenAudit }: LiveShellProp
                 />
               ) : viewed < 0 ? (
                 // A cloud id names no agent row: there is no transcript to read.
-                <EmptyState message="This cloud session left the roster." />
+                <IconEmptyState icon={CloudOff} message="This cloud session left the roster." />
               ) : (
                 // Its own instance per agent, so each starts at its own newest entry; and gone
                 // while the console is closed, so a reopen reads afresh.

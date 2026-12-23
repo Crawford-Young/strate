@@ -107,6 +107,20 @@ describe('the chip', () => {
     expect(chip()).toHaveAttribute('aria-expanded', 'true')
     expect(within(popover()).getByText('Waiting on you')).toBeInTheDocument()
   })
+
+  it('sets its count in tabular mono figures, on the chip and in the list', () => {
+    show([tabbed, hook, tabless])
+    expect(within(chip()).getByText('3')).toHaveClass('font-mono', 'tabular-nums')
+    open()
+    expect(within(popover()).getByText('3')).toHaveClass('font-mono', 'tabular-nums')
+  })
+
+  it('rings on keyboard focus only, so no ring sticks after a click', () => {
+    show([tabbed])
+    expect(chip()).toHaveClass('focus-visible:ring-2')
+    expect(chip()).not.toHaveClass('focus:ring-2')
+    expect(chip()).not.toHaveClass('focus:ring-offset-2')
+  })
 })
 
 describe('the list', () => {
@@ -117,10 +131,10 @@ describe('the list', () => {
     show([unknown, hook, tabbed, tabless])
     open()
     expect(rows().map((r) => r.textContent)).toEqual([
-      'dog-eat-dog-18blocked1h 6mcopy resume',
-      'ticket-strate-68permission: Bash4mgo to tab',
-      'ticket-strate-67permission: Edit2mgo to tab',
-      'ticket-strate-68waitinggo to tab',
+      'dog-eat-dog-18blocked1h 6mCopy resume',
+      'ticket-strate-68permission: Bash4mGo to tab',
+      'ticket-strate-67permission: Edit2mGo to tab',
+      'ticket-strate-68waitingGo to tab',
     ])
   })
 
@@ -169,7 +183,7 @@ describe('row actions', () => {
   it('goes to the tab of a tabbed wait and closes', () => {
     const onGoToTab = show([tabbed])
     open()
-    fireEvent.click(screen.getByRole('button', { name: 'go to tab for ticket-strate-68' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Go to tab for ticket-strate-68' }))
     expect(onGoToTab).toHaveBeenCalledWith(2)
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
@@ -177,7 +191,7 @@ describe('row actions', () => {
   it("goes to the director's tab for a unit nested under it", () => {
     const onGoToTab = show([hook])
     open()
-    fireEvent.click(screen.getByRole('button', { name: 'go to tab for ticket-strate-67' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Go to tab for ticket-strate-67' }))
     expect(onGoToTab).toHaveBeenCalledWith(1)
   })
 
@@ -185,20 +199,51 @@ describe('row actions', () => {
     const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
     show([tabless])
     open()
-    const copy = screen.getByRole('button', { name: 'copy resume for dog-eat-dog-18' })
+    const copy = screen.getByRole('button', { name: 'Copy resume for dog-eat-dog-18' })
     await act(async () => fireEvent.click(copy))
     expect(writeText).toHaveBeenCalledWith('claude --resume 7f3a9c1e-0000')
-    expect(copy).toHaveTextContent('copied')
+    expect(copy).toHaveTextContent('Copied')
     expect(popover()).toBeInTheDocument()
+  })
+
+  it('announces a copy politely, and a failed one after it', async () => {
+    const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
+    show([tabless])
+    open()
+    const feedback = within(row(0)).getByRole('status')
+    expect(feedback).toHaveAttribute('aria-live', 'polite')
+    // There and empty before the click: a live region is only read when it changes.
+    expect(feedback).toBeEmptyDOMElement()
+    const copy = screen.getByRole('button', { name: 'Copy resume for dog-eat-dog-18' })
+    await act(async () => fireEvent.click(copy))
+    expect(feedback).toHaveTextContent('Copied')
+    writeText.mockRejectedValue(new Error('denied'))
+    await act(async () => fireEvent.click(copy))
+    expect(feedback).toHaveTextContent('Copy failed')
+  })
+
+  it('clears the last result while a new copy runs, so a repeat is announced again', async () => {
+    const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
+    show([tabless])
+    open()
+    const feedback = within(row(0)).getByRole('status')
+    const copy = screen.getByRole('button', { name: 'Copy resume for dog-eat-dog-18' })
+    await act(async () => fireEvent.click(copy))
+    let written!: () => void
+    writeText.mockReturnValue(new Promise<void>((resolve) => (written = resolve)))
+    await act(async () => fireEvent.click(copy))
+    expect(feedback).toBeEmptyDOMElement()
+    await act(async () => written())
+    expect(feedback).toHaveTextContent('Copied')
   })
 
   it('says when the copy fails', async () => {
     vi.spyOn(navigator.clipboard, 'writeText').mockRejectedValue(new Error('denied'))
     show([tabless])
     open()
-    const copy = screen.getByRole('button', { name: 'copy resume for dog-eat-dog-18' })
+    const copy = screen.getByRole('button', { name: 'Copy resume for dog-eat-dog-18' })
     await act(async () => fireEvent.click(copy))
-    expect(copy).toHaveTextContent('copy failed')
+    expect(copy).toHaveTextContent('Copy failed')
   })
 
   it('says parked with its age on a parked job, and keeps a live wait as it was', () => {
@@ -207,8 +252,8 @@ describe('row actions', () => {
     show([parked, tabless])
     open()
     expect(rows().map((r) => r.textContent)).toEqual([
-      'dog-eat-dog-18blocked1h 6mcopy resume',
-      'dog-eat-dog-18parked30mcopy attach',
+      'dog-eat-dog-18blocked1h 6mCopy resume',
+      'dog-eat-dog-18parked30mCopy attach',
     ])
   })
 
@@ -216,10 +261,10 @@ describe('row actions', () => {
     const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
     show([parked])
     open()
-    const copy = screen.getByRole('button', { name: 'copy attach for dog-eat-dog-18' })
+    const copy = screen.getByRole('button', { name: /dog-eat-dog-18.*parked.*Copy attach/ })
     await act(async () => fireEvent.click(copy))
     expect(writeText).toHaveBeenCalledWith('claude attach abcd1234')
-    expect(copy).toHaveTextContent('copied')
+    expect(copy).toHaveTextContent('Copied')
   })
 
   it('copies claude attach on a click anywhere on a parked row', async () => {
@@ -229,7 +274,19 @@ describe('row actions', () => {
     await act(async () => fireEvent.click(within(row(0)).getByText('parked')))
     expect(writeText).toHaveBeenCalledTimes(1)
     expect(writeText).toHaveBeenCalledWith('claude attach abcd1234')
-    expect(within(row(0)).getByRole('button')).toHaveTextContent('copied')
+    expect(within(row(0)).getByRole('button')).toHaveTextContent('Copied')
+  })
+
+  it('makes a parked row one button, holding everything the row says', () => {
+    show([parked])
+    open()
+    const button = within(row(0)).getByRole('button')
+    expect(button).toContainElement(within(row(0)).getByText('dog-eat-dog-18'))
+    expect(button).toContainElement(within(row(0)).getByText('parked'))
+    const label = within(row(0)).getByText('Copy attach')
+    expect(button).toContainElement(label)
+    // Its button height eats into the row's padding, so the row is no taller than the others.
+    expect(label).toHaveClass('-my-1')
   })
 
   it("copies once, not twice, when a parked row's button is clicked", async () => {
@@ -237,7 +294,7 @@ describe('row actions', () => {
     show([parked])
     open()
     await act(async () =>
-      fireEvent.click(screen.getByRole('button', { name: 'copy attach for dog-eat-dog-18' })),
+      fireEvent.click(screen.getByRole('button', { name: /dog-eat-dog-18.*parked.*Copy attach/ })),
     )
     expect(writeText).toHaveBeenCalledTimes(1)
   })
@@ -255,7 +312,7 @@ describe('row actions', () => {
     open()
     expect(within(row(0)).getByText('parked')).toBeInTheDocument()
     expect(
-      within(row(0)).getByRole('button', { name: 'go to tab for ticket-strate-68' }),
+      within(row(0)).getByRole('button', { name: 'Go to tab for ticket-strate-68' }),
     ).toBeInTheDocument()
   })
 
@@ -264,7 +321,7 @@ describe('row actions', () => {
     render(<NeedsYouChip waits={[hook]} sessions={sessions} tabs={[ticket]} onGoToTab={vi.fn()} />)
     open()
     await act(async () =>
-      fireEvent.click(screen.getByRole('button', { name: 'copy resume for ticket-strate-67' })),
+      fireEvent.click(screen.getByRole('button', { name: 'Copy resume for ticket-strate-67' })),
     )
     expect(writeText).toHaveBeenCalledWith('claude --resume s-3')
   })
