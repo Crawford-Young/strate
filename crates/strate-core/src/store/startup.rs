@@ -109,7 +109,7 @@ impl From<io::Error> for Failed {
 pub fn open<T>(
     db: &Path,
     start: impl FnMut() -> io::Result<T>,
-) -> std::result::Result<Opened<T>, Failed> {
+) -> std::result::Result<Opened<T>, Box<Failed>> {
     let db = &real_path(db);
     open_with(db, lock_file(db), start, |from, to| fs::rename(from, to))
 }
@@ -130,7 +130,7 @@ fn open_with<T>(
     lock: io::Result<File>,
     mut start: impl FnMut() -> io::Result<T>,
     rename: impl Fn(&Path, &Path) -> io::Result<()>,
-) -> std::result::Result<Opened<T>, Failed> {
+) -> std::result::Result<Opened<T>, Box<Failed>> {
     let mut attempt = || {
         leftovers_have_their_database(db)?;
         first_reads(db).map_err(io::Error::other)?;
@@ -140,9 +140,9 @@ fn open_with<T>(
     let lock = match lock.map(|lock| (claim(&lock), lock)) {
         Ok((Ok(()), lock)) => Ok(lock),
         Ok((Err(TryLockError::WouldBlock), _)) => {
-            return Err(Failed::from(io::Error::other(
+            return Err(Box::new(Failed::from(io::Error::other(
                 "another copy of strate is still opening the database; close that copy",
-            )));
+            ))));
         }
         Ok((Err(TryLockError::Error(e)), _)) | Err(e) => Err(e),
     };
@@ -509,18 +509,18 @@ impl Earlier {
         }
     }
 
-    fn failed(self, db: &Path, error: io::Error) -> Failed {
+    fn failed(self, db: &Path, error: io::Error) -> Box<Failed> {
         let (receipt, set_aside, unfinished) = self.told(db);
-        Failed {
+        Box::new(Failed {
             error,
             set_aside,
             unfinished,
             receipt,
-        }
+        })
     }
 
     /// Damaged, and still where it was.
-    fn left(self, db: &Path, reason: &str, why: &str) -> Failed {
+    fn left(self, db: &Path, reason: &str, why: &str) -> Box<Failed> {
         let place = match &self {
             Self::Half(note) => format!(
                 "only part of it was moved, to {}",
@@ -826,7 +826,7 @@ mod tests {
             self.0.join("strate.db")
         }
 
-        fn open(&self) -> std::result::Result<Opened<Store>, Failed> {
+        fn open(&self) -> std::result::Result<Opened<Store>, Box<Failed>> {
             open(&self.db(), || start(&self.db()))
         }
 

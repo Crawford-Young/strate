@@ -67,7 +67,7 @@ fn with(db: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Opens as the app does, with the engine's own error shape.
-fn open(db: &Path) -> Result<Opened<Store>, Failed> {
+fn open(db: &Path) -> Result<Opened<Store>, Box<Failed>> {
     startup::open(db, || Store::open(db).map_err(io::Error::other))
 }
 
@@ -144,7 +144,7 @@ fn assert_set_aside(scratch: &Scratch, original: &[u8]) -> PathBuf {
 
 /// Startup fails, and `db` is what it was, where it was.
 #[track_caller]
-fn assert_left_alone(scratch: &Scratch, original: &[u8]) -> Failed {
+fn assert_left_alone(scratch: &Scratch, original: &[u8]) -> Box<Failed> {
     let failed = open(&scratch.db()).err().expect("no store");
     assert_eq!(failed.set_aside, None);
     assert_eq!(scratch.set_aside(), Vec::<String>::new());
