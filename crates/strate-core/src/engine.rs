@@ -3008,16 +3008,83 @@ mod tests {
     }
 
     /// One session's failed cost update is said, and ends by itself: no
-    /// batch wakes the loop for its retry (#273).
+    /// batch wakes the loop for its retry (#273), whether it failed alone
+    /// or took the roll-up with it.
     #[test]
     fn a_sessions_failed_cost_update_is_said_until_its_retry_is_good() {
-        with_live_s1("costs-said", fail_s1_rollups, |progress, root| {
-            until(progress, "behind", |h| {
-                h.costs_behind.as_ref().is_some_and(|c| c.sessions == 1)
+        for (name, raise) in [("costs-alone", "ABORT"), ("costs-all", "ROLLBACK")] {
+            let fail = |root: &Path| fail_s1_rollups_with(root, raise);
+            with_live_s1(name, fail, |progress, root| {
+                until(progress, "behind", |h| {
+                    h.costs_behind.as_ref().is_some_and(|c| c.sessions == 1)
+                });
+                heal_s1_rollups(root);
+                until(progress, "caught up", |h| *h == Health::default());
             });
-            heal_s1_rollups(root);
-            until(progress, "caught up", |h| *h == Health::default());
-        });
+        }
+    }
+
+    /// A write refused for what is in it is not tried again, and holds up
+    /// none behind it.
+    #[test]
+    fn a_write_that_fails_on_its_own_is_dropped() {
+        let mut ingest = ingest("own-fault", None);
+        let root = ingest.root.clone();
+        let db = || rusqlite::Connection::open(root.join("strate.db")).expect("db");
+        db().execute_batch(
+            "CREATE TRIGGER fail_registry BEFORE INSERT ON registry
+             BEGIN SELECT RAISE(ABORT, 'lorem'); END;",
+        )
+        .expect("trigger");
+        ingest.registry(&[appeared()]);
+        assert!(ingest.owed.is_empty() && ingest.again.is_none());
+
+        ingest.store.pragma("query_only", 1);
+        ingest.registry(&[appeared()]);
+        ingest.hook(&asks("Lorem", TEN));
+        assert_eq!(ingest.owed.len(), 2);
+        ingest.store.pragma("query_only", 0);
+        ingest.try_again(Instant::now());
+        assert!(ingest.owed.is_empty() && ingest.again.is_none());
+        assert_eq!(waits(&root), [Some("Lorem".into())]);
+        assert_eq!(ingest.writes[&Part::Registry].cause, Cause::Other);
+
+        db().execute_batch("DROP TRIGGER fail_registry")
+            .expect("heal");
+        ingest.registry(&[appeared()]);
+        assert!(ingest.writes.is_empty(), "until the next good one");
+    }
+
+    /// The time a batch is refused with every other write is not its own
+    /// failing: it is given up only for what comes after.
+    #[test]
+    fn a_batch_is_not_given_up_for_the_time_the_store_took_no_write() {
+        let mut ingest = ingest("not-its-own", None);
+        let root = ingest.root.clone();
+        ingest.store.pragma("query_only", 1);
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+        let blocked = Instant::now() + INSERT_GIVE_UP * 2;
+        ingest.retry_insert(blocked, false);
+        ingest.store.pragma("query_only", 0);
+        fail_inserts_of(&root, "s1-u0");
+        ingest.retry_insert(blocked + INSERT_RETRY_MAX, false);
+        assert!(ingest.unstored.is_some(), "30 s of its own");
+        ingest.retry_insert(blocked + INSERT_GIVE_UP, false);
+        assert!(ingest.unstored.is_none(), "then it is");
+    }
+
+    #[test]
+    fn the_wait_for_owed_writes_doubles_up_to_its_cap() {
+        let mut ingest = ingest("again-cap", None);
+        ingest.store.pragma("query_only", 1);
+        ingest.registry(&[appeared()]);
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            let again = ingest.again.as_ref().expect("owed");
+            waits.push(again.after.as_secs());
+            ingest.try_again(again.at);
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30]);
     }
 
     /// A roll-up that failed as a whole is retried without a batch too.
