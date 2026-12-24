@@ -20,7 +20,7 @@ bun install
 bun run tauri dev       # run the app (Vite dev server on strict port 1420)
 ```
 
-Gates (CI runs the same on `windows-latest`):
+Gates (CI runs the same on `windows-latest`; a Linux job also runs `cargo audit`, which fails on a vulnerable crate in `Cargo.lock` and only warns on unmaintained, unsound or yanked ones):
 
 ```sh
 bun run typecheck
