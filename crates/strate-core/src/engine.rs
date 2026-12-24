@@ -11,7 +11,7 @@
 //! the thread, which also does what an upgrade or an exit mid catch-up left
 //! the store owing (#228).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -333,6 +333,7 @@ impl Engine {
             waiters: Vec::new(),
             registry_error: None,
             owed: VecDeque::new(),
+            blocked: None,
             again: None,
             writes: BTreeMap::new(),
             listed: false,
@@ -392,27 +393,23 @@ impl Engine {
     }
 }
 
-/// The log line, if any, for one registry poll's events. A failed poll used
-/// to be dropped unlogged, which hid why live sessions went missing
+/// The log line, if any, for one registry event. A failed poll used to be
+/// dropped unlogged, which hid why live sessions went missing
 /// (edge-deck#16). `last` remembers the error already logged, so a failure
-/// that persists logs once, and the next poll that reports anything other
-/// than an error (a quiet poll sends no events) logs the recovery once.
-fn registry_error_line(last: &mut Option<String>, events: &[RegistryEvent]) -> Option<String> {
-    let error = events.iter().find_map(|e| match e {
-        RegistryEvent::Error { message, .. } => Some(message),
-        _ => None,
-    });
-    match (error, last.as_ref()) {
-        (Some(message), Some(seen)) if message == seen => None,
-        (Some(message), _) => {
+/// that persists logs once, and the next event of a good poll logs the
+/// recovery once.
+fn registry_error_line(last: &mut Option<String>, event: &RegistryEvent) -> Option<String> {
+    match (event, last.as_ref()) {
+        (RegistryEvent::Error { message, .. }, Some(seen)) if message == seen => None,
+        (RegistryEvent::Error { message, .. }, _) => {
             *last = Some(message.clone());
             Some(format!("strate: registry poll failed: {message}"))
         }
-        (None, Some(_)) if !events.is_empty() => {
+        (_, Some(_)) => {
             *last = None;
             Some("strate: registry poll recovered".to_string())
         }
-        (None, _) => None,
+        (_, None) => None,
     }
 }
 
@@ -660,11 +657,12 @@ impl Discovery {
     }
 }
 
-/// A batch whose insert failed, kept to try again: the tailer has moved
-/// past it, so it is not delivered again in this run (#192).
+/// A batch not stored yet, as its insert failed or older writes are owed:
+/// the tailer has moved past it, so it is not delivered again in this run
+/// (#192).
 struct Unstored {
     batch: Batch,
-    /// When its insert first failed.
+    /// Since when its insert fails with the store taking other writes.
     since: Instant,
     /// The wait after its last failure.
     after: Duration,
@@ -729,9 +727,10 @@ struct Ingest<F> {
     settling: Settling,
     /// [`SETTLE_SLICE`]; shorter in tests.
     slice: Duration,
-    /// The batch whose insert failed, if any. While it is kept the loop
-    /// takes no batch from the tailer, which waits, so it costs one batch of
-    /// memory and every file's batches are stored in order.
+    /// The batch to try again, if any. While it is kept the loop takes no
+    /// batch from the tailer, which waits, so it costs one batch of memory
+    /// and every file's batches are stored in order. It is stored after all
+    /// that is `owed`.
     unstored: Option<Unstored>,
     discovery: Discovery,
     /// Feeds the GitHub fetch thread; `None` with GitHub off or after the
@@ -747,11 +746,15 @@ struct Ingest<F> {
     /// The last registry poll error logged, so a failure that persists logs
     /// once, and the poll that recovers logs once (edge-deck#16).
     registry_error: Option<String>,
-    /// The writes the store refused, in order; a later one waits behind them.
+    /// The writes the store refused, in order; a later one waits behind them,
+    /// and so does a batch: a record that answers a refused request must not
+    /// be stored before it, or the request would stand for good.
     owed: VecDeque<Write>,
+    /// Why the store refused the first of `owed`; `None` with none owed.
+    blocked: Option<WriteError>,
     /// Set while a write is owed or the last roll-up failed.
     again: Option<Again>,
-    /// What could not be stored ([`Health::writes`]).
+    /// What could not be stored, without what is owed ([`Self::publish`]).
     writes: BTreeMap<Part, WriteError>,
     /// This run stored a listing.
     listed: bool,
@@ -779,16 +782,12 @@ impl<F: FnMut()> Ingest<F> {
                 .notify
                 .held
                 .map(|since| (since + self.hold_cap).saturating_duration_since(now));
-            let retry = self
-                .unstored
-                .as_ref()
-                .map(|u| u.at.saturating_duration_since(now));
             let settling = self.settling == Settling::Running;
             let wait = [
                 self.notify.wait(now),
                 self.discovery.wait(now),
                 cap,
-                retry,
+                self.insert_wait(now),
                 self.again_wait(now),
                 settling.then_some(Duration::ZERO),
             ]
@@ -851,12 +850,7 @@ impl<F: FnMut()> Ingest<F> {
                 .bytes_read
                 .store(sources.tailer.bytes_read(), Ordering::Relaxed);
             let now = Instant::now();
-            if self.unstored.as_ref().is_some_and(|u| now >= u.at) {
-                self.retry_insert(now, !batches.is_empty());
-            }
-            if self.again_wait(now) == Some(Duration::ZERO) {
-                self.try_again(now);
-            }
+            self.retry(now, !batches.is_empty());
             if settling {
                 self.settle();
             }
@@ -882,8 +876,9 @@ impl<F: FnMut()> Ingest<F> {
     /// commits before its rollup runs, in a transaction of its own: the
     /// tailer has moved past it, so a rollup that fails, even one that ends
     /// its transaction, must not take the batch with it (#185). A batch
-    /// whose insert fails is kept and tried again ([`Self::retry_insert`],
-    /// #192); a hold it leaves still ends at the cap.
+    /// whose insert fails, or that finds writes still owed, is kept and
+    /// tried again ([`Self::retry`], #192); a hold it leaves still ends at
+    /// the cap.
     fn batch(&mut self, batch: &Batch, more: bool) {
         if batch.events.contains(&TailEvent::CaughtUp) {
             self.settle();
@@ -892,22 +887,31 @@ impl<F: FnMut()> Ingest<F> {
         if self.progress.live.load(Ordering::Acquire) {
             self.discovery.saw(&batch.path);
         }
+        if !self.drain() {
+            self.keep(batch);
+            return;
+        }
         if let Err(e) = self.store.ingest_deferred(batch) {
             eprintln!(
                 "strate: ingest of {} failed, retrying: {e}",
                 batch.path.display()
             );
             self.refused(Part::Transcripts, &e);
-            let now = Instant::now();
-            self.unstored = Some(Unstored {
-                batch: batch.clone(),
-                since: now,
-                after: INSERT_RETRY,
-                at: now + INSERT_RETRY,
-            });
+            self.keep(batch);
             return;
         }
         self.stored(more);
+    }
+
+    /// Keeps `batch` for [`Self::retry`].
+    fn keep(&mut self, batch: &Batch) {
+        let now = Instant::now();
+        self.unstored = Some(Unstored {
+            batch: batch.clone(),
+            since: now,
+            after: INSERT_RETRY,
+            at: now + INSERT_RETRY,
+        });
     }
 
     /// Does one slice of what the store owes: the re-read of an older
@@ -941,6 +945,24 @@ impl<F: FnMut()> Ingest<F> {
         self.settling == Settling::Idle
     }
 
+    /// Tries what is due at `now` again: the owed writes, then the batch
+    /// behind them.
+    fn retry(&mut self, now: Instant, more: bool) {
+        if self.again_wait(now) == Some(Duration::ZERO) {
+            self.try_again(now);
+        }
+        if self.insert_wait(now) == Some(Duration::ZERO) {
+            self.retry_insert(now, more);
+        }
+    }
+
+    /// How long until the kept batch is due; `None` with none, or while it
+    /// waits for the owed writes ([`Self::try_again`] makes it due).
+    fn insert_wait(&self, now: Instant) -> Option<Duration> {
+        let unstored = self.unstored.as_ref().filter(|_| self.owed.is_empty());
+        unstored.map(|u| u.at.saturating_duration_since(now))
+    }
+
     /// Tries the kept batch's insert again at `now`. A failure backs it off
     /// again, doubling the wait up to [`INSERT_RETRY_MAX`], unless it has
     /// failed for [`INSERT_GIVE_UP`]: then it is dropped, as every failed
@@ -956,9 +978,6 @@ impl<F: FnMut()> Ingest<F> {
         match self.store.ingest_deferred(&unstored.batch) {
             Ok(()) => {
                 eprintln!("strate: ingest of {path} recovered");
-                if let Some(again) = &mut self.again {
-                    again.at = now;
-                }
                 self.stored(more);
             }
             Err(e) if !Cause::of(&e).blocks() && now >= unstored.since + INSERT_GIVE_UP => {
@@ -1072,27 +1091,34 @@ impl<F: FnMut()> Ingest<F> {
         at.map(|at| at.saturating_duration_since(now))
     }
 
-    /// Stores what is owed, in order, then rolls up what is stale. What is
-    /// still refused waits twice as long.
-    fn try_again(&mut self, now: Instant) {
-        let before = self.again.take();
+    /// Stores what is owed, in order, up to the first the store refuses,
+    /// which stays first; whether none is left.
+    fn drain(&mut self) -> bool {
         while let Some(write) = self.owed.pop_front() {
             if let Some(refused) = self.store_now(write) {
                 self.owed.push_front(refused);
-                break;
+                return false;
             }
         }
-        if self.owed.is_empty() {
+        self.blocked = None;
+        true
+    }
+
+    /// Stores what is owed, then rolls up what is stale and makes the batch
+    /// that waited due. What is still refused waits twice as long.
+    fn try_again(&mut self, now: Instant) {
+        let before = self.again.take();
+        let waited = !self.owed.is_empty();
+        if self.drain() {
             self.roll_up();
-        }
-        if self.owed.is_empty() && !self.writes.contains_key(&Part::Costs) {
-            self.again = None;
-            if let Some(unstored) = &mut self.unstored
-                && before.is_some()
-            {
-                unstored.at = unstored.at.min(now);
+            if let Some(unstored) = self.unstored.as_mut().filter(|_| waited) {
+                unstored.at = now;
+                unstored.since = now; // It waited for the store, not for itself.
             }
-            return;
+            if !self.writes.contains_key(&Part::Costs) {
+                self.again = None;
+                return;
+            }
         }
         let after = before.map_or(INSERT_RETRY, |b| (b.after * 2).min(INSERT_RETRY_MAX));
         self.again = Some(Again {
@@ -1143,23 +1169,34 @@ impl<F: FnMut()> Ingest<F> {
                 None
             }
             Err(e) => {
-                let first = !self.writes.contains_key(&part);
-                self.refused(part, &e);
-                let blocked = Cause::of(&e).blocks();
-                if first || !blocked {
+                let blocks = Cause::of(&e).blocks();
+                if !blocks || self.blocked.is_none() {
                     eprintln!("strate: storing {part:?} failed: {e}");
                 }
-                blocked.then_some(write)
+                if blocks {
+                    self.blocked = Some((&e).into());
+                    return Some(write);
+                }
+                self.refused(part, &e);
+                None
             }
         }
     }
 
-    /// Tells the host what stands, signalling a change to it.
+    /// Tells the host what stands, signalling a change to it. What waits
+    /// behind a refused write waits for that one's cause.
     fn publish(&mut self) {
+        let mut writes = self.writes.clone();
+        if let Some(why) = &self.blocked {
+            let waiting: BTreeSet<_> = self.owed.iter().map(Write::part).collect();
+            let batch = self.unstored.as_ref().map(|_| Part::Transcripts);
+            let waiting = waiting.into_iter().chain(batch);
+            writes.extend(waiting.map(|part| (part, why.clone())));
+        }
         let health = Health {
             registry_error: self.registry_error.clone(),
             listed: self.listed,
-            writes: self.writes.clone(),
+            writes,
             costs_behind: self.store.costs_behind(),
         };
         let mut told = self
@@ -1174,8 +1211,10 @@ impl<F: FnMut()> Ingest<F> {
     }
 
     fn registry(&mut self, events: &[RegistryEvent]) {
-        if let Some(line) = registry_error_line(&mut self.registry_error, events) {
-            eprintln!("{line}");
+        for event in events {
+            if let Some(line) = registry_error_line(&mut self.registry_error, event) {
+                eprintln!("{line}");
+            }
         }
         self.keep_listed(events);
         let changes = events
@@ -1357,23 +1396,21 @@ mod tests {
     fn a_failed_registry_poll_logs_once_until_it_recovers() {
         let mut last = None;
         assert_eq!(
-            registry_error_line(&mut last, &[registry_error("exit 1")]).as_deref(),
+            registry_error_line(&mut last, &registry_error("exit 1")).as_deref(),
             Some("strate: registry poll failed: exit 1")
         );
         // The same failure again stays quiet.
         assert_eq!(
-            registry_error_line(&mut last, &[registry_error("exit 1")]),
+            registry_error_line(&mut last, &registry_error("exit 1")),
             None
         );
         // A different failure is news.
         assert_eq!(
-            registry_error_line(&mut last, &[registry_error("bad json")]).as_deref(),
+            registry_error_line(&mut last, &registry_error("bad json")).as_deref(),
             Some("strate: registry poll failed: bad json")
         );
-        // A quiet poll says nothing either way.
-        assert_eq!(registry_error_line(&mut last, &[]), None);
-        // A poll with real events after a failure logs the recovery once.
-        let back = [RegistryEvent::Baseline { keys: Vec::new() }];
+        // The end of a good poll after a failure logs the recovery once.
+        let back = RegistryEvent::Polled { vouched_ms: None };
         assert_eq!(
             registry_error_line(&mut last, &back).as_deref(),
             Some("strate: registry poll recovered")
@@ -1381,6 +1418,7 @@ mod tests {
         assert_eq!(registry_error_line(&mut last, &back), None);
     }
     use super::*;
+    use crate::hooks::HookEvent;
     use std::sync::atomic::AtomicBool;
 
     #[test]
@@ -1508,6 +1546,7 @@ mod tests {
             waiters: Vec::new(),
             registry_error: None,
             owed: VecDeque::new(),
+            blocked: None,
             again: None,
             writes: BTreeMap::new(),
             listed: false,
@@ -2635,6 +2674,133 @@ mod tests {
             discovery.wait(t0 + Duration::from_millis(500)),
             Some(Duration::from_millis(1500))
         );
+    }
+
+    /// 2026-10-03T10:00:00Z in unix ms, when [`s1_batch`]'s records start.
+    const TEN: i64 = 1_791_021_600_000;
+
+    /// s1 asking for permission to use `tool`, at `received_ms`.
+    fn asks(tool: &str, received_ms: i64) -> Hook {
+        Hook {
+            received_ms,
+            event: HookEvent::PermissionRequest {
+                session_id: "s1".into(),
+                agent_id: None,
+                tool_name: Some(tool.into()),
+            },
+        }
+    }
+
+    /// The tool each open wait names.
+    fn waits(root: &Path) -> Vec<Option<String>> {
+        let db = Store::open_reader(root.join("strate.db")).expect("reader");
+        let waits = crate::store::views::needs_you(&db).expect("waits");
+        waits.into_iter().map(|w| w.waiting_for).collect()
+    }
+
+    fn failing(ingest: &mut Ingest<impl FnMut()>) -> bool {
+        ingest.publish();
+        ingest.progress.health().registry_error.is_some()
+    }
+
+    /// Polls that came while the store was busy are read together: the last
+    /// one says how the registry is (#273).
+    #[test]
+    fn the_last_of_several_polls_says_whether_the_registry_is_read() {
+        let mut ingest = ingest("last-poll", None);
+        let good = || RegistryEvent::Polled { vouched_ms: None };
+        let bad = || registry_error("exit 1");
+        ingest.registry(&[bad(), bad(), good()]);
+        assert!(!failing(&mut ingest), "good at last");
+        ingest.registry(&[good(), bad(), bad()]);
+        assert!(failing(&mut ingest), "bad at last");
+        ingest.registry(&[good()]);
+        assert!(!failing(&mut ingest), "good again");
+    }
+
+    /// A request the store refused is stored before the record that answers
+    /// it, so it does not stand as a wait for good (#273).
+    #[test]
+    fn a_refused_request_is_stored_before_the_batch_that_answers_it() {
+        let mut ingest = ingest("order-batch", None);
+        let root = ingest.root.clone();
+        ingest.batch(&caught_up(&root), false);
+        ingest.store.pragma("query_only", 1);
+        ingest.hook(&asks("Lorem", TEN - 1_000));
+        ingest.store.pragma("query_only", 0);
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+        assert_eq!(s1_uuids(&root.join("strate.db")), ["s1-u0"], "at once");
+        ingest.retry(Instant::now() + INSERT_RETRY_MAX, false);
+        assert_eq!(waits(&root), []);
+        assert!(ingest.owed.is_empty() && ingest.again.is_none());
+    }
+
+    /// A batch that comes while writes are owed waits behind them, and is
+    /// stored with them at the first good try, after them.
+    #[test]
+    fn a_batch_waits_behind_the_writes_owed() {
+        let mut ingest = ingest("order-retry", None);
+        let root = ingest.root.clone();
+        let db = root.join("strate.db");
+        ingest.batch(&caught_up(&root), false);
+        ingest.store.pragma("query_only", 1);
+        ingest.hook(&asks("Lorem", TEN - 1_000));
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+        assert!(ingest.unstored.is_some() && ingest.owed.len() == 1);
+        // Long enough to give up on a batch that fails on its own.
+        let later = Instant::now() + INSERT_GIVE_UP * 2;
+        ingest.retry(later, false);
+        assert!(ingest.unstored.is_some() && ingest.owed.len() == 1);
+
+        ingest.store.pragma("query_only", 0);
+        fail_inserts_of(&root, "s1-u0");
+        ingest.retry(later + INSERT_RETRY_MAX, false);
+        assert!(ingest.owed.is_empty(), "the request is stored");
+        assert_eq!(waits(&root), [Some("Lorem".into())]);
+        assert!(
+            ingest.unstored.is_some(),
+            "its own failing counts from here"
+        );
+        heal_inserts(&root);
+        ingest.retry(later + INSERT_RETRY_MAX * 2, false);
+        assert_eq!(s1_uuids(&db), ["s1-u0"]);
+        assert_eq!(waits(&root), []);
+    }
+
+    /// A store that takes only some of what is owed stores up to the first
+    /// it refuses; that and all after it keep their order.
+    #[test]
+    fn a_partly_refused_try_keeps_the_rest_in_order() {
+        let mut ingest = ingest("order-partly", None);
+        let root = ingest.root.clone();
+        let db = root.join("strate.db");
+        ingest.batch(&caught_up(&root), false);
+        ingest.store.pragma("query_only", 1);
+        ingest.registry(&[appeared()]);
+        ingest.hook(&asks(&"Lorem ".repeat(200_000), TEN - 3_000));
+        ingest.write(Write::Links(Graph::default()));
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+
+        ingest.store.pragma("query_only", 0);
+        let pages: i64 = Store::open_reader(&db)
+            .and_then(|db| db.query_row("PRAGMA page_count", [], |r| r.get(0)))
+            .expect("pages");
+        ingest.store.pragma("max_page_count", pages + 20);
+        let now = Instant::now() + INSERT_RETRY_MAX;
+        ingest.retry(now, false);
+        ingest.publish();
+        let health = ingest.progress.health();
+        assert!(health.listed, "the poll before it is stored");
+        assert_eq!(health.writes[&Part::Hooks].cause, Cause::Full);
+        let owed: Vec<_> = ingest.owed.iter().map(Write::part).collect();
+        assert_eq!(owed, [Part::Hooks, Part::Links]);
+        assert!(s1_uuids(&db).is_empty(), "the batch waits");
+
+        ingest.store.pragma("max_page_count", pages + 10_000);
+        ingest.retry(now + INSERT_RETRY_MAX, false);
+        assert!(ingest.owed.is_empty());
+        assert_eq!(s1_uuids(&db), ["s1-u0"]);
+        assert_eq!(waits(&root), []);
     }
 
     /// Runs the real loop over one stored session and hands `check` its
