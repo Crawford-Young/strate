@@ -72,19 +72,23 @@ fn write(error: &WriteError, db: Option<&Path>) -> Notice {
         Cause::Io => "Check the disk and the folder's permissions.",
         Cause::Other => "If this stays, start strate again.",
     };
-    let title = if error.cause.blocks() {
-        "strate can't write its database, so what you see is out of date."
+    // Only what the whole store refuses is kept and tried again.
+    let (title, trying) = if error.cause.blocks() {
+        (
+            "strate can't write its database, so what you see is out of date.",
+            " strate keeps trying.",
+        )
     } else {
-        "strate couldn't store some changes, so part of what you see may be out of date."
+        (
+            "strate couldn't store some changes, so part of what you see may be out of date.",
+            "",
+        )
     };
     Notice {
         id: "write",
         title: title.into(),
         place: db.map(|db| format!("The database: {}", db.display())),
-        detail: format!(
-            "{remedy} strate keeps trying. SQLite says: {}.",
-            short(&error.message)
-        ),
+        detail: format!("{remedy}{trying} SQLite says: {}.", short(&error.message)),
     }
 }
 
@@ -212,12 +216,14 @@ mod tests {
             assert!(notice.title.contains("out of date"), "{notice:?}");
             assert!(notice.detail.contains(words), "{notice:?}");
             assert!(notice.detail.contains("lorem ipsum"), "{notice:?}");
+            assert!(notice.detail.contains("keeps trying"), "{notice:?}");
             assert!(notice.place.as_deref().is_some_and(|p| p.ends_with(DB)));
         }
         let one = only(&writes(&[(Part::Hooks, Cause::Other, "lorem ipsum")]));
         assert_eq!(one.id, "write");
         assert!(!one.title.contains("can't write"), "the rest is: {one:?}");
         assert!(one.detail.contains("lorem ipsum"));
+        assert!(!one.detail.contains("trying"), "it is dropped: {one:?}");
     }
 
     #[test]
