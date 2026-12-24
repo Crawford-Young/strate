@@ -3167,6 +3167,13 @@ mod tests {
         ingest.store.pragma("query_only", 0);
         assert!(!ingest.settle(), "s2 and s3 are left");
         assert!(ingest.writes.is_empty(), "a slice is stored");
+        assert!(!ingest.settle(), "s3 is left");
+        ingest.store.pragma("query_only", 1);
+        assert!(!ingest.settle());
+        assert!(ingest.writes.contains_key(&Part::Costs));
+        ingest.store.pragma("query_only", 0);
+        assert!(ingest.settle(), "none is left");
+        assert!(ingest.writes.is_empty(), "the last slice is stored");
     }
 
     /// Settling goes through every stale session, so a failing one's own
