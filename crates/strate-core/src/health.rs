@@ -43,8 +43,8 @@ pub enum Listing {
     /// No listing is stored in this run yet (or the registry is off).
     Waiting,
     Read,
-    /// The last polls failed, or what one listed could not be stored: they
-    /// are what an earlier one listed, or none.
+    /// The last polls failed, or what one listed could not be stored: the
+    /// sessions stored may be out of date, incomplete or none.
     Failing,
 }
 
