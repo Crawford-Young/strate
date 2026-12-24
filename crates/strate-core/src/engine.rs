@@ -1079,7 +1079,8 @@ impl<F: FnMut()> Ingest<F> {
         }
     }
 
-    /// `part` could not be stored, until its next good write.
+    /// `part` could not be stored, until its next good write; a change to
+    /// the registry until a restart, whose first poll lists all again.
     fn refused(&mut self, part: Part, e: &rusqlite::Error) {
         self.writes.insert(part, e.into());
     }
@@ -1168,7 +1169,13 @@ impl<F: FnMut()> Ingest<F> {
     /// wrong until a restart.
     fn drop_owed(&mut self) {
         let hook = self.owed.iter().position(|w| w.part() == Part::Hooks);
-        self.owed.remove(hook.unwrap_or(0));
+        let lost = self.owed.remove(hook.unwrap_or(0));
+        if let (Some(Write::Registry(_)), Some(why)) = (lost, &self.blocked) {
+            let cause = Cause::Other; // Not tried again.
+            let message = why.message.clone();
+            self.writes
+                .insert(Part::Registry, WriteError { cause, message });
+        }
         if !std::mem::replace(&mut self.overflowed, true) {
             eprintln!("strate: over {OWED_MAX} writes wait for the store, dropping the oldest");
         }
@@ -1191,7 +1198,10 @@ impl<F: FnMut()> Ingest<F> {
         match stored {
             Ok(()) => {
                 self.listed |= part == Part::Registry;
-                self.writes.remove(&part);
+                // The poll sends a change once: a lost one stands till a restart.
+                if part != Part::Registry {
+                    self.writes.remove(&part);
+                }
                 self.notify.mark();
                 None
             }
@@ -2900,7 +2910,11 @@ mod tests {
         ingest.store.pragma("query_only", 0);
         ingest.try_again(Instant::now());
         ingest.publish();
-        assert!(ingest.progress.health().writes.is_empty());
+        let writes = ingest.progress.health().writes;
+        assert!(
+            writes.values().all(|e| !e.cause.blocks()),
+            "none waits: {writes:?}"
+        );
         assert!(!ingest.overflowed, "the next outage says so again");
     }
 
@@ -3051,8 +3065,45 @@ mod tests {
 
         db().execute_batch("DROP TRIGGER fail_registry")
             .expect("heal");
-        ingest.registry(&[appeared()]);
-        assert!(ingest.writes.is_empty(), "until the next good one");
+        ingest.refused(Part::Hooks, &rusqlite::Error::InvalidQuery);
+        ingest.hook(&asks("Lorem", TEN));
+        assert!(
+            !ingest.writes.contains_key(&Part::Hooks),
+            "until the next good one"
+        );
+    }
+
+    /// The poll sends a change once, so one that is lost leaves the sessions
+    /// wrong whatever is stored after it: it is said until strate restarts.
+    #[test]
+    fn a_lost_registry_change_stays_said() {
+        let good = || RegistryEvent::Polled { vouched_ms: None };
+        let lost = |ingest: &mut Ingest<_>| {
+            ingest.publish();
+            let health = ingest.progress.health();
+            assert_eq!(health.listing(), Listing::Failing);
+            assert_eq!(health.writes[&Part::Registry].cause, Cause::Other);
+        };
+        let mut own = ingest("lost-own", None);
+        let db = rusqlite::Connection::open(own.root.join("strate.db")).expect("db");
+        db.execute_batch(
+            "CREATE TRIGGER fail_registry BEFORE INSERT ON registry
+             BEGIN SELECT RAISE(ABORT, 'lorem'); END;",
+        )
+        .expect("trigger");
+        own.registry(&[appeared(), good()]);
+        own.registry(&[good()]);
+        lost(&mut own);
+
+        let mut full = ingest("lost-full", None);
+        full.store.pragma("query_only", 1);
+        for _ in 0..=OWED_MAX {
+            full.registry(&[good()]);
+        }
+        full.store.pragma("query_only", 0);
+        full.try_again(Instant::now());
+        assert!(full.owed.is_empty());
+        lost(&mut full);
     }
 
     /// The time a batch is refused with every other write is not its own
