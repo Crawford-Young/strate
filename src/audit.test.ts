@@ -153,6 +153,51 @@ describe('the daily chart', () => {
     const [api, web] = chart.series.map((s) => s.key)
     expect(chart.data).toEqual([{ day: '2026-10-07', [api as string]: 3, [web as string]: 1 }])
   })
+
+  // Six rows have a colour each. `usd` is each repo's $ on the 5th; its hours run the other way.
+  const many = (usd: number[]) =>
+    audit(
+      usd.map((n, i) => {
+        const day = slice('2026-10-05', n, (10 - n) * HOUR)
+        return node('repo', `acme/r${i}`, { costUsd: n, agentMs: day.agentMs, byDay: [day] })
+      }),
+    )
+
+  it('names every row while each has its own colour', () => {
+    const chart = dailyChart(many([1, 2, 3, 4, 5, 6]), 'usd', '2026-10-05', '2026-10-05')
+    expect(chart.series.map((s) => s.label)).toEqual([0, 1, 2, 3, 4, 5].map((i) => `acme/r${i}`))
+  })
+
+  it('past that names the five largest, in tree order, and adds up the rest', () => {
+    const tree = many([1, 9, 3, 8, 2, 7, 6])
+    const chart = dailyChart(tree, 'usd', '2026-10-05', '2026-10-06')
+    expect(chart.series.map((s) => s.label)).toEqual([
+      'acme/r1',
+      'acme/r2',
+      'acme/r3',
+      'acme/r5',
+      'acme/r6',
+      '2 more',
+    ])
+    expect(new Set(chart.series.map((s) => s.key)).size).toBe(6)
+    const rest = chart.series[5]?.key as string
+    expect(chart.data[0]?.[rest]).toBe(3)
+    // A day on which none of the rest worked stays empty.
+    expect(chart.data[1]).toEqual({ day: '2026-10-06' })
+  })
+
+  it('picks the largest on the measure shown', () => {
+    const chart = dailyChart(many([1, 9, 3, 8, 2, 7, 6]), 'hours', '2026-10-05', '2026-10-05')
+    expect(chart.series.map((s) => s.label)).toEqual([
+      'acme/r0',
+      'acme/r2',
+      'acme/r4',
+      'acme/r5',
+      'acme/r6',
+      '2 more',
+    ])
+    expect(chart.data[0]?.[chart.series[5]?.key as string]).toBe(3)
+  })
 })
 
 describe('repo chips', () => {

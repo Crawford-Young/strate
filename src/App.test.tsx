@@ -8,6 +8,7 @@ import {
   auditRollup,
   liveGraph,
   needsYou,
+  notices,
   onStoreChanged,
   status,
   tabs,
@@ -28,6 +29,7 @@ vi.mock('./api', () => ({
   tabs: vi.fn(),
   liveGraph: vi.fn(),
   needsYou: vi.fn(),
+  notices: vi.fn(() => Promise.resolve([])),
   onStoreChanged: vi.fn(),
   auditRefresh: vi.fn(),
   auditRollup: vi.fn(),
@@ -227,7 +229,22 @@ describe('loading states', () => {
     expect(await screen.findByText('Indexing…')).toBeInTheDocument()
     expect(screen.queryByRole('img', { name: /indexing/i })).not.toBeInTheDocument()
     // The line itself is the one status; its spinner adds no second.
-    expect(screen.getByRole('status')).toHaveTextContent('Indexing…')
+    expect(within(screen.getByRole('main')).getByRole('status')).toHaveTextContent('Indexing…')
+  })
+
+  it('keeps a notice on screen over both views', async () => {
+    const notice = {
+      id: 'hooks',
+      title: 'Hooks are off.',
+      place: null,
+      detail: 'Port 47615 is taken.',
+    }
+    vi.mocked(notices).mockResolvedValueOnce([notice])
+    render(<App />)
+    const title = await screen.findByText('Hooks are off.')
+    fireEvent.click(await screen.findByRole('button', { name: 'Open audit' }))
+    await screen.findByRole('button', { name: /back/i })
+    expect(title).toBeVisible()
   })
 
   it('titles the window strate', async () => {

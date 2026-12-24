@@ -12,18 +12,23 @@ use strate_core::store::views::{
     self, Audit, AuditFilter, LiveGraph, NeedsYou, NodeKind, Performance, SearchResult, Tab,
     TabCost, TimelineDay, TranscriptPage,
 };
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 /// Emitted (no payload, at most four a second) after the store changed.
 pub const STORE_CHANGED: &str = "store-changed";
 
-/// The commands' read-only connection.
-pub struct Reader(Mutex<Connection>);
+/// The commands' read-only connection, `None` when strate did not start.
+pub struct Reader(Mutex<Option<Connection>>);
 
 impl Reader {
     pub fn open(db: &Path) -> rusqlite::Result<Self> {
-        Store::open_reader(db).map(|conn| Self(Mutex::new(conn)))
+        Store::open_reader(db).map(|conn| Self(Mutex::new(Some(conn))))
+    }
+
+    /// Every read is an error: a notice says why strate did not start.
+    pub fn closed() -> Self {
+        Self(Mutex::new(None))
     }
 
     /// Runs `view` on the connection; a SQLite error comes back as its
@@ -33,7 +38,8 @@ impl Reader {
         view: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T, String> {
         let conn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        view(&conn).map_err(|e| e.to_string())
+        let conn = conn.as_ref().ok_or("strate did not start")?;
+        view(conn).map_err(|e| e.to_string())
     }
 }
 
@@ -150,8 +156,11 @@ fn performance(reader: &Reader, filter: &AuditFilter) -> Result<Performance, Str
 /// one more after it, and no GitHub failure is an error here (it is stored
 /// per repo). The wait runs off the UI thread (`async`).
 #[tauri::command(async)]
-pub fn audit_refresh(refresher: State<'_, Refresher>) {
-    refresher.refresh();
+pub fn audit_refresh(app: AppHandle) {
+    // Nothing to ask when strate did not start.
+    if let Some(refresher) = app.try_state::<Refresher>() {
+        refresher.refresh();
+    }
 }
 
 /// The Audit CSV export: asks where to save it in a native save dialog
@@ -192,6 +201,8 @@ mod tests {
 
         let reader = Reader::open(&db).expect("reader");
         assert_eq!(reader.read(views::tabs), Ok(vec![]));
+        let closed = Reader::closed().read(views::tabs);
+        assert_eq!(closed, Err("strate did not start".into()));
         assert_eq!(reader.read(|conn| views::live_graph(conn, 1)), Ok(None));
         assert_eq!(
             reader.read(|conn| views::search(conn, "lorem", 50)),

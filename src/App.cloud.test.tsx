@@ -25,6 +25,7 @@ vi.mock('./api', () => ({
   tabs: vi.fn(),
   liveGraph: vi.fn(),
   needsYou: vi.fn(),
+  notices: vi.fn(() => Promise.resolve([])),
   onStoreChanged: vi.fn(),
   openCloudSession: vi.fn(),
   auditRefresh: vi.fn(),
