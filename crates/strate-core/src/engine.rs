@@ -51,8 +51,13 @@ const HOLD_CAP: Duration = Duration::from_secs(2);
 /// with each failure in a row, up to [`INSERT_RETRY_MAX`] (#192).
 const INSERT_RETRY: Duration = Duration::from_secs(1);
 const INSERT_RETRY_MAX: Duration = Duration::from_secs(30);
-/// The most writes kept while the store takes none; past it the oldest goes.
+/// The most writes kept while the store takes none; past it the oldest hook
+/// goes, else the oldest write.
 const OWED_MAX: usize = 10_000;
+
+/// How many polls of the registry in a row fail before it is said: a single
+/// one is over within a second, and a notice for it would only flash.
+const FAILED_POLLS: u32 = 2;
 
 /// How long a batch's insert may keep failing before the batch is dropped,
 /// so one the store never takes cannot stall ingest for good (#192).
@@ -332,8 +337,10 @@ impl Engine {
             pending: false,
             waiters: Vec::new(),
             registry_error: None,
+            failed_polls: 0,
             owed: VecDeque::new(),
             blocked: None,
+            overflowed: false,
             again: None,
             writes: BTreeMap::new(),
             listed: false,
@@ -703,9 +710,14 @@ impl Write {
         }
     }
 
-    /// Whether a later one of its part holds all it does.
-    fn superseded(&self) -> bool {
-        matches!(self, Self::Cloud(..) | Self::Links(_))
+    /// Whether it holds all that the older `owed` does: a graph or a roster
+    /// is whole, but a failed read of the roster says only that it failed.
+    fn supersedes(&self, owed: &Self) -> bool {
+        match (self, owed) {
+            (Self::Links(_), Self::Links(_)) => true,
+            (Self::Cloud(new, _), Self::Cloud(old, _)) => new.is_ok() || old.is_err(),
+            _ => false,
+        }
     }
 }
 
@@ -746,12 +758,16 @@ struct Ingest<F> {
     /// The last registry poll error logged, so a failure that persists logs
     /// once, and the poll that recovers logs once (edge-deck#16).
     registry_error: Option<String>,
+    /// How many polls in a row failed, the last one included.
+    failed_polls: u32,
     /// The writes the store refused, in order; a later one waits behind them,
     /// and so does a batch: a record that answers a refused request must not
     /// be stored before it, or the request would stand for good.
     owed: VecDeque<Write>,
     /// Why the store refused the first of `owed`; `None` with none owed.
     blocked: Option<WriteError>,
+    /// Some of `owed` were dropped ([`OWED_MAX`]) since it last was empty.
+    overflowed: bool,
     /// Set while a write is owed or the last roll-up failed.
     again: Option<Again>,
     /// What could not be stored, without what is owed ([`Self::publish`]).
@@ -815,6 +831,7 @@ impl<F: FnMut()> Ingest<F> {
                     Err(_) => {
                         registry = never();
                         self.registry_error = Some("strate's poll of it stopped".into());
+                        self.failed_polls = FAILED_POLLS; // No second one comes.
                         if let Some(history) = &self.history {
                             history.registry_answered();
                         }
@@ -1101,6 +1118,7 @@ impl<F: FnMut()> Ingest<F> {
             }
         }
         self.blocked = None;
+        self.overflowed = false;
         true
     }
 
@@ -1137,14 +1155,23 @@ impl<F: FnMut()> Ingest<F> {
         let Some(write) = refused else {
             return;
         };
-        if write.superseded() {
-            self.owed.retain(|owed| owed.part() != write.part());
-        }
-        if self.owed.len() == OWED_MAX {
-            self.owed.pop_front();
-        }
+        self.owed.retain(|owed| !write.supersedes(owed));
         self.owed.push_back(write);
+        if self.owed.len() > OWED_MAX {
+            self.drop_owed();
+        }
         self.wait_again();
+    }
+
+    /// Drops the oldest hook owed, else the oldest write: the registry's
+    /// hold only what changed, so without one the live sessions would be
+    /// wrong until a restart.
+    fn drop_owed(&mut self) {
+        let hook = self.owed.iter().position(|w| w.part() == Part::Hooks);
+        self.owed.remove(hook.unwrap_or(0));
+        if !std::mem::replace(&mut self.overflowed, true) {
+            eprintln!("strate: over {OWED_MAX} writes wait for the store, dropping the oldest");
+        }
     }
 
     /// Stores `write` now; gives it back when the store takes no write. One
@@ -1193,8 +1220,9 @@ impl<F: FnMut()> Ingest<F> {
             let waiting = waiting.into_iter().chain(batch);
             writes.extend(waiting.map(|part| (part, why.clone())));
         }
+        let said = self.failed_polls >= FAILED_POLLS;
         let health = Health {
-            registry_error: self.registry_error.clone(),
+            registry_error: self.registry_error.clone().filter(|_| said),
             listed: self.listed,
             writes,
             costs_behind: self.store.costs_behind(),
@@ -1212,6 +1240,10 @@ impl<F: FnMut()> Ingest<F> {
 
     fn registry(&mut self, events: &[RegistryEvent]) {
         for event in events {
+            self.failed_polls = match event {
+                RegistryEvent::Error { .. } => self.failed_polls.saturating_add(1),
+                _ => 0,
+            };
             if let Some(line) = registry_error_line(&mut self.registry_error, event) {
                 eprintln!("{line}");
             }
@@ -1418,6 +1450,7 @@ mod tests {
         assert_eq!(registry_error_line(&mut last, &back), None);
     }
     use super::*;
+    use crate::health::Listing;
     use crate::hooks::HookEvent;
     use std::sync::atomic::AtomicBool;
 
@@ -1545,8 +1578,10 @@ mod tests {
             pending: false,
             waiters: Vec::new(),
             registry_error: None,
+            failed_polls: 0,
             owed: VecDeque::new(),
             blocked: None,
+            overflowed: false,
             again: None,
             writes: BTreeMap::new(),
             listed: false,
@@ -2801,6 +2836,148 @@ mod tests {
         assert!(ingest.owed.is_empty());
         assert_eq!(s1_uuids(&db), ["s1-u0"]);
         assert_eq!(waits(&root), []);
+    }
+
+    /// The tool each owed write names, in order; `None` for one that is no
+    /// permission request.
+    fn owed_tools(ingest: &Ingest<impl FnMut()>) -> Vec<Option<&str>> {
+        fn tool(write: &Write) -> Option<&str> {
+            match write {
+                Write::Hook(hook) => match &hook.event {
+                    HookEvent::PermissionRequest { tool_name, .. } => tool_name.as_deref(),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        ingest.owed.iter().map(tool).collect()
+    }
+
+    /// Past the most that is kept the oldest hook goes, as a registry write
+    /// holds only what changed: one lost would leave the live sessions wrong
+    /// until a restart.
+    #[test]
+    fn a_full_queue_drops_its_oldest_hook_and_keeps_the_registrys_changes() {
+        let mut ingest = ingest("overflow-hooks", None);
+        ingest.store.pragma("query_only", 1);
+        ingest.registry(&[appeared()]);
+        for n in 1..OWED_MAX {
+            ingest.hook(&asks(&n.to_string(), TEN));
+        }
+        assert!(!ingest.overflowed);
+        ingest.hook(&asks("Lorem", TEN));
+        assert!(ingest.overflowed);
+        ingest.registry(&[appeared()]);
+        let owed = owed_tools(&ingest);
+        assert_eq!(owed.len(), OWED_MAX);
+        assert_eq!(owed[..2], [None, Some("3")], "1 and 2 went");
+        assert_eq!(owed[OWED_MAX - 2..], [Some("Lorem"), None]);
+    }
+
+    /// With no hook to drop the oldest write goes, and one that went is no
+    /// longer said to wait.
+    #[test]
+    fn a_full_queue_without_a_hook_drops_its_oldest_write() {
+        let mut ingest = ingest("overflow-registry", None);
+        ingest.store.pragma("query_only", 1);
+        ingest.hook(&asks("Lorem", TEN));
+        ingest.registry(&[appeared(), registry_error("lorem")]);
+        for _ in 1..OWED_MAX {
+            ingest.registry(&[appeared()]);
+        }
+        let first_events = |ingest: &Ingest<_>| match ingest.owed.front() {
+            Some(Write::Registry(events)) => events.len(),
+            _ => 0,
+        };
+        assert_eq!(first_events(&ingest), 2, "the hook went");
+        ingest.registry(&[appeared()]);
+        assert_eq!(ingest.owed.len(), OWED_MAX);
+        assert_eq!(first_events(&ingest), 1, "then the oldest");
+        ingest.publish();
+        let writes = ingest.progress.health().writes;
+        assert_eq!(writes.into_keys().collect::<Vec<_>>(), [Part::Registry]);
+
+        ingest.store.pragma("query_only", 0);
+        ingest.try_again(Instant::now());
+        ingest.publish();
+        assert!(ingest.progress.health().writes.is_empty());
+        assert!(!ingest.overflowed, "the next outage says so again");
+    }
+
+    /// A failed read of the roster says only that it failed: it leaves a
+    /// roster that waits to be stored.
+    #[test]
+    fn an_owed_roster_is_replaced_by_a_newer_one_only() {
+        let mut ingest = ingest("owed-roster", None);
+        ingest.cloud_source = Some("lorem/ledger#7".parse().expect("source"));
+        let read = |comment_id| {
+            Ok(Roster {
+                comment_id,
+                written_at: "2026-12-03T10:00:00Z".into(),
+                written_at_ms: 0,
+                sessions: vec![],
+            })
+        };
+        let owed = |ingest: &Ingest<_>| -> Vec<Result<i64, String>> {
+            let read = |write: &Write| match write {
+                Write::Cloud(read, _) => read.as_ref().map(|r| r.comment_id).map_err(Clone::clone),
+                _ => Err("no roster".into()),
+            };
+            ingest.owed.iter().map(read).collect()
+        };
+        ingest.store.pragma("query_only", 1);
+        ingest.cloud(&Err("a".into()));
+        ingest.cloud(&read(1));
+        assert_eq!(owed(&ingest), [Ok(1)], "a roster replaces a failure");
+        ingest.cloud(&Err("b".into()));
+        ingest.cloud(&Err("c".into()));
+        assert_eq!(owed(&ingest), [Ok(1), Err("c".into())]);
+        ingest.cloud(&read(2));
+        assert_eq!(owed(&ingest), [Ok(2)], "and both");
+    }
+
+    /// The listing is not known while a change to it waits, also behind
+    /// another kind of write.
+    #[test]
+    fn a_listing_that_waits_to_be_stored_is_not_read() {
+        let mut ingest = ingest("owed-listing", None);
+        let listing = |ingest: &mut Ingest<_>| {
+            ingest.publish();
+            ingest.progress.health().listing()
+        };
+        ingest.registry(&[appeared()]);
+        assert_eq!(listing(&mut ingest), Listing::Read);
+        ingest.store.pragma("query_only", 1);
+        ingest.hook(&asks("Lorem", TEN));
+        assert_eq!(listing(&mut ingest), Listing::Read, "no change waits");
+        ingest.registry(&[appeared()]);
+        assert_eq!(listing(&mut ingest), Listing::Failing);
+        ingest.store.pragma("query_only", 0);
+        ingest.try_again(Instant::now());
+        assert_eq!(listing(&mut ingest), Listing::Read);
+    }
+
+    /// One failed poll, as when `claude` updates itself, is not said: the
+    /// notice would come and go within a second.
+    #[test]
+    fn a_registry_failure_is_said_at_the_second_failed_poll_in_a_row() {
+        let mut ingest = ingest("second-poll", None);
+        let good = RegistryEvent::Polled { vouched_ms: None };
+        ingest.registry(&[appeared(), good.clone()]);
+        for _ in 0..2 {
+            ingest.registry(&[registry_error("exit 1")]);
+            assert!(!failing(&mut ingest), "one");
+            assert_eq!(ingest.progress.health().listing(), Listing::Read);
+            ingest.registry(std::slice::from_ref(&good));
+        }
+        ingest.registry(&[registry_error("exit 1")]);
+        ingest.registry(&[registry_error("bad json")]);
+        ingest.publish();
+        let health = ingest.progress.health();
+        assert_eq!(health.registry_error.as_deref(), Some("bad json"));
+        assert_eq!(health.listing(), Listing::Failing);
+        ingest.registry(&[good]);
+        assert!(!failing(&mut ingest), "good again");
     }
 
     /// Runs the real loop over one stored session and hands `check` its
