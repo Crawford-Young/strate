@@ -121,8 +121,6 @@ fn short(error: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use strate_core::health::Part;
 
     use super::*;
@@ -316,6 +314,7 @@ mod tests {
     mod running {
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::{Duration, Instant};
