@@ -772,7 +772,7 @@ struct Ingest<F> {
     again: Option<Again>,
     /// What could not be stored, without what is owed ([`Self::publish`]).
     writes: BTreeMap<Part, WriteError>,
-    /// This run stored a listing.
+    /// This run stored a whole poll.
     listed: bool,
     /// The cloud roster's source; `None` with cloud off.
     cloud_source: Option<Source>,
@@ -942,6 +942,7 @@ impl<F: FnMut()> Ingest<F> {
         match self.store.roll_up_for(self.slice) {
             Ok(true) => {
                 self.settling = Settling::Running;
+                self.writes.remove(&Part::Costs); // A slice is stored.
                 return false;
             }
             Ok(false) => {
@@ -1123,13 +1124,16 @@ impl<F: FnMut()> Ingest<F> {
         true
     }
 
-    /// Stores what is owed, then rolls up what is stale and makes the batch
+    /// Stores what is owed, then, once live, rolls up what is stale and makes the batch
     /// that waited due. What is still refused waits twice as long.
     fn try_again(&mut self, now: Instant) {
         let before = self.again.take();
         let waited = !self.owed.is_empty();
         if self.drain() {
-            self.roll_up();
+            // Before the engine is live, settling does it in slices.
+            if self.progress.live.load(Ordering::Acquire) {
+                self.roll_up();
+            }
             if let Some(unstored) = self.unstored.as_mut().filter(|_| waited) {
                 unstored.at = now;
                 unstored.since = now; // It waited for the store, not for itself.
@@ -1197,7 +1201,8 @@ impl<F: FnMut()> Ingest<F> {
         };
         match stored {
             Ok(()) => {
-                self.listed |= part == Part::Registry;
+                self.listed |= matches!(&write, Write::Registry(events)
+                    if events.iter().any(|e| matches!(e, RegistryEvent::Polled { .. })));
                 // The poll sends a change once: a lost one stands till a restart.
                 if part != Part::Registry {
                     self.writes.remove(&part);
@@ -2821,7 +2826,7 @@ mod tests {
         let db = root.join("strate.db");
         ingest.batch(&caught_up(&root), false);
         ingest.store.pragma("query_only", 1);
-        ingest.registry(&[appeared()]);
+        ingest.registry(&[appeared(), RegistryEvent::Polled { vouched_ms: None }]);
         ingest.hook(&asks(&"Lorem ".repeat(200_000), TEN - 3_000));
         ingest.write(Write::Links(Graph::default()));
         ingest.batch(&s1_batch(&root, 0, "00:00"), false);
@@ -2959,7 +2964,7 @@ mod tests {
             ingest.publish();
             ingest.progress.health().listing()
         };
-        ingest.registry(&[appeared()]);
+        ingest.registry(&[appeared(), RegistryEvent::Polled { vouched_ms: None }]);
         assert_eq!(listing(&mut ingest), Listing::Read);
         ingest.store.pragma("query_only", 1);
         ingest.hook(&asks("Lorem", TEN));
@@ -3106,6 +3111,110 @@ mod tests {
         lost(&mut full);
     }
 
+    /// The roll-up of all that is stale waits for the engine to be live, as
+    /// settling does it in slices (#227).
+    #[test]
+    fn owed_writes_stored_before_the_engine_is_live_roll_up_nothing() {
+        let mut ingest = ingest("owed-early", None);
+        let root = ingest.root.clone();
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+        let reader = Store::open_reader(root.join("strate.db")).expect("reader");
+        let rolled = || -> i64 {
+            let sql = "SELECT count(*) FROM sessions WHERE run_ms IS NOT NULL";
+            reader.query_row(sql, [], |r| r.get(0)).expect("rolled")
+        };
+        for (live, expected) in [(false, 0), (true, 1)] {
+            ingest.progress.live.store(live, Ordering::Release);
+            ingest.store.pragma("query_only", 1);
+            ingest.hook(&asks("Lorem", TEN));
+            ingest.store.pragma("query_only", 0);
+            ingest.try_again(Instant::now());
+            assert!(ingest.owed.is_empty());
+            assert_eq!(rolled(), expected, "live: {live}");
+        }
+    }
+
+    /// Only a whole poll says which sessions are live.
+    #[test]
+    fn sessions_are_listed_once_a_whole_poll_is_stored() {
+        let mut ingest = ingest("whole-poll", None);
+        let listing = |ingest: &mut Ingest<_>| {
+            ingest.publish();
+            ingest.progress.health().listing()
+        };
+        ingest.hook(&asks("Lorem", TEN));
+        assert_eq!(listing(&mut ingest), Listing::Waiting, "a hook");
+        ingest.registry(&[appeared()]);
+        assert_eq!(listing(&mut ingest), Listing::Waiting, "part of a poll");
+        ingest.registry(&[RegistryEvent::Polled { vouched_ms: None }]);
+        assert_eq!(listing(&mut ingest), Listing::Read);
+    }
+
+    /// A roll-up that can't begin is tried again on the clock, and the first
+    /// slice stored says that writes work, with more slices left.
+    #[test]
+    fn a_refused_roll_up_is_tried_again_and_said_until_a_slice_is_stored() {
+        let mut ingest = ingest("slice-stored", None);
+        ingest.slice = Duration::ZERO;
+        let root = ingest.root.clone();
+        for sid in ["s1", "s2", "s3"] {
+            ingest.batch(&session_batch(&root, sid, 0, "00:00"), false);
+        }
+        ingest.store.pragma("query_only", 1);
+        assert!(!ingest.settle());
+        assert_eq!(ingest.writes[&Part::Costs].cause, Cause::ReadOnly);
+        assert!(ingest.again.is_some(), "on the clock");
+        ingest.store.pragma("query_only", 0);
+        assert!(!ingest.settle(), "s2 and s3 are left");
+        assert!(ingest.writes.is_empty(), "a slice is stored");
+    }
+
+    /// Settling goes through every stale session, so a failing one's own
+    /// retry adds nothing until it is done.
+    #[test]
+    fn a_failing_session_wakes_the_loop_only_once_settled() {
+        let mut ingest = ingest("settling-wait", None);
+        let root = ingest.root.clone();
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+        fail_s1_rollups_with(&root, "ABORT");
+        ingest.store.roll_up().expect("s1 alone fails");
+        ingest.settling = Settling::Running;
+        assert_eq!(ingest.again_wait(Instant::now()), None);
+        ingest.settling = Settling::Idle;
+        assert!(ingest.again_wait(Instant::now()).is_some());
+    }
+
+    /// The costs that are behind are told with the error of a session that
+    /// is still failing, and end with the last one that is stale.
+    #[test]
+    fn costs_behind_tell_only_of_sessions_still_failing() {
+        let mut ingest = ingest("behind-whose", None);
+        let root = ingest.root.clone();
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+        ingest.batch(&session_batch(&root, "s2", 0, "00:00"), false);
+        fail_s1_rollups_with(&root, "ABORT");
+        let db = rusqlite::Connection::open(root.join("strate.db")).expect("db");
+        db.execute_batch(
+            "CREATE TRIGGER fail_s2 BEFORE UPDATE OF run_ms ON sessions
+             WHEN NEW.session_id = 's2' BEGIN SELECT RAISE(ABORT, 'ipsum'); END;",
+        )
+        .expect("trigger");
+        ingest.store.roll_up().expect("each fails alone");
+        assert_eq!(ingest.store.costs_behind().expect("behind").sessions, 2);
+
+        db.execute_batch("DROP TRIGGER fail_s2").expect("heal");
+        ingest.batch(&session_batch(&root, "s2", 10, "00:30"), false);
+        ingest.store.roll_up().expect("s2 is good");
+        let behind = ingest.store.costs_behind().expect("s1 is");
+        assert_eq!(behind.sessions, 1);
+        assert!(behind.error.contains("lorem"), "{behind:?}");
+
+        let unmark = "DELETE FROM meta WHERE key = 'rollup_stale:s1'";
+        assert_eq!(db.execute(unmark, []).expect("no longer stale"), 1);
+        ingest.store.roll_up().expect("nothing to do");
+        assert_eq!(ingest.store.costs_behind(), None);
+    }
+
     /// The time a batch is refused with every other write is not its own
     /// failing: it is given up only for what comes after.
     #[test]
@@ -3157,7 +3266,7 @@ mod tests {
         let root = ingest.root.clone();
         ingest.batch(&caught_up(&root), false);
         ingest.store.pragma("query_only", 1);
-        ingest.registry(&[appeared()]);
+        ingest.registry(&[appeared(), RegistryEvent::Polled { vouched_ms: None }]);
         for _ in 0..2 {
             ingest.write(Write::Links(Graph::default()));
         }

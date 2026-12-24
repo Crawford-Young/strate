@@ -302,8 +302,7 @@ pub(super) fn rollup<'a>(
                 done += 1;
             }
             Err(e) => {
-                let starts = retries.failed(id, now);
-                retries.error = e.to_string();
+                let starts = retries.failed(id, now, &e.to_string());
                 // A failure that rolled back the whole transaction took the
                 // savepoint with it; its "no such savepoint" would hide `e`.
                 if conn.execute_batch("ROLLBACK TO rollup").is_err() {
@@ -334,8 +333,8 @@ const RETRY_CAP: Duration = Duration::from_secs(300);
 /// doubling with each failure in a row, at most [`RETRY_CAP`]. So a failing
 /// session still being written to is retried with each of its own batches,
 /// since new events can change the result; the backoff only spares the
-/// batches of other sessions. Nothing wakes for the backoff; the first
-/// roll-up after it, such as any live batch's, retries the session. A
+/// batches of other sessions. The engine wakes for the first backoff to run
+/// out ([`Self::next`]); any roll-up after it retries the session. A
 /// success forgets it. This lives in memory, so a new [`super::Store`]
 /// tries every stale session at once. A session is logged as it
 /// starts failing, so one that recovers and fails again is logged again
@@ -344,14 +343,15 @@ const RETRY_CAP: Duration = Duration::from_secs(300);
 pub(super) struct Retries {
     first: Duration,
     failing: HashMap<String, Retry>,
-    /// The latest failure's error.
-    error: String,
     /// Where a failure is logged: stderr outside tests.
     log: fn(&str),
 }
 
 #[derive(Debug)]
 struct Retry {
+    /// Its last failure's error, and when it was.
+    error: String,
+    failed: Instant,
     /// The wait after its last failure.
     after: Duration,
     /// When the backoff runs out; `None` once its events moved, which
@@ -372,7 +372,6 @@ impl Retries {
         Self {
             first,
             failing: HashMap::new(),
-            error: String::new(),
             log: |line| eprintln!("{line}"),
         }
     }
@@ -408,14 +407,16 @@ impl Retries {
         }
     }
 
-    /// Records a failed rollup of `id` at `now` and backs it off; whether
+    /// Records a rollup of `id` that failed at `now` with `error` and backs it off; whether
     /// this failure starts a run of them (the one to log).
-    pub(super) fn failed(&mut self, id: &str, now: Instant) -> bool {
+    pub(super) fn failed(&mut self, id: &str, now: Instant, error: &str) -> bool {
         let first = self.first;
         let mut starts = false;
         let retry = self.failing.entry(id.to_string()).or_insert_with(|| {
             starts = true;
             Retry {
+                error: String::new(),
+                failed: now,
                 after: first,
                 at: None,
             }
@@ -424,14 +425,19 @@ impl Retries {
             retry.after = (retry.after * 2).min(RETRY_CAP);
         }
         retry.at = Some(now + retry.after);
+        retry.error = error.to_string();
+        retry.failed = now;
         starts
     }
 
-    /// How many sessions are failing, and the latest error; `None` with none.
+    /// How many sessions are failing, and the latest error of theirs; `None`
+    /// with none.
     pub(super) fn behind(&self) -> Option<CostsBehind> {
-        (!self.failing.is_empty()).then(|| CostsBehind {
+        // By id among those of one roll-up, so the same one is always told.
+        let latest = self.failing.iter().max_by_key(|(id, r)| (r.failed, *id));
+        latest.map(|(_, retry)| CostsBehind {
             sessions: self.failing.len(),
-            error: self.error.clone(),
+            error: retry.error.clone(),
         })
     }
 
@@ -1231,20 +1237,20 @@ mod tests {
         let mut retries = Retries::default();
         assert!(retries.due("s1", t0), "never failed");
 
-        retries.failed("s1", t0);
+        retries.failed("s1", t0, "lorem");
         assert!(!retries.due("s1", t0));
         assert!(!retries.due("s1", t0 + RETRY_FIRST - MS));
         assert!(retries.due("s1", t0 + RETRY_FIRST));
         assert!(retries.due("s2", t0), "another session");
 
         let t1 = t0 + RETRY_FIRST;
-        retries.failed("s1", t1);
+        retries.failed("s1", t1, "lorem");
         assert!(!retries.due("s1", t1 + RETRY_FIRST * 2 - MS));
         assert!(retries.due("s1", t1 + RETRY_FIRST * 2), "doubled");
 
         let mut t = t1;
         for _ in 0..12 {
-            retries.failed("s1", t);
+            retries.failed("s1", t, "lorem");
             t += RETRY_CAP;
         }
         let last = t - RETRY_CAP;
@@ -1258,15 +1264,18 @@ mod tests {
     fn a_failing_session_whose_events_moved_is_due_at_once() {
         let t0 = Instant::now();
         let mut retries = Retries::default();
-        retries.failed("s1", t0);
+        retries.failed("s1", t0, "lorem");
         retries.touch(["s1", "s2"]);
         assert!(retries.due("s1", t0), "its events moved");
         assert!(retries.due("s2", t0), "not failing");
 
-        retries.failed("s1", t0);
+        retries.failed("s1", t0, "lorem");
         assert!(!retries.due("s1", t0 + RETRY_FIRST * 2 - MS));
         assert!(retries.due("s1", t0 + RETRY_FIRST * 2), "still doubling");
-        assert!(retries.failed("s2", t0), "a touch made s2 no failure");
+        assert!(
+            retries.failed("s2", t0, "lorem"),
+            "a touch made s2 no failure"
+        );
     }
 
     /// A failure is logged as a run of them starts: a session that recovers
@@ -1275,11 +1284,17 @@ mod tests {
     fn a_session_that_recovers_and_fails_again_is_logged_again() {
         let t0 = Instant::now();
         let mut retries = Retries::default();
-        assert!(retries.failed("s1", t0), "logged");
-        assert!(!retries.failed("s1", t0), "still failing: not logged");
+        assert!(retries.failed("s1", t0, "lorem"), "logged");
+        assert!(
+            !retries.failed("s1", t0, "lorem"),
+            "still failing: not logged"
+        );
         retries.succeeded("s1");
         assert!(retries.due("s1", t0), "forgotten");
-        assert!(retries.failed("s1", t0), "failed again: logged again");
+        assert!(
+            retries.failed("s1", t0, "lorem"),
+            "failed again: logged again"
+        );
         assert!(retries.due("s1", t0 + RETRY_FIRST), "backoff starts over");
     }
 
