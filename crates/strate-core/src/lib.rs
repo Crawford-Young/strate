@@ -11,6 +11,7 @@ pub mod cost;
 pub mod discovery;
 pub mod engine;
 pub mod github;
+pub mod health;
 mod history;
 pub mod hooks;
 mod proc;
