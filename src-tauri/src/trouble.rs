@@ -72,7 +72,7 @@ fn write(error: &WriteError, db: Option<&Path>) -> Notice {
         Cause::Io => "Check the disk and the folder's permissions.",
         Cause::Other => "If this stays, start strate again.",
     };
-    // Only what the whole store refuses is kept and tried again.
+    // A write refused for its own reason is given up.
     let (title, trying) = if error.cause.blocks() {
         (
             "strate can't write its database, so what you see is out of date.",
