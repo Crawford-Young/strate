@@ -83,7 +83,7 @@ pub use super::audit::{
 };
 pub use super::cloud::{CloudAgent, CloudRoster, cloud_roster};
 pub use super::model::{ChargeSource, Lane, ModelAgent, agent_model};
-use super::model::{FINISHED_SQL, effective_charge, lane};
+use super::model::{FINISHED_SQL, charge_at, effective_charge, lane};
 use super::names::Names;
 pub use super::transcript::{
     ARGS_MAX, RESULT_MAX, TranscriptBody, TranscriptEntry, TranscriptPage, TranscriptResult,
@@ -336,6 +336,34 @@ fn process_of(conn: &Connection, session_id: &str) -> Result<Process> {
         })
         .optional()?;
     Ok(row.unwrap_or_default())
+}
+
+/// [`processes`]' query: the registry rows naming the sessions in `?1`, a
+/// JSON array, in [`process_of`]'s order.
+const PROCESSES_SQL: &str = "SELECT session_id, pid, started_at_ms, kind, nullif(bg_id, '')
+     FROM registry WHERE session_id IN (SELECT value FROM json_each(?1))
+     ORDER BY gone, last_seen_ms DESC, id DESC";
+
+/// [`process_of`] for each of `sessions` with a row, in one read.
+fn processes(conn: &Connection, sessions: &[&str]) -> Result<HashMap<String, Process>> {
+    let mut out = HashMap::new();
+    let mut stmt = conn.prepare_cached(PROCESSES_SQL)?;
+    let rows = stmt.query_map([serde_json::json!(sessions).to_string()], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            Process {
+                pid: r.get(1)?,
+                started_at_ms: r.get(2)?,
+                kind: r.get(3)?,
+                bg_id: r.get(4)?,
+            },
+        ))
+    })?;
+    for row in rows {
+        let (session_id, process) = row?;
+        out.entry(session_id).or_insert(process);
+    }
+    Ok(out)
 }
 
 /// Whether `session_id` is live (see [`listings`]).
@@ -737,26 +765,64 @@ fn chain_costs(conn: &Connection, index: &ChainIndex) -> Result<HashMap<i64, (Op
     Ok(out)
 }
 
+/// What names an orchestrator's tab besides [`Names`].
+#[derive(Default)]
+struct Place {
+    cwd: Option<String>,
+    branch: Option<String>,
+    /// Its effective charge's key.
+    charge: Option<String>,
+}
+
+/// [`places`]' query, over the agent rows in `?1`, a JSON array: the walk of
+/// `effective_charge` from each at once. An agent has a row per step, all
+/// with its own cwd and branch; the walk ends at the first own charge, so at
+/// most one row has a charge.
+const PLACES_SQL: &str = "WITH RECURSIVE up (tab, at, depth, seen) AS (
+         SELECT value, value, 0, ',' || value || ',' FROM json_each(?1)
+         UNION ALL
+         SELECT up.tab, p.parent, up.depth + 1, up.seen || p.parent || ','
+         FROM up
+         JOIN agents AS a ON a.id = up.at AND a.own_charge IS NULL
+         JOIN spawn_parents AS p ON p.child = up.at
+         WHERE up.depth < 32 AND instr(up.seen, ',' || p.parent || ',') = 0
+     )
+     SELECT c.kind, c.repo, c.number, c.topic, o.id, o.cwd, o.git_branch
+     FROM up
+         CROSS JOIN agents AS o ON o.id = up.tab
+         CROSS JOIN agents AS h ON h.id = up.at
+         LEFT JOIN charges AS c ON c.id = h.own_charge";
+
+/// The [`Place`] of each of the `orchestrators`, by row id, in one read.
+fn places(conn: &Connection, orchestrators: &[i64]) -> Result<HashMap<i64, Place>> {
+    let mut out: HashMap<i64, Place> = HashMap::new();
+    let mut stmt = conn.prepare_cached(PLACES_SQL)?;
+    let mut rows = stmt.query([serde_json::json!(orchestrators).to_string()])?;
+    while let Some(r) = rows.next()? {
+        let place = out.entry(r.get(4)?).or_default();
+        place.cwd = r.get(5)?;
+        place.branch = r.get(6)?;
+        if let Some(charge) = charge_at(r, 0)? {
+            place.charge = Some(charge.key());
+        }
+    }
+    Ok(out)
+}
+
 /// A tab's name and whether it is Unlinked: the effective charge key of
 /// `link`'s orchestrator, else its name ([`Names`]), else its cwd and
 /// branch, else its session id.
-fn tab_name(conn: &Connection, link: &Link, names: &Names) -> Result<(String, bool)> {
-    let (cwd, branch): (Option<String>, Option<String>) = conn
-        .prepare_cached("SELECT cwd, git_branch FROM agents WHERE id = ?1")?
-        .query_row([link.orchestrator], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    let key = effective_charge(conn, link.orchestrator)?
-        .0
-        .as_ref()
-        .map(Charge::key);
-    let unlinked = key.is_none();
-    let name = key
+fn tab_name(link: &Link, place: Place, names: &Names) -> (String, bool) {
+    let unlinked = place.charge.is_none();
+    let name = place
+        .charge
         .or_else(|| names.of(link.orchestrator))
-        .unwrap_or_else(|| match (cwd, branch) {
+        .unwrap_or_else(|| match (place.cwd, place.branch) {
             (Some(cwd), Some(branch)) => format!("{cwd} @ {branch}"),
             (Some(cwd), None) => cwd,
             (None, _) => link.session_id.clone(),
         });
-    Ok((name, unlinked))
+    (name, unlinked)
 }
 
 /// Every tab, live first, then by latest start.
@@ -772,15 +838,27 @@ pub fn tabs(conn: &Connection) -> Result<Vec<Tab>> {
             *needs.entry(tab).or_default() += 1;
         }
     }
-    let mut out = Vec::with_capacity(index.chains.len());
-    for chain in &index.chains {
+    let drawn: Vec<(&Chain, &Link, bool)> = index
+        .chains
+        .iter()
+        .map(|chain| {
+            let (link, live) = chain.drawn(&listings);
+            (chain, link, live)
+        })
+        .collect();
+    let sessions: Vec<&str> = drawn.iter().map(|d| d.1.session_id.as_str()).collect();
+    let mut processes = processes(conn, &sessions)?;
+    let orchestrators: Vec<i64> = drawn.iter().map(|d| d.1.orchestrator).collect();
+    let mut places = places(conn, &orchestrators)?;
+    let mut out = Vec::with_capacity(drawn.len());
+    for (chain, link, live) in drawn {
         let id = chain.id();
-        let (link, live) = chain.drawn(&listings);
         let listing = listings.get(&link.session_id);
-        let (name, fallback) = tab_name(conn, link, &names)?;
+        let place = places.remove(&link.orchestrator).unwrap_or_default();
+        let (name, fallback) = tab_name(link, place, &names);
         let (cost_usd, unpriced) = costs.get(&id).copied().unwrap_or((None, 0));
         let needs_you = needs.get(&id).copied().unwrap_or(0);
-        let process = process_of(conn, &link.session_id)?;
+        let process = processes.remove(&link.session_id).unwrap_or_default();
         out.push(Tab {
             pid: process.pid,
             started_at_ms: process.started_at_ms,
@@ -1419,6 +1497,140 @@ mod tests {
             ["SEARCH events USING INDEX events_idle_notices (session_id=?)"]
         );
         drop(conn);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// What a tab reads for its own drawn session and orchestrator alone:
+    /// which registry row gives its process, and what names it.
+    #[test]
+    fn a_tab_reads_its_winning_registry_row_and_its_name() {
+        let dir = crate::tail::test_dir("tab-rows");
+        let store = super::super::Store::open_in(dir.join("strate.db"), "UTC").expect("open");
+        let conn = &store.conn;
+        // Orchestrator row `i + 1` of session `s<i + 1>`: title, cwd, branch.
+        type Agent<'a> = (Option<&'a str>, Option<&'a str>, Option<&'a str>);
+        let agents: [Agent; 12] = [
+            (None, Some("/work/a"), Some("main")),
+            (None, Some("/work/b"), None),
+            (None, None, Some("main")),
+            (None, Some(""), Some("")),
+            (Some(""), Some("/work/e"), None),
+            (Some("lorem"), Some("/work/f"), None),
+            (Some("ipsum"), Some("/work/g"), None),
+            (None, Some("/work/h"), None),
+            (None, Some("/work/i"), None),
+            (None, Some("/work/j"), None),
+            // An earlier link of s12's `/clear` chain, then its drawn one.
+            (None, Some("/work/old"), None),
+            (None, Some("/work/new"), None),
+        ];
+        for (i, (name, cwd, branch)) in agents.iter().enumerate() {
+            let id = i64::try_from(i).expect("small") + 1;
+            let session = format!("s{id}");
+            let root = if id == 12 {
+                "s11".into()
+            } else {
+                session.clone()
+            };
+            conn.execute(
+                "INSERT INTO sessions (session_id, process_root, started_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![session, root, format!("2026-10-07T10:{id:02}:00.000Z")],
+            )
+            .expect("session");
+            conn.execute(
+                "INSERT INTO agents (id, session_id, kind, name, cwd, git_branch)
+                 VALUES (?1, ?2, 'orchestrator', ?3, ?4, ?5)",
+                rusqlite::params![id, session, name, cwd, branch],
+            )
+            .expect("agent");
+            conn.execute(
+                "INSERT INTO events (session_id, file, byte_offset, raw) VALUES (?1, ?1, 0, '{}')",
+                [&session],
+            )
+            .expect("record");
+        }
+        conn.execute_batch(
+            "INSERT INTO registry (id, key, kind, session_id, pid, bg_id, name, cwd,
+                 started_at_ms, first_seen_ms, last_seen_ms, gone)
+             VALUES
+                 -- A live row over a gone one seen later.
+                 (1, 'k1', 'interactive', 's1', 11, NULL, NULL, '/w', 101, 1, 5, 0),
+                 (2, 'k2', 'background', 's1', 12, 'x', NULL, '/w', 102, 1, 9, 1),
+                 -- Of two live rows the latest seen, though its id is lower.
+                 (3, 'k3', 'background', 's2', 21, 'bg-2', NULL, '/w', 201, 1, 9, 0),
+                 (4, 'k4', 'interactive', 's2', 22, NULL, NULL, '/w', 202, 1, 5, 0),
+                 -- Seen together: the higher id. Its empty bg_id and NULL pid
+                 -- are not filled from the other.
+                 (5, 'k5', 'background', 's3', 31, 'bg-3', NULL, '/w', 301, 1, 5, 0),
+                 (6, 'k6', 'interactive', 's3', NULL, '', NULL, '/w', 302, 1, 5, 0),
+                 -- Gone rows alone: the latest seen.
+                 (7, 'k7', 'interactive', 's4', 41, NULL, NULL, '/w', 401, 1, 9, 1),
+                 (8, 'k8', 'interactive', 's4', 42, NULL, NULL, '/w', 402, 1, 5, 1),
+                 -- A row naming an earlier link is not the drawn one's.
+                 (9, 'k9', 'interactive', 's11', 111, NULL, 'code-1', '/w', 1101, 1, 5, 1),
+                 -- A registry name, where there is no title.
+                 (10, 'k10', 'interactive', 's8', 81, NULL, 'code-8', '/w', 801, 1, 5, 0),
+                 -- A row naming no session.
+                 (11, 'k11', 'interactive', NULL, 99, NULL, NULL, '/w', 901, 1, 5, 0);
+             INSERT INTO charges (id, key, kind, repo, number)
+             VALUES (1, 'a', 'issue', 'o/demo', 7), (2, 'b', 'issue', 'o/demo', 8);
+             -- s7 has its own charge over its title; s9 inherits s8's two
+             -- levels up, through s10's dispatch rather than s7's message.
+             -- s7 keeps its own, though s8 spawned it too.
+             UPDATE agents SET own_charge = 1, own_charge_source = 'name' WHERE id = 7;
+             UPDATE agents SET own_charge = 2, own_charge_source = 'name' WHERE id = 8;
+             INSERT INTO edges (kind, parent, child) VALUES
+                 ('dispatch', 8, 10), ('dispatch', 10, 9), ('message', 7, 9), ('dispatch', 8, 7);",
+        )
+        .expect("rows");
+
+        let read: HashMap<String, _> = tabs(conn)
+            .expect("tabs")
+            .into_iter()
+            .map(|t| {
+                let process = (t.pid, t.started_at_ms, t.kind, t.bg_id);
+                (t.session_id.expect("local"), (t.name, t.fallback, process))
+            })
+            .collect();
+        let row = |pid, at, kind: &str, bg: Option<&str>| {
+            (pid, Some(at), Some(kind.to_string()), bg.map(String::from))
+        };
+        let none = (None, None, None, None);
+        let want: HashMap<String, _> = [
+            (
+                "s1",
+                "/work/a @ main",
+                true,
+                row(Some(11), 101, "interactive", None),
+            ),
+            (
+                "s2",
+                "/work/b",
+                true,
+                row(Some(21), 201, "background", Some("bg-2")),
+            ),
+            ("s3", "s3", true, row(None, 302, "interactive", None)),
+            ("s4", " @ ", true, row(Some(41), 401, "interactive", None)),
+            ("s5", "/work/e", true, none.clone()),
+            ("s6", "lorem", true, none.clone()),
+            ("s7", "issue_o/demo-7", false, none.clone()),
+            (
+                "s8",
+                "issue_o/demo-8",
+                false,
+                row(Some(81), 801, "interactive", None),
+            ),
+            ("s9", "issue_o/demo-8", false, none.clone()),
+            ("s10", "issue_o/demo-8", false, none.clone()),
+            ("s12", "code-1", true, none.clone()),
+        ]
+        .into_iter()
+        .map(|(session, name, fallback, process)| {
+            (session.to_string(), (name.to_string(), fallback, process))
+        })
+        .collect();
+        assert_eq!(read, want);
+        drop(store);
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 
