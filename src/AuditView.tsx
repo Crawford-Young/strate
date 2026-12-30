@@ -46,7 +46,7 @@ import { AuditTable } from './AuditTable'
 import { toCsv } from './csv'
 import { COVERED_RING } from './focus'
 import { money } from './format'
-import { useIndexing } from './hooks'
+import { useEngineStatus } from './hooks'
 import { KpiTiles, PerformanceView } from './PerformanceView'
 import { LoadingState } from './States'
 import { useAudit } from './useAudit'
@@ -84,15 +84,18 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
     setWasHidden(hidden)
     if (!hidden) setVersion((v) => v + 1)
   }
-  const indexing = useIndexing(!hidden)
-  const [wasIndexing, setWasIndexing] = useState(indexing)
-  // The `version` of the reread that indexing's end started, until it lands.
-  const [lastRead, setLastRead] = useState<number | null>(null)
-  if (indexing !== wasIndexing) {
-    setWasIndexing(indexing)
-    if (!indexing) {
-      setVersion(version + 1)
-      setLastRead(version + 1)
+  const engine = useEngineStatus(!hidden)
+  const indexing = engine === 'indexing'
+  const statusError = typeof engine === 'object' ? (engine?.error ?? null) : null
+  // The reread that indexing's end started is not in yet.
+  const [rereading, setRereading] = useState(false)
+  const [wasEngine, setWasEngine] = useState(engine)
+  if (engine !== wasEngine) {
+    setWasEngine(engine)
+    // Live after any other answer: what was read under that one may predate the end.
+    if (engine === 'live' && wasEngine !== null) {
+      setVersion((v) => v + 1)
+      setRereading(true)
     }
   }
   const [github, setGithub] = useState({ busy: false, error: null as string | null })
@@ -127,13 +130,18 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
       ? controls.custom
       : lastDays(PRESET_DAYS[controls.range], new Date())
   const filter: AuditFilter = { ...days, repos: controls.repos }
-  const main = useAudit(filter, !hidden, version)
-  if (lastRead === version && !main.pending) setLastRead(null)
+  // Read only once the engine has answered: a rollup older than a `live` answer is never reread.
+  const reading = !hidden && engine !== null
+  const main = useAudit(filter, reading, version)
+  if (rereading && !main.pending) setRereading(false)
   // Indexing, or the reread its end started is still due: the totals are not final.
-  const unsettled = indexing || (lastRead === version && main.pending)
+  const unsettled = indexing || (rereading && main.pending)
+  const empty = main.audit?.root.children.length === 0
+  // An empty rollup that may not be all there is: it is never shown as no data.
+  const doubted = main.error !== null || statusError !== null
   // What is on screen may not be this filter's: still being read, or its read failed.
   const outdated = main.pending || main.error !== null
-  const perf = usePerformance(filter, !hidden, version)
+  const perf = usePerformance(filter, reading, version)
   // The performance figures alone are behind; while the rollup is too, main's mark covers them.
   const perfBehind = perf.pending && !main.pending
   const chart = useMemo(
@@ -237,6 +245,11 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
                 <AlertDescription>{main.error}</AlertDescription>
               </Alert>
             )}
+            {statusError !== null && (
+              <Alert variant="destructive">
+                <AlertDescription>Status read failed: {statusError}</AlertDescription>
+              </Alert>
+            )}
             {perf.error !== null && (
               <Alert variant="destructive">
                 <AlertDescription>Performance read failed: {perf.error}</AlertDescription>
@@ -248,7 +261,7 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
               )
             ) : (
               <>
-                {unsettled && main.audit.root.children.length > 0 && (
+                {unsettled && !empty && (
                   <Alert role="status" variant="warning">
                     <AlertDescription>Indexing… These totals are still changing.</AlertDescription>
                   </Alert>
@@ -256,8 +269,8 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
                 {main.audit.githubErrors.length > 0 && (
                   <GithubBanner errors={main.audit.githubErrors} />
                 )}
-                {unsettled && main.audit.root.children.length === 0 ? (
-                  <LoadingState message="Indexing…" />
+                {empty && (unsettled || doubted) ? (
+                  unsettled && <LoadingState message="Indexing…" />
                 ) : (
                   <Tabs value={tab} onValueChange={(t) => setTab(t as Tab)}>
                     <TabsList>

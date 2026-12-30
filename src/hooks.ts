@@ -25,20 +25,23 @@ export function useStoreVersion(paused = false): number {
   return paused ? held : version
 }
 
+/** The engine's answer to `status`, or why it could not be read; null until either. */
+export type EngineStatus = Status | { error: string } | null
+
 /**
- * Whether the engine says it is indexing. It is asked while `active`, again on each store change,
- * and no more once live, which it stays for the rest of the run.
+ * The engine's status, asked while `active`, again on each store change (a failed read too), and
+ * no more once live, which it stays for the rest of the run.
  */
-export function useIndexing(active: boolean): boolean {
-  const [answer, setAnswer] = useState<Status | null>(null)
+export function useEngineStatus(active: boolean): EngineStatus {
+  const [answer, setAnswer] = useState<EngineStatus>(null)
   const watching = active && answer !== 'live'
   useEffect(() => {
     if (!watching) return
     let mounted = true
-    const ask = () =>
-      void status().then((next) => {
-        if (mounted) setAnswer((was) => (was === 'live' ? was : next))
-      })
+    const settle = (next: EngineStatus) => {
+      if (mounted) setAnswer((was) => (was === 'live' ? was : next))
+    }
+    const ask = () => void status().then(settle, (e: unknown) => settle({ error: String(e) }))
     const listening = onStoreChanged(ask)
     // Asked once listening, so the change that ends indexing can't slip in between.
     void listening.then(ask)
@@ -47,7 +50,7 @@ export function useIndexing(active: boolean): boolean {
       void listening.then((stop) => stop())
     }
   }, [watching])
-  return answer === 'indexing'
+  return answer
 }
 
 /** The Escs a tooltip took that still count, by event. */

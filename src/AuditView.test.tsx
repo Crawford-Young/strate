@@ -366,6 +366,101 @@ describe('indexing', () => {
     expect(screen.queryByRole('status')).toBeNull()
   })
 
+  it('reads only once the engine has answered, so no rollup is older than its answer', async () => {
+    let answer = () => {}
+    statusMock.mockImplementation(() => new Promise((r) => (answer = () => r('live'))))
+    await open()
+    expect([reads(), performanceMock.mock.calls.length]).toEqual([0, 0])
+    await act(async () => answer())
+    await flush()
+    expect([reads(), performanceMock.mock.calls.length]).toEqual([1, 1])
+  })
+
+  it('asks only once it is listening, so the change that ends indexing is not missed', async () => {
+    let listen = () => {}
+    vi.mocked(onStoreChanged).mockImplementation(
+      () => new Promise((r) => (listen = () => r(() => {}))),
+    )
+    await open()
+    expect(statusMock).not.toHaveBeenCalled()
+    await act(async () => listen())
+    expect(statusMock).toHaveBeenCalledTimes(1)
+  })
+
+  /** Indexing has ended over an empty rollup, and the reread it started is not in yet. */
+  const rereading = async () => {
+    rollupMock.mockResolvedValue(empty)
+    const view = await open()
+    const reread = { land: () => {}, fail: () => {} }
+    rollupMock.mockImplementation(
+      () =>
+        new Promise((resolve, reject) => {
+          reread.land = () => resolve(tree)
+          reread.fail = () => reject('database is locked')
+        }),
+    )
+    await finish()
+    return { ...view, reread }
+  }
+  const stillIndexing = () => {
+    expect(screen.getByRole('status')).toHaveTextContent('Indexing…')
+    expect(screen.queryByRole('table')).toBeNull()
+  }
+
+  it('keeps saying so through a GitHub refresh during that reread', async () => {
+    const { reread } = await rereading()
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh GitHub' }))
+    await flush()
+    stillIndexing()
+    // The read in flight lands behind the version, and the one queued after it is current.
+    await act(async () => reread.land())
+    await act(async () => reread.land())
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(tableRows()).toEqual(['acme/web', 'acme/api', 'Unlinked'])
+  })
+
+  it('keeps saying so when left and reopened during that reread', async () => {
+    const { rerender } = await rereading()
+    rerender(<AuditView hidden onBack={() => {}} />)
+    rerender(<AuditView hidden={false} onBack={() => {}} />)
+    await flush()
+    stillIndexing()
+  })
+
+  it('shows a failed reread of an empty rollup as its error alone', async () => {
+    const { reread } = await rereading()
+    await act(async () => reread.fail())
+    expect(screen.getByRole('alert')).toHaveTextContent('database is locked')
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(screen.queryByRole('table')).toBeNull()
+    expect(screen.queryByRole('tab')).toBeNull()
+  })
+
+  it('reports a failed status read, claiming neither indexing nor no data', async () => {
+    rollupMock.mockResolvedValue(empty)
+    await open()
+    statusMock.mockRejectedValue('ipc closed')
+    storeChanged()
+    await flush()
+    expect(screen.getByRole('alert')).toHaveTextContent('Status read failed: ipc closed')
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(screen.queryByRole('tab')).toBeNull()
+    expect(reads()).toBe(1)
+    // The next store change asks again.
+    rollupMock.mockResolvedValue(tree)
+    await finish()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(reads()).toBe(2)
+    expect(tableRows()).toEqual(['acme/web', 'acme/api', 'Unlinked'])
+  })
+
+  it('still reads when the first status read fails', async () => {
+    statusMock.mockRejectedValue('ipc closed')
+    await open()
+    expect(screen.getByRole('alert')).toHaveTextContent('Status read failed: ipc closed')
+    expect(tableRows()).toEqual(['acme/web', 'acme/api', 'Unlinked'])
+  })
+
   it('shows a failed read as its error alone', async () => {
     rollupMock.mockRejectedValue('strate did not start')
     await open()
