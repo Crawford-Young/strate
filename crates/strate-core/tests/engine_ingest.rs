@@ -3,7 +3,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -598,6 +598,99 @@ fn an_opted_in_hook_receiver_feeds_the_store_and_stop_ends_everything() {
     thread::sleep(Duration::from_millis(400));
     assert_eq!(runs.load(Ordering::SeqCst), runs_at_stop);
     assert_eq!(events(&reader), stored);
+}
+
+/// An older copy can still hold the port when a newer one starts: the newer
+/// one runs without hooks, says so, and takes the port once it is free.
+#[test]
+fn a_taken_hook_port_is_retried_until_it_is_free() {
+    let temp = Temp::new("hooks-busy");
+    let holder = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = holder.local_addr().expect("addr");
+    let (changes, on_change) = counter();
+    let hooks = HookOptions {
+        port: addr.port(),
+        ..HookOptions::default()
+    };
+    let engine = Engine::start(temp.config(None, Some(hooks)), on_change).expect("start");
+    assert_eq!(engine.hook_addr(), None);
+    let progress = engine.progress();
+    // Said from the start, not only once the thread has run.
+    assert_eq!(
+        progress.health().hooks_busy.map(|h| h.port),
+        Some(addr.port())
+    );
+    wait_for("live", || progress.status() == Status::Live);
+
+    let told = changes.load(Ordering::SeqCst);
+    drop(holder);
+    wait_for("the port taken", || engine.hook_addr() == Some(addr));
+    wait_for("no notice", || progress.health().hooks_busy.is_none());
+    wait_for("a change", || changes.load(Ordering::SeqCst) > told);
+    let answer = post(
+        addr,
+        r#"{"hook_event_name":"PermissionRequest","session_id":"s-alpha","tool_name":"Bash"}"#,
+    );
+    assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
+    let reader = Store::open_reader(temp.db()).expect("reader");
+    wait_for("needs-you", || {
+        !views::needs_you(&reader).expect("needs_you").is_empty()
+    });
+    engine.stop();
+    assert!(TcpListener::bind(addr).is_ok());
+}
+
+#[test]
+fn stopping_while_the_port_is_still_taken_is_prompt() {
+    let temp = Temp::new("hooks-busy-stop");
+    let holder = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let hooks = HookOptions {
+        port: holder.local_addr().expect("addr").port(),
+        ..HookOptions::default()
+    };
+    let (_changes, on_change) = counter();
+    let engine = Engine::start(temp.config(None, Some(hooks)), on_change).expect("start");
+    let progress = engine.progress();
+    wait_for("live", || progress.status() == Status::Live);
+    let stopping = Instant::now();
+    engine.stop();
+    assert!(
+        stopping.elapsed() < Duration::from_secs(1),
+        "waits for no retry"
+    );
+}
+
+/// The port goes to the newer copy: a receiver that kept it would answer
+/// `204` and drop every event.
+#[test]
+fn a_taken_over_engine_gives_its_hook_port_up_for_good() {
+    let temp = Temp::new("hooks-taken-over");
+    let (_changes, on_change) = counter();
+    let config = temp.config(None, Some(HookOptions::default()));
+    let engine = Engine::start(config, on_change).expect("start");
+    let addr = engine.hook_addr().expect("receiver on");
+    let progress = engine.progress();
+    wait_for("live", || progress.status() == Status::Live);
+    rusqlite::Connection::open(temp.db())
+        .and_then(|db| {
+            db.execute(
+                "UPDATE meta SET value = '99' WHERE key = 'pricing_logic'",
+                [],
+            )
+        })
+        .expect("taken over");
+
+    // The write it refuses is how the engine finds out.
+    post(
+        addr,
+        r#"{"hook_event_name":"PermissionRequest","session_id":"s-alpha","tool_name":"Bash"}"#,
+    );
+    wait_for("the port freed", || TcpListener::bind(addr).is_ok());
+    assert_eq!(engine.hook_addr(), None);
+    // Longer than a busy port's retry: it does not take the port back.
+    thread::sleep(Duration::from_secs(4));
+    assert!(TcpListener::bind(addr).is_ok());
+    engine.stop();
 }
 
 fn gh_fixture(name: &str) -> Vec<u8> {
