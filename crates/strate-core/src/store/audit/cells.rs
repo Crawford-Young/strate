@@ -16,9 +16,10 @@ use crate::time::parse_timestamp;
 pub(crate) struct Cells {
     /// In day order, the main agent's first.
     pub(crate) list: Vec<Cell>,
-    /// The cells that count their dispatch and nothing else, in day order:
-    /// see [`Cells::load`]. Apart from `list`, so that no $, time, session,
-    /// issue or PR is ever read from one.
+    /// The cells of bare dispatches, in day order: see [`Cells::load`].
+    /// Each adds its dispatch's count and what its agent row says (outcome,
+    /// report, follow-ups, context peak), and no $, tokens or time. Apart from `list`, so that no session, issue or PR is
+    /// ever read from one.
     pub(crate) bare: Vec<Cell>,
     /// The repos the range's cells are charged in, whatever the repo
     /// filter.
@@ -143,12 +144,16 @@ impl Cells {
     ///
     /// The day rule: a dispatch counts on the local days its stamped records
     /// span, first to last, and one with no usable stamp counts on none.
-    /// Every day of a span with a width has a cell with a wall time. When
-    /// the reply has no usable stamp, though, the prompt's may be the only
-    /// one left: a cell with a day but no width, and the reply's cost under
-    /// no day. Such a cell goes in [`Cells::bare`], where it counts its
-    /// dispatch on that day and adds nothing else. An empty cell whose
-    /// dispatch has every stamp (it was never answered) is left out.
+    /// Every day of a span with a width has a cell with a wall time. Stamped
+    /// records that share one instant have none, and with no request or peer
+    /// message among them their cell is empty. Then:
+    /// - a prompt or reply without a usable stamp puts the cell in
+    ///   [`Cells::bare`]. The dispatch counts on that day, with what its
+    ///   agent row says of it (outcome, blocked or missing report,
+    ///   follow-ups, context peak); the cell adds no $, tokens or time, and
+    ///   the unstamped reply's own stay under no day;
+    /// - with every stamp in place the dispatch is not counted at all: it
+    ///   was never answered, or its records all share that instant.
     pub(crate) fn load(conn: &Connection, gh: &Gh, filter: &AuditFilter) -> Result<Self> {
         let (from, to) = (day(&filter.from)?, day(&filter.to)?);
         let mut out = Self {

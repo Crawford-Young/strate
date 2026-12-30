@@ -1,9 +1,11 @@
 //! Which day a dispatch counts on when some of its records have no usable
 //! timestamp: the local days from its first stamped record to its last, so
 //! one with a stamped prompt and an unstamped reply counts on the prompt's
-//! day. Checked over random histories in the Audit and Performance reads,
-//! with every other figure held to what those reads gave before the rule.
-//! Every transcript is synthetic and every db lives in a temp dir.
+//! day, with its outcome or report and no cost, tokens or time. (One stamped
+//! in full, all at one instant, still counts on none.) Checked over random
+//! histories in the Audit and Performance reads, with every other figure
+//! held to what those reads gave before the rule. Every transcript is
+//! synthetic and every db lives in a temp dir.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -12,9 +14,10 @@ use std::sync::Arc;
 use jiff::{Timestamp, tz::TimeZone};
 use rusqlite::Connection;
 use serde_json::{Value, json};
+use strate_core::discovery::discover;
 use strate_core::store::Store;
 use strate_core::store::views::{
-    Audit, AuditFilter, AuditNode, NodeKind, Performance, audit, performance,
+    AgentRow, Audit, AuditFilter, AuditNode, NodeKind, Performance, audit, performance,
 };
 use strate_core::tail::{Batch, Checkpoint, FileIdentity, TailEvent};
 use strate_core::time::local_day;
@@ -56,6 +59,9 @@ enum End {
     Blocked,
     Failed,
     Killed,
+    /// Its result came back in the foreground: finished, no notification.
+    Returned,
+    /// Nothing says it finished.
     Silent,
 }
 
@@ -68,6 +74,8 @@ struct Worker {
     /// The local days of its first and last stamped record; `None` with no
     /// stamped record.
     days: Option<(String, String)>,
+    /// One stamped record and no request with it: a dispatch the rule adds.
+    bare: bool,
 }
 
 fn stamp(ms: i64) -> String {
@@ -97,6 +105,53 @@ fn notified(uuid: String, at: i64, agent: &str, status: &str) -> Value {
     let mut r = user(uuid, at, text.into());
     r["origin"] = json!({"kind": "task-notification"});
     r
+}
+
+/// A prompt you typed.
+fn typed(uuid: String, at: i64) -> Value {
+    let mut r = user(uuid, at, "Amet.".into());
+    r["origin"] = json!({"kind": "human"});
+    r
+}
+
+/// The main agent's dispatch `id`, and its result: with `launched`, only that
+/// the worker started.
+fn dispatch(id: &str, at: i64) -> Value {
+    json!({"type": "assistant", "uuid": format!("{id}-call"), "timestamp": stamp(at),
+        "message": {"id": format!("msg-{id}"), "model": "<synthetic>",
+            "content": [{"type": "tool_use", "id": id, "name": "Agent", "input": {}}]}})
+}
+
+fn result(id: &str, at: i64, launched: bool) -> Value {
+    let mut r = user(
+        format!("{id}-result"),
+        at,
+        json!([{"type": "tool_result", "tool_use_id": id, "content": "Lorem."}]),
+    );
+    r["toolUseResult"] = json!({"status": if launched { "async_launched" } else { "completed" }});
+    r
+}
+
+/// Writes and ingests `path`'s records; a worker's meta.json ties it to its
+/// `dispatch`.
+fn ingest(store: &mut Store, path: &Path, dispatch: Option<&str>, records: Vec<Value>) {
+    std::fs::create_dir_all(path.parent().expect("a dir")).expect("dir");
+    let text: String = records.iter().map(|r| format!("{r}\n")).collect();
+    std::fs::write(path, text).expect("transcript");
+    if let Some(id) = dispatch {
+        let meta = json!({"agentType": "impl", "toolUseId": id});
+        std::fs::write(path.with_extension("meta.json"), meta.to_string()).expect("meta");
+    }
+    store.ingest(&batch(path, records)).expect("ingest");
+}
+
+/// Reads the agent graph off the files [`ingest`] wrote.
+fn finish(t: &Temp, mut store: Store) -> Connection {
+    store
+        .ingest_graph(&discover(t.path()).expect("discover"))
+        .expect("graph");
+    drop(store);
+    Store::open_reader(t.db()).expect("reader")
 }
 
 fn transcript(t: &Temp, sid: &str, agent: Option<&str>) -> PathBuf {
@@ -181,9 +236,11 @@ fn history(t: &Temp, seed: u64, holes: bool) -> (Connection, Vec<Worker>) {
                 End::Blocked,
                 End::Failed,
                 End::Killed,
+                End::Returned,
                 End::Silent,
             ];
-            let end = ends[rng.below(5) as usize];
+            let began = at;
+            let end = ends[rng.below(6) as usize];
             let mut records = vec![user(id(0), at, "Dolor.".into())];
             let replies = 1 + rng.below(4);
             for n in 1..=replies {
@@ -200,32 +257,51 @@ fn history(t: &Temp, seed: u64, holes: bool) -> (Connection, Vec<Worker>) {
                 End::Completed | End::Blocked => Some("completed"),
                 End::Failed => Some("failed"),
                 End::Killed => Some("killed"),
-                End::Silent => None,
+                End::Returned | End::Silent => None,
             };
+            let call = format!("toolu-{s}-{w}");
+            main.push(dispatch(&call, began));
+            main.push(match end {
+                End::Returned => result(&call, at + MIN, false),
+                _ => result(&call, began + 1000, true),
+            });
             main.extend(status.map(|status| notified(id(99), at + MIN, &agent, status)));
+            if !rng.one_in(3) {
+                let next = at + (2 + rng.below(90)) * MIN;
+                main.push(typed(id(100), next));
+            }
             if holes {
                 drop_stamps(&mut hole, &mut records);
             }
-            let days: Vec<String> = records
+            let stamped: Vec<(i64, bool)> = records
                 .iter()
-                .filter_map(|r| r["timestamp"].as_str()?.parse::<Timestamp>().ok())
-                .filter_map(|at| local_day(&tz, at.as_millisecond()))
+                .filter_map(|r| {
+                    let at = r["timestamp"].as_str()?.parse::<Timestamp>().ok()?;
+                    Some((at.as_millisecond(), r["message"]["model"] == HAIKU))
+                })
+                .collect();
+            let days: Vec<String> = stamped
+                .iter()
+                .filter_map(|&(at, _)| local_day(&tz, at))
                 .collect();
             workers.push(Worker {
                 key: format!("{sid}/{agent}"),
                 end,
                 days: days.first().cloned().zip(days.last().cloned()),
+                bare: matches!(stamped[..], [(_, false)]),
             });
-            store
-                .ingest(&batch(&transcript(t, &sid, Some(&agent)), records))
-                .expect("worker");
+            ingest(
+                &mut store,
+                &transcript(t, &sid, Some(&agent)),
+                Some(&call),
+                records,
+            );
         }
-        store
-            .ingest(&batch(&transcript(t, &sid, None), main))
-            .expect("session");
+        // The title first, then in order of time.
+        main.sort_by(|a, b| a["timestamp"].as_str().cmp(&b["timestamp"].as_str()));
+        ingest(&mut store, &transcript(t, &sid, None), None, main);
     }
-    drop(store);
-    (Store::open_reader(t.db()).expect("reader"), workers)
+    (finish(t, store), workers)
 }
 
 fn read(db: &Connection, from: &str, to: &str) -> (Audit, Performance) {
@@ -264,7 +340,7 @@ fn tally<'a>(workers: impl Iterator<Item = &'a Worker>) -> [i64; 5] {
             End::Completed => 1,
             End::Blocked => 2,
             End::Failed | End::Killed => 3,
-            End::Silent => 4,
+            End::Returned | End::Silent => 4,
         }] += 1;
     }
     out
@@ -351,68 +427,256 @@ fn figures(a: &Audit, p: &Performance) -> [i64; 9] {
     ]
 }
 
-/// Per seed: [`figures`] and [`counted`] with every stamp in place, then
-/// [`figures`] with holes, as main at a16799b (before the rule) read them.
-const MAIN: [([i64; 9], [i64; 5], [i64; 9]); 8] = [
+/// How the dispatches ended: all, completed, blocked, failed, no report,
+/// running, then the Bottleneck's blocked reports and blocked min.
+fn endings(p: &Performance) -> [i64; 8] {
+    let days = &p.bottleneck.days;
+    let sum = |of: fn(&AgentRow) -> i64| p.agents.iter().map(of).sum::<i64>();
+    [
+        sum(|a| a.dispatches),
+        sum(|a| a.completed),
+        sum(|a| a.blocked),
+        sum(|a| a.failed),
+        sum(|a| a.no_report),
+        sum(|a| a.running),
+        days.iter().map(|d| d.blocked_reports).sum(),
+        days.iter().map(|d| d.blocked_ms).sum::<i64>() / MIN,
+    ]
+}
+
+/// What the rule adds to [`endings`]: each bare dispatch, how it ended, and
+/// a blocked one's report. One the store never heard finish has no outcome
+/// yet, however old its prompt; and no blocked time, as nothing says when it
+/// went quiet.
+fn added(workers: &[Worker]) -> [i64; 8] {
+    let mut out = [0; 8];
+    for w in workers.iter().filter(|w| w.bare) {
+        out[0] += 1;
+        out[match w.end {
+            End::Completed => 1,
+            End::Blocked => 2,
+            End::Failed | End::Killed => 3,
+            End::Returned => 4,
+            End::Silent => 5,
+        }] += 1;
+        out[6] += i64::from(w.end == End::Blocked);
+    }
+    out
+}
+
+/// Per seed, [`figures`] and [`endings`] with every stamp in place, then with
+/// holes, as main at a16799b (before the rule) read them.
+type Reading = ([i64; 9], [i64; 8]);
+const MAIN: [(Reading, Reading); 12] = [
     (
-        [6, 40000, 24000, 4345, 3653, 96, 0, 40000, 0],
-        [9, 1, 3, 4, 1],
-        [6, 16000, 9600, 3548, 982, 33, 0, 16000, 0],
+        (
+            [3, 34000, 20400, 5880, 1233, 128, 20, 34000, 20],
+            [8, 2, 1, 1, 4, 0, 1, 1],
+        ),
+        (
+            [3, 22000, 13200, 5081, 289, 81, 13, 22000, 13],
+            [6, 2, 0, 1, 3, 0, 0, 0],
+        ),
     ),
     (
-        [2, 4000, 2400, 2702, 11, 13, 0, 4000, 0],
-        [1, 0, 0, 1, 0],
-        [2, 4000, 2400, 2702, 11, 13, 0, 4000, 0],
+        (
+            [1, 4000, 2400, 2707, 11, 18, 5, 4000, 5],
+            [1, 0, 1, 0, 0, 0, 1, 1],
+        ),
+        (
+            [1, 4000, 2400, 2707, 11, 18, 5, 4000, 5],
+            [1, 0, 1, 0, 0, 0, 1, 1],
+        ),
     ),
     (
-        [2, 10000, 6000, 1760, 484, 31, 0, 10000, 0],
-        [3, 0, 2, 1, 0],
-        [2, 6000, 3600, 1759, 465, 11, 0, 6000, 0],
+        (
+            [1, 6000, 3600, 2223, 1293, 21, 3, 6000, 3],
+            [3, 0, 1, 1, 0, 1, 1, 28],
+        ),
+        (
+            [1, 2000, 1200, 1759, 457, 15, 0, 2000, 0],
+            [1, 0, 1, 0, 0, 0, 1, 28],
+        ),
     ),
     (
-        [2, 12000, 7200, 2419, 567, 44, 0, 12000, 0],
-        [5, 0, 0, 5, 0],
-        [2, 10000, 6000, 2418, 548, 22, 0, 10000, 0],
+        (
+            [1, 18000, 10800, 3115, 2173, 52, 5, 18000, 5],
+            [5, 3, 0, 1, 1, 0, 0, 0],
+        ),
+        (
+            [1, 12000, 7200, 3067, 2156, 35, 5, 12000, 5],
+            [4, 2, 0, 1, 1, 0, 0, 0],
+        ),
     ),
     (
-        [3, 22000, 13200, 3380, 1417, 47, 0, 22000, 0],
-        [6, 1, 3, 1, 1],
-        [3, 16000, 9600, 2386, 222, 43, 0, 16000, 0],
+        (
+            [2, 34000, 20400, 2802, 2013, 86, 0, 34000, 0],
+            [6, 2, 0, 2, 2, 0, 0, 0],
+        ),
+        (
+            [2, 26000, 15600, 2560, 887, 53, 0, 26000, 0],
+            [5, 2, 0, 1, 2, 0, 0, 0],
+        ),
     ),
     (
-        [6, 34000, 20400, 3411, 5226, 90, 0, 34000, 0],
-        [8, 2, 1, 3, 2],
-        [6, 16000, 9600, 3088, 2324, 21, 0, 16000, 0],
+        (
+            [3, 42000, 25200, 7113, 5165, 147, 27, 42000, 27],
+            [11, 1, 5, 3, 2, 0, 5, 147],
+        ),
+        (
+            [3, 16000, 9600, 4461, 1855, 72, 8, 16000, 8],
+            [5, 0, 2, 2, 1, 0, 2, 81],
+        ),
     ),
     (
-        [3, 32000, 19200, 2640, 76, 79, 0, 32000, 0],
-        [5, 0, 0, 1, 4],
-        [3, 20000, 12000, 398, 52, 35, 0, 20000, 0],
+        (
+            [2, 30000, 18000, 3134, 1549, 97, 17, 30000, 17],
+            [7, 1, 1, 4, 1, 0, 1, 0],
+        ),
+        (
+            [2, 22000, 13200, 2576, 1126, 70, 17, 22000, 17],
+            [4, 0, 1, 2, 1, 0, 0, 0],
+        ),
     ),
     (
-        [5, 26000, 15600, 5040, 1634, 117, 0, 26000, 0],
-        [12, 1, 4, 6, 1],
-        [4, 10000, 6000, 5039, 87, 47, 0, 10000, 0],
+        (
+            [3, 46000, 27600, 4314, 4506, 129, 15, 46000, 15],
+            [10, 3, 1, 3, 2, 1, 1, 1],
+        ),
+        (
+            [3, 24000, 14400, 2478, 2385, 67, 15, 24000, 15],
+            [4, 2, 0, 1, 1, 0, 0, 0],
+        ),
+    ),
+    (
+        (
+            [3, 42000, 25200, 4468, 2481, 123, 9, 42000, 9],
+            [10, 2, 2, 4, 2, 0, 2, 69],
+        ),
+        (
+            [3, 20000, 12000, 4468, 1216, 70, 9, 20000, 9],
+            [7, 2, 1, 2, 2, 0, 1, 39],
+        ),
+    ),
+    (
+        (
+            [1, 16000, 9600, 2087, 1348, 41, 3, 16000, 3],
+            [4, 0, 1, 1, 2, 0, 1, 15],
+        ),
+        (
+            [1, 2000, 1200, 0, 0, 8, 3, 2000, 3],
+            [0, 0, 0, 0, 0, 0, 0, 0],
+        ),
+    ),
+    (
+        (
+            [1, 8000, 4800, 602, 281, 13, 0, 8000, 0],
+            [1, 0, 0, 1, 0, 0, 0, 0],
+        ),
+        (
+            [1, 2000, 1200, 0, 0, 1, 0, 2000, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0],
+        ),
+    ),
+    (
+        (
+            [3, 30000, 18000, 4494, 2306, 76, 0, 30000, 0],
+            [8, 3, 2, 0, 3, 0, 2, 2409],
+        ),
+        (
+            [3, 14000, 8400, 4403, 1069, 32, 0, 14000, 0],
+            [2, 2, 0, 0, 0, 0, 0, 0],
+        ),
     ),
 ];
 
 #[test]
 fn everything_but_the_new_dispatches_reads_as_before() {
-    let mut got = Vec::new();
-    for seed in 100..108 {
+    let (mut got, mut want) = (Vec::new(), Vec::new());
+    let mut new = [0; 8];
+    for seed in 100..112 {
         let t = Temp::new(&format!("as-before-{seed}"));
         let (db, _) = history(&t, seed, false);
         let (a, p) = read(&db, ALL.0, ALL.1);
         let t = Temp::new(&format!("as-before-holes-{seed}"));
-        let (db, _) = history(&t, seed, true);
+        let (db, workers) = history(&t, seed, true);
         let (b, q) = read(&db, ALL.0, ALL.1);
-        got.push((figures(&a, &p), counted(&p), figures(&b, &q)));
+        got.push((
+            (figures(&a, &p), endings(&p)),
+            (figures(&b, &q), endings(&q)),
+        ));
+        let add = added(&workers);
+        let (all, (holed, mut ends)) = MAIN[seed as usize - 100];
+        for i in 0..add.len() {
+            ends[i] += add[i];
+            new[i] += add[i];
+        }
+        want.push((all, (holed, ends)));
     }
-    assert_eq!(got, MAIN);
+    assert_eq!(got, want);
+    assert!(new[..7].iter().all(|&n| n > 0), "every ending: {new:?}");
+}
+
+/// The worker of a session that opened 2026-10-02 09:50, dispatched at 10:00
+/// and answered at 14:05, that replied at 14:00 with `at` as the stamp; two
+/// hours later the session goes on. Its Performance.
+fn answered(name: &str, at: Option<&str>, status: Option<&str>) -> Performance {
+    let t = Temp::new(name);
+    let sid = "5e55e1e1-0000-4000-8000-0000000000c1";
+    let agent = "ac000000000000001";
+    let ten = T0 + DAY + 10 * 60 * MIN;
+    let mut reply = says("w-1".into(), ten + 240 * MIN, HAIKU, "NEEDS_CONTEXT: sit.");
+    match at {
+        Some(at) => reply["timestamp"] = at.into(),
+        None => drop(reply.as_object_mut().expect("a record").remove("timestamp")),
+    }
+    let mut main = vec![
+        user("p".into(), ten - 10 * MIN, "Lorem.".into()),
+        dispatch("toolu-1", ten),
+        result("toolu-1", ten + 1000, true),
+    ];
+    main.extend(status.map(|s| notified("n".into(), ten + 241 * MIN, agent, s)));
+    main.push(typed("q".into(), ten + 245 * MIN));
+    main.push(says("r".into(), ten + 365 * MIN, HAIKU, "Dolor."));
+    let mut store = Store::open_in(t.db(), TORONTO).expect("open");
+    let records = vec![user("w-0".into(), ten, "Dolor.".into()), reply];
+    ingest(
+        &mut store,
+        &transcript(&t, sid, Some(agent)),
+        Some("toolu-1"),
+        records,
+    );
+    ingest(&mut store, &transcript(&t, sid, None), None, main);
+    read(&finish(&t, store), "2026-10-02", "2026-10-02").1
+}
+
+#[test]
+fn an_unstamped_blocked_reply_is_a_report_with_no_blocked_time() {
+    let stamped = stamp(T0 + DAY + 14 * 60 * MIN);
+    let read = |name, at| endings(&answered(name, at, Some("completed")));
+    // To the notification at 14:01; then the session waits for your prompt.
+    assert_eq!(read("blocked", Some(&stamped)), [1, 0, 1, 0, 0, 0, 1, 1]);
+    let unknown = [1, 0, 1, 0, 0, 0, 1, 0];
+    assert_eq!(read("blocked-missing", None), unknown);
+    assert_eq!(read("blocked-empty", Some("")), unknown);
+    assert_eq!(read("blocked-junk", Some("not a time")), unknown);
+}
+
+/// Its prompt's age says nothing of a worker whose reply has no stamp.
+#[test]
+fn an_unstamped_reply_with_no_outcome_is_not_yet_a_missing_report() {
+    let stamped = stamp(T0 + DAY + 14 * 60 * MIN);
+    let read = |name, at, status| endings(&answered(name, at, status));
+    let (no_report, running) = ([1, 0, 0, 0, 1, 0, 0, 0], [1, 0, 0, 0, 0, 1, 0, 0]);
+    assert_eq!(read("quiet", Some(&stamped), None), no_report);
+    assert_eq!(read("quiet-missing", None, None), running);
+    assert_eq!(read("quiet-junk", Some("not a time"), None), running);
+    // Notified with a status that is no outcome: finished all the same.
+    assert_eq!(read("quiet-finished", None, Some("stopped")), no_report);
 }
 
 /// A session with $1 of work on `lab`#1, closed, and three empty worker
-/// cells: `a1` (failed) charged #2, closed, and `a2` (still running) charged
+/// cells: `a1` (failed) charged #2, closed, and `a2` (no outcome yet) charged
 /// #3, open, each with an unstamped reply; and `a3`, stamped in full and
 /// never answered.
 const ELSEWHERE: &str = "
