@@ -7,7 +7,8 @@
 //!   main-agent active time (all the work charged to it, in the range or
 //!   not), plus the range's spend with no outcome yet.
 //! - Agents: per role and model, each dispatch with a cell in the range
-//!   once, by outcome; main-agent rows per role and model, flagged.
+//!   once, by outcome (one with a stamped prompt and an unstamped reply too:
+//!   the day rule is [`Cells::load`]'s); main-agent rows per role and model, flagged.
 //! - Bottleneck: per local day and repo, your own time in the loop, a
 //!   blocked proxy (a blocked dispatch's last record to its parent's next
 //!   typed prompt or Agent/SendMessage dispatch, on the day it went quiet),
@@ -516,11 +517,13 @@ impl Read<'_> {
         }
     }
 
-    /// Each subagent with a cell in the range, once, in cell order.
+    /// Each subagent with a cell in the range, once, in cell order, then
+    /// those with a bare one ([`Cells::bare`]).
     fn dispatches(&self, cells: &Cells, in_range: &[&Cell]) -> Vec<Dispatch<'_>> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for cell in in_range {
+        let bare = cells.bare.iter().filter(|c| self.range.holds(&c.day));
+        for cell in in_range.iter().copied().chain(bare) {
             let Some(agent_id) = &cell.agent_id else {
                 continue;
             };

@@ -16,6 +16,10 @@ use crate::time::parse_timestamp;
 pub(crate) struct Cells {
     /// In day order, the main agent's first.
     pub(crate) list: Vec<Cell>,
+    /// The cells that count their dispatch and nothing else, in day order:
+    /// see [`Cells::load`]. Apart from `list`, so that no $, time, session,
+    /// issue or PR is ever read from one.
+    pub(crate) bare: Vec<Cell>,
     /// The repos the range's cells are charged in, whatever the repo
     /// filter.
     pub(crate) repos: BTreeSet<String>,
@@ -66,6 +70,16 @@ pub(crate) struct Time {
     pub(crate) ask_ms: i64,
 }
 
+impl Share {
+    /// What a bare cell adds: its dispatch.
+    fn dispatch() -> Self {
+        Self {
+            agents: 1,
+            ..Self::default()
+        }
+    }
+}
+
 /// One `audit_cells` row, read by column name.
 struct CellRow {
     session_id: String,
@@ -105,6 +119,20 @@ impl CellRow {
             peer_messages: r.get("peer_messages")?,
         })
     }
+
+    /// Whether it is a subagent's cell with nothing in it: every stamped
+    /// record it has is at one instant, and none is a request or a peer
+    /// message. It is then the only cell with a day the subagent has.
+    fn is_empty(&self) -> bool {
+        self.agent_id.is_some()
+            && self.wall_ms == 0
+            && self.own.active_ms == 0
+            && self.own.wait_ms == 0
+            && self.cost_usd.is_none()
+            && self.unpriced == 0
+            && self.tokens == Tokens::default()
+            && self.peer_messages == 0
+    }
 }
 
 impl Cells {
@@ -112,10 +140,20 @@ impl Cells {
     /// subagent counts on its first cell in the filter. Idle-only cells are
     /// left out: they add nothing, and would show a session on a day it
     /// only sat open.
+    ///
+    /// The day rule: a dispatch counts on the local days its stamped records
+    /// span, first to last, and one with no usable stamp counts on none.
+    /// Every day of a span with a width has a cell with a wall time. When
+    /// the reply has no usable stamp, though, the prompt's may be the only
+    /// one left: a cell with a day but no width, and the reply's cost under
+    /// no day. Such a cell goes in [`Cells::bare`], where it counts its
+    /// dispatch on that day and adds nothing else. An empty cell whose
+    /// dispatch has every stamp (it was never answered) is left out.
     pub(crate) fn load(conn: &Connection, gh: &Gh, filter: &AuditFilter) -> Result<Self> {
         let (from, to) = (day(&filter.from)?, day(&filter.to)?);
         let mut out = Self {
             list: Vec::new(),
+            bare: Vec::new(),
             repos: BTreeSet::new(),
             unlinked: false,
             charges: Charges::load(conn)?,
@@ -136,26 +174,21 @@ impl Cells {
                  AND NOT (active_ms = 0 AND wait_ms = 0 AND cost_usd IS NULL AND unpriced = 0
                      AND input_tokens + output_tokens + cache_read_tokens
                          + cache_write_tokens = 0
-                     AND peer_messages = 0
-                     AND (agent_id IS NULL OR wall_ms = 0))
+                     AND peer_messages = 0 AND agent_id IS NULL)
              ORDER BY day, agent_id IS NOT NULL, agent_id, session_id, model, id",
         )?;
         let mut rows = stmt.query([from, to])?;
+        let mut empty = Vec::new();
         while let Some(r) = rows.next()? {
             let row = CellRow::read(r)?;
-            let charge = out.charges.of(&row.session_id, row.agent_id.as_deref());
-            let at = out.row(conn, gh, &row.session_id, charge)?;
-            match out.rows[at].place.repo() {
-                Some(repo) if !out.repos.contains(repo) => {
-                    out.repos.insert(repo.to_string());
-                }
-                Some(_) => {}
-                None => out.unlinked = true,
-            }
-            let slug = out.rows[at].place.repo().unwrap_or("");
-            if !filter.repos.is_empty() && !filter.repos.iter().any(|r| r == slug) {
+            if row.is_empty() {
+                empty.push(row);
                 continue;
             }
+            let charge = out.charges.of(&row.session_id, row.agent_id.as_deref());
+            let Some(at) = out.wanted_row(conn, gh, filter, &row.session_id, charge)? else {
+                continue;
+            };
             out.lead(at, &row.session_id);
             let first_in_row = seen_sessions.insert((row.session_id.clone(), charge));
             let mut share = Share {
@@ -187,7 +220,59 @@ impl Cells {
                 share,
             });
         }
+        // Last, so a chain row with other cells keeps the lead they gave it.
+        let led = out.rows.len();
+        for row in empty {
+            let Some(agent_id) = row.agent_id else {
+                continue;
+            };
+            if !lacks_a_stamp(conn, &row.session_id, &agent_id)? {
+                continue;
+            }
+            let charge = out.charges.of(&row.session_id, Some(&agent_id));
+            let Some(at) = out.wanted_row(conn, gh, filter, &row.session_id, charge)? else {
+                continue;
+            };
+            if at >= led {
+                out.lead(at, &row.session_id);
+            }
+            out.agents
+                .entry((row.session_id.clone(), agent_id.clone()))
+                .or_insert_with(|| Agent::unknown(&agent_id));
+            out.bare.push(Cell {
+                session_id: row.session_id,
+                agent_id: Some(agent_id),
+                row: at,
+                day: row.day,
+                model: row.model,
+                share: Share::dispatch(),
+            });
+        }
         Ok(out)
+    }
+
+    /// The chain row of a cell of `session_id` in `charge`, its repo noted
+    /// for the filter to pick from; `None` when the filter leaves it out.
+    fn wanted_row(
+        &mut self,
+        conn: &Connection,
+        gh: &Gh,
+        filter: &AuditFilter,
+        session_id: &str,
+        charge: Option<i64>,
+    ) -> Result<Option<usize>> {
+        let at = self.row(conn, gh, session_id, charge)?;
+        let repo = self.rows[at].place.repo();
+        match repo {
+            Some(repo) if !self.repos.contains(repo) => {
+                self.repos.insert(repo.to_string());
+            }
+            Some(_) => {}
+            None => self.unlinked = true,
+        }
+        let slug = repo.unwrap_or("");
+        let wanted = filter.repos.is_empty() || filter.repos.iter().any(|r| r == slug);
+        Ok(wanted.then_some(at))
     }
 
     /// Makes `session_id` lead chain row `at` when it starts before the
@@ -304,6 +389,25 @@ impl Cells {
         }
         out
     }
+}
+
+/// [`lacks_a_stamp`]'s query. Only prompts and replies: some bookkeeping
+/// records never carry a stamp.
+const STAMPS_SQL: &str = "SELECT timestamp FROM events
+     WHERE session_id = ?1 AND agent_id = ?2 AND type IN ('user', 'assistant')";
+
+/// Whether a prompt or reply of the subagent `agent_id` has no usable
+/// timestamp.
+fn lacks_a_stamp(conn: &Connection, session_id: &str, agent_id: &str) -> Result<bool> {
+    let mut stmt = conn.prepare_cached(STAMPS_SQL)?;
+    let mut rows = stmt.query([session_id, agent_id])?;
+    while let Some(r) = rows.next()? {
+        let at: Option<String> = r.get(0)?;
+        if at.as_deref().and_then(parse_timestamp).is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `s` when it is a `YYYY-MM-DD` day.
@@ -775,6 +879,23 @@ mod tests {
         let by_index =
             "SEARCH e USING COVERING INDEX events_timeline (session_id=? AND agent_id=?)";
         assert_eq!(plan.matches(by_index).count(), 2, "{plan}");
+        drop(conn);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// A subagent's stamps are read by its key: every empty cell of the
+    /// store looks them up in the performance read.
+    #[test]
+    fn a_subagents_stamps_are_read_by_index() {
+        let dir = test_dir("stamps-plan");
+        let db = dir.join("strate.db");
+        drop(Store::open(&db).expect("open"));
+        let conn = Store::open_reader(&db).expect("reader");
+        let plan = query_plan(&conn, STAMPS_SQL).join("\n");
+        assert!(
+            plan.starts_with("SEARCH events USING INDEX events_agent"),
+            "{plan}"
+        );
         drop(conn);
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
