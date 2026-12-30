@@ -1506,6 +1506,17 @@ fn fork_opening(id: &str) -> [Value; 2] {
     ]
 }
 
+/// Writes the meta.json of `s1`'s worker `id`, which links it as its first
+/// record is stored, ahead of any graph.
+fn with_meta(h: &Home, id: &str) {
+    let path = h
+        .transcript("s1", Some(id))
+        .with_file_name(format!("agent-{id}.meta.json"));
+    std::fs::create_dir_all(path.parent().expect("dir")).expect("dirs");
+    let meta = json!({"toolUseId": format!("toolu_{id}")});
+    std::fs::write(path, meta.to_string()).expect("meta");
+}
+
 /// Whether worker `w` is finished and in background.
 fn lane_of(h: &Home) -> (bool, bool) {
     let a = h.agent("s1", Some("w"));
@@ -1549,9 +1560,34 @@ fn a_dispatch_finds_its_result_in_a_fork_that_was_read_first() {
     assert_eq!(lane_of(&h), (false, true));
 }
 
+/// The same for a worker linked from its meta, whose dispatch its own
+/// session holds: only the result was read from the fork first. Its own
+/// placeholder result, stored before the link or not at all, changes nothing.
+#[test]
+fn a_worker_linked_from_its_meta_finds_its_result_in_a_fork() {
+    let copied = [
+        with_uuid("u1", shell("10:00:00", "w", "Agent", "")),
+        with_uuid("u2", async_launched("10:00:02", "w")),
+    ];
+    for early in [0, 2] {
+        let mut h = Home::new("fork-meta-link");
+        with_meta(&h, "w");
+        h.feed("s1", Some("w"), &fork_opening("w")[..early]);
+        h.feed("s1", None, &copied[..1]);
+        h.feed("s2", None, &copied);
+        h.feed("s1", None, &copied[1..]);
+        h.feed("s1", Some("w"), &[prompt("10:00:03")]);
+        h.graph(vec![h.dispatched("s1", "w", orchestrator("s1"), None)]);
+        assert_eq!(lane_of(&h), (false, true), "{early} read early");
+        h.store.rebuild_model().expect("rebuild");
+        assert_eq!(lane_of(&h), (false, true), "{early} read early, rebuilt");
+    }
+}
+
 /// Workers dispatched in the foreground, in the background and as a fork,
 /// their session forked twice, read in random pieces and file order with
-/// the graph stored at a random point: every order equals its own rebuild
+/// the graph stored at a random point, their metas on disk (and
+/// the mains read first, the graph last) for every other seed: every order equals its own rebuild
 /// and the first one.
 #[test]
 fn dispatch_results_read_in_any_order_equal_a_rebuild() {
@@ -1568,13 +1604,14 @@ fn dispatch_results_read_in_any_order_equal_a_rebuild() {
     .enumerate()
     .map(|(i, value)| with_uuid(&format!("u{i}"), value))
     .collect();
-    let files: [(&str, Option<&str>, Vec<Value>); 6] = [
+    let files: [(&str, Option<&str>, Vec<Value>); 7] = [
         ("s1", None, main.clone()),
         ("s2", None, main[..4].to_vec()),
         ("s3", None, main[..6].to_vec()),
         ("s1", Some("w"), fork_opening("w").to_vec()),
         ("s1", Some("fg"), vec![prompt("10:01:01")]),
         ("s1", Some("bg"), vec![prompt("10:03:02")]),
+        ("s1", Some("open"), vec![prompt("10:04:01")]),
     ];
     let lanes = |h: &Home| {
         ["w", "fg", "bg", "open"].map(|id| {
@@ -1588,7 +1625,9 @@ fn dispatch_results_read_in_any_order_equal_a_rebuild() {
         ("bg", false, true),
         ("open", false, false),
     ];
-    for seed in 1..=60u64 {
+    // The last three (about 1 seed in 90 does) read a result from a fork
+    // between its dispatch and a worker linked from its meta.
+    for seed in (1..=60u64).chain([236, 332, 364]) {
         // xorshift64, so a failing seed names its order.
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut below = |n: usize| {
@@ -1598,8 +1637,14 @@ fn dispatch_results_read_in_any_order_equal_a_rebuild() {
             (state % n as u64) as usize
         };
         let mut h = Home::new("dispatch-any-order");
+        let metas = seed % 2 == 0;
+        if metas {
+            for id in ["w", "fg", "bg", "open"] {
+                with_meta(&h, id);
+            }
+        }
         let mut left: Vec<_> = files.iter().map(|(s, a, v)| (*s, *a, &v[..])).collect();
-        let mut graph_in = below(12);
+        let mut graph_in = if metas { usize::MAX } else { below(12) };
         let mut linked = false;
         while !left.is_empty() || !linked {
             if !linked && (graph_in == 0 || left.is_empty()) {
@@ -1610,7 +1655,15 @@ fn dispatch_results_read_in_any_order_equal_a_rebuild() {
                 continue;
             }
             graph_in = graph_in.saturating_sub(1);
-            let at = below(left.len());
+            // With metas, the mains first and the graph last, as in a cold
+            // start: every worker is linked by then, so it adds no edge.
+            let main_left = left.iter().any(|(_, agent, _)| agent.is_none());
+            let at = loop {
+                let at = below(left.len());
+                if !(metas && main_left && left[at].1.is_some()) {
+                    break at;
+                }
+            };
             let (session, agent, lines) = left[at];
             let (now, later) = lines.split_at(1 + below(lines.len()));
             h.feed(session, agent, now);

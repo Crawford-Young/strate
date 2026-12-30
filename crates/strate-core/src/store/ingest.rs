@@ -211,6 +211,25 @@ const STORED_RESULT_SQL: &str = "UPDATE agents SET dispatch_result = (
                 AND instr(tool_results, ?2) > 0))
     WHERE id = ?1 AND dispatch_result IS NULL";
 
+/// The same for a result of tool_use `?2` stored under another session (a
+/// fork that was read first), for a subagent whose session holds none but in
+/// the worker's own transcript. A result is never older than its dispatch,
+/// so only the records from the dispatch's time on are read: few for a
+/// worker just started.
+const COPIED_RESULT_SQL: &str = concat!(
+    "UPDATE agents SET dispatch_result = coalesce((
+        SELECT CASE max(json_extract(e.raw, '$.toolUseResult.status') IS 'async_launched')
+            WHEN 1 THEN 'async_launched' WHEN 0 THEN 'answered' END
+        FROM events AS e INDEXED BY events_timestamp
+        WHERE e.timestamp >= (SELECT h.timestamp FROM events AS h WHERE h.id = ",
+    first_holder!("agents.session_id", "tool_uses", ""),
+    ") AND instr(e.tool_results, ?2) > 0), dispatch_result)
+    WHERE id = ?1 AND (dispatch_result IS NULL OR dispatch_result = 'answered' AND EXISTS (
+        SELECT 1 FROM events AS o WHERE o.session_id = agents.session_id
+            AND o.agent_id = agents.agent_id AND o.timestamp IS NOT NULL
+            AND instr(o.tool_results, ?2) > 0))"
+);
+
 /// Sets session `?1`'s start, its orchestrator's earliest record time. The
 /// records are walked in time order, ending at the orchestrator's first.
 const START_SQL: &str = "UPDATE sessions SET started_at = (SELECT min(e.timestamp) FROM events AS e
@@ -264,7 +283,11 @@ fn link_from_meta(
         return Ok(());
     };
     let tool_use_id = dispatcher.and(meta.tool_use_id.as_deref());
-    edge(conn, "dispatch", Some(parent), id, tool_use_id, None, None)?;
+    let linked = edge(conn, "dispatch", Some(parent), id, tool_use_id, None, None)?;
+    if let (true, Some(tool_use_id)) = (linked, tool_use_id) {
+        conn.prepare_cached(COPIED_RESULT_SQL)?
+            .execute(params![id, format!("\"{tool_use_id}\"")])?;
+    }
     Ok(())
 }
 
@@ -584,8 +607,8 @@ fn record(
             text("timestamp"),
         ])?;
     }
-    // A dispatch's tool_result: its subagent's dispatch result, the first
-    // stored (the graph's edge looks it up when it comes later).
+    // A dispatch's tool_result sets its subagent's dispatch result (an edge
+    // stored later looks it up).
     if let Some(results) = &acct.tool_results {
         let status = match value["toolUseResult"]["status"].as_str() {
             Some("async_launched") => "async_launched",
@@ -887,6 +910,10 @@ mod tests {
         let all = holder.into_iter().filter(|step| *step != "SCAN timed");
         let all: Vec<_> = std::iter::once(agent).chain(all).collect();
         assert_eq!(reads(STORED_RESULT_SQL), all);
+        // Another session's by time, from the dispatch on (`>`, not a scan).
+        let by_time = "SEARCH e USING INDEX events_timestamp (timestamp>?)";
+        let copied = reads(COPIED_RESULT_SQL);
+        assert!(copied.iter().any(|step| step == by_time), "{copied:?}");
         // In time order, so it ends at the orchestrator's first record.
         assert_eq!(
             query_plan(&conn, START_SQL),
@@ -1114,8 +1141,8 @@ mod tests {
         assert_eq!(parent.as_deref(), Some("w0"), "the only holder, untimed");
     }
 
-    /// A dispatch whose results were stored before its edge takes the first,
-    /// whether or not either record has a timestamp.
+    /// A dispatch whose results were stored before its edge takes
+    /// `async_launched` if any says so, in either order and whether or not either record has a timestamp.
     #[test]
     fn a_dispatch_linked_late_takes_its_launch_over_any_other_result() {
         for (first, later) in [(TIME, TIME), (None, TIME), (TIME, None), (None, None)] {

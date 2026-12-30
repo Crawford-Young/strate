@@ -74,6 +74,8 @@ use crate::discovery::launches;
 /// changes. v2 (#108) derives the launches and dispatch
 /// results; v3 (#133) refuses a message edge from a younger chain; v4
 /// (#113) derives the cloud launches.
+/// The next bump also repairs the `dispatch_result`s stored wrong before they
+/// stopped depending on file read order (#298).
 pub(super) const MODEL_VERSION: &str = "4";
 
 /// Where an agent runs.
