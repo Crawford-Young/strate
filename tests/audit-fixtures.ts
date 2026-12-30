@@ -47,6 +47,7 @@ export const audit = (children: AuditNode[], over: Partial<Audit> = {}): Audit =
   githubErrors: [],
   repos: [],
   unlinked: false,
+  undated: 0,
   ...over,
 })
 

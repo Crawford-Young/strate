@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 use strate_core::cost::Usage;
 use strate_core::discovery::discover;
 use strate_core::store::Store;
-use strate_core::store::views::{AuditFilter, SpanKind, TimelineDay, TimelineSpan, audit_timeline};
+use strate_core::store::views::{
+    AuditFilter, SpanKind, TimelineDay, TimelineSpan, audit, audit_timeline,
+};
 use strate_core::tail::{Batch, Checkpoint, FileIdentity, TailEvent};
 
 const TORONTO: &str = "America/Toronto";
@@ -774,4 +776,40 @@ fn the_default_open_stores_the_system_zone() {
         jiff::tz::TimeZone::get(&tz).is_ok(),
         "{tz} is a zone jiff knows"
     );
+}
+
+#[test]
+fn requests_in_no_range_are_counted_under_the_filter() {
+    let t = Temp::new("undated");
+    let mut store = Store::open_in(t.db(), TORONTO).expect("open");
+    let mut filter = AuditFilter {
+        from: "2000-01-01".into(),
+        to: "2100-01-01".into(),
+        repos: Vec::new(),
+    };
+    let at = Some("2026-10-03T12:00:00.000Z");
+    let dated = reply("r1", at, "req_1", HAIKU, tokens(1, 1));
+    store
+        .ingest(&batch(&transcript(&t, "s1", None), vec![dated]))
+        .expect("ingest");
+    let undated = |filter: &AuditFilter| audit(&reader(&t), filter).expect("audit").undated;
+    assert_eq!(undated(&filter), 0);
+
+    let mut malformed = reply("r3", None, "req_3", HAIKU, tokens(1, 1));
+    malformed["timestamp"] = json!("lorem");
+    let lines = vec![
+        reply("r2", None, "req_2", HAIKU, tokens(1, 1)),
+        // A streaming partial of the same request counts once.
+        reply("r2b", None, "req_2", HAIKU, tokens(1, 2)),
+        malformed,
+    ];
+    store
+        .ingest(&batch(&transcript(&t, "s2", None), lines))
+        .expect("ingest");
+    assert_eq!(undated(&filter), 2);
+    // In no repo: the Unlinked filter holds them, another repo's does not.
+    filter.repos = vec![String::new()];
+    assert_eq!(undated(&filter), 2);
+    filter.repos = vec!["acme/web".into()];
+    assert_eq!(undated(&filter), 0);
 }

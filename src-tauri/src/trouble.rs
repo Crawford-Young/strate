@@ -15,7 +15,7 @@ use crate::notices::Notice;
 const ERROR_CHARS: usize = 160;
 
 /// At most one notice each for the hooks, the `claude agents` listing, the
-/// database, an upgrade's step and the costs. `standing` is what startup said, `db` where the store is.
+/// database, an upgrade's step, the costs and the transcript lines left out. `standing` is what startup said, `db` where the store is.
 pub fn notices(health: &Health, standing: &[Notice], db: Option<&Path>) -> Vec<Notice> {
     let refused = refused(health);
     let told = standing.iter().any(|n| n.id == "read-only");
@@ -31,7 +31,8 @@ pub fn notices(health: &Health, standing: &[Notice], db: Option<&Path>) -> Vec<N
     let write = write.map(|(part, error)| self::write(part, error, db));
     let step = step.map(self::step);
     let costs = costs.map(self::costs);
-    [hooks, registry, write, step, costs]
+    let dropped = (health.dropped_lines > 0).then(|| dropped(health.dropped_lines));
+    [hooks, registry, write, step, costs, dropped]
         .into_iter()
         .flatten()
         .collect()
@@ -45,6 +46,20 @@ fn refused(health: &Health) -> Option<(Part, &WriteError)> {
     let mut all = writes.clone().chain(step);
     all.find(|(_, e)| e.cause.blocks())
         .or(writes.clone().next())
+}
+
+fn dropped(lines: i64) -> Notice {
+    let title = if lines == 1 {
+        "1 transcript line couldn't be read and was left out.".into()
+    } else {
+        format!("{lines} transcript lines couldn't be read and were left out.")
+    };
+    Notice {
+        id: "dropped",
+        title,
+        place: None,
+        detail: "Lines skipped by earlier versions of strate aren't counted.".into(),
+    }
 }
 
 fn hooks(busy: &HooksBusy) -> Notice {
@@ -629,5 +644,42 @@ mod tests {
             holder.execute_batch("ROLLBACK").expect("unlock");
             app.until(told, "written", |n| ids(n) == ["registry"]);
         }
+    }
+
+    #[test]
+    fn lines_left_out_are_one_notice_with_their_count() {
+        let said = |dropped_lines| {
+            let health = Health {
+                dropped_lines,
+                ..Health::default()
+            };
+            let list = notices(&health, &[], None);
+            list.into_iter()
+                .map(|n| (n.id, n.title))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(said(0), []);
+        let health = Health {
+            dropped_lines: 1,
+            ..Health::default()
+        };
+        assert_eq!(
+            notices(&health, &[], None)[0].detail,
+            "Lines skipped by earlier versions of strate aren't counted."
+        );
+        assert_eq!(
+            said(1),
+            [(
+                "dropped",
+                "1 transcript line couldn't be read and was left out.".into()
+            )]
+        );
+        assert_eq!(
+            said(3),
+            [(
+                "dropped",
+                "3 transcript lines couldn't be read and were left out.".into()
+            )]
+        );
     }
 }

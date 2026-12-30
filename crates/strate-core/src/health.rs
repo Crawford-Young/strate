@@ -32,6 +32,10 @@ pub struct Health {
     /// Hooks were asked for, but their port is taken: they are off until the
     /// engine's next try for it finds it free.
     pub hooks_busy: Option<HooksBusy>,
+    /// Transcript lines that could not be read (not JSON, not UTF-8, nested
+    /// too deep) and so are in nothing stored. Kept in the store; lines
+    /// passed by before it kept this count are not in it.
+    pub dropped_lines: i64,
 }
 
 /// The hook port that could not be listened on, and why.

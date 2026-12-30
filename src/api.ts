@@ -380,6 +380,8 @@ export interface Audit {
   repos: string[]
   /** Some window in the range is in no repo. */
   unlinked: boolean
+  /** The requests of the filter's repos with no usable time, so in no range's figures. */
+  undated: number
 }
 
 /** An Audit node's `[kind, key]` steps from the root (the root's own may lead). */

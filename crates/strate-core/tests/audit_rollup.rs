@@ -949,7 +949,14 @@ fn the_filter_and_tree_use_the_webview_shape() {
     keys.sort();
     assert_eq!(
         keys,
-        ["githubErrors", "headline", "repos", "root", "unlinked"]
+        [
+            "githubErrors",
+            "headline",
+            "repos",
+            "root",
+            "undated",
+            "unlinked"
+        ]
     );
     assert_eq!(
         value["githubErrors"][0]

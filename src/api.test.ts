@@ -188,6 +188,7 @@ describe('commands', () => {
       githubErrors: [{ repo: 'other', error: 'gh: not logged in' }],
       repos: ['demo', 'other'],
       unlinked: true,
+      undated: 0,
     }
     invokeMock.mockResolvedValueOnce(audit)
     await expect(auditRollup(filter)).resolves.toEqual(audit)

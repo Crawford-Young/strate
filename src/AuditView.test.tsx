@@ -1467,3 +1467,24 @@ describe('page structure', () => {
     expect(unpositioned(boxes)).toEqual([])
   })
 })
+
+describe('requests left out of the totals', () => {
+  const show = async (undated: number) => {
+    rollupMock.mockResolvedValue({ ...tree, undated })
+    render(<AuditView hidden={false} onBack={() => {}} />)
+    await flush()
+  }
+
+  it.each([
+    [1, '1 request has no usable time, so no date range’s totals include it.'],
+    [3, '3 requests have no usable time, so no date range’s totals include them.'],
+  ])('says how many (%i)', async (undated, line) => {
+    await show(undated)
+    expect(screen.getByRole('status')).toHaveTextContent(line)
+  })
+
+  it('says nothing when there are none', async () => {
+    await show(0)
+    expect(screen.queryByText(/no usable time/)).toBeNull()
+  })
+})

@@ -1345,7 +1345,13 @@ impl<F: FnMut()> Ingest<F> {
             writes.extend(waiting.map(|part| (part, why.clone())));
         }
         let said = self.failed_polls >= FAILED_POLLS;
+        // A failed read keeps the last count.
+        let dropped_lines = self
+            .store
+            .dropped_lines()
+            .unwrap_or_else(|_| self.progress.health().dropped_lines);
         let health = Health {
+            dropped_lines,
             registry_error: self.registry_error.clone().filter(|_| said),
             listed: self.listed,
             writes,

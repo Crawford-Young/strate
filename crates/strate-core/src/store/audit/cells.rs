@@ -26,6 +26,8 @@ pub(crate) struct Cells {
     pub(crate) repos: BTreeSet<String>,
     /// Some cell in the range is in no repo.
     pub(crate) unlinked: bool,
+    /// The filter's requests that are on no day.
+    pub(crate) undated: i64,
     charges: Charges,
     rows: Vec<ChainRow>,
     row_index: HashMap<RowKey, usize>,
@@ -161,6 +163,7 @@ impl Cells {
             bare: Vec::new(),
             repos: BTreeSet::new(),
             unlinked: false,
+            undated: 0,
             charges: Charges::load(conn)?,
             rows: Vec::new(),
             row_index: HashMap::new(),
@@ -253,6 +256,7 @@ impl Cells {
                 share: Share::dispatch(),
             });
         }
+        out.undated = out.count_undated(conn, gh, &filter.repos)?;
         Ok(out)
     }
 
@@ -278,6 +282,34 @@ impl Cells {
         let slug = repo.unwrap_or("");
         let wanted = filter.repos.is_empty() || filter.repos.iter().any(|r| r == slug);
         Ok(wanted.then_some(at))
+    }
+
+    /// The requests behind the cells with no day, of agents in `repos`
+    /// (empty: all).
+    fn count_undated(&mut self, conn: &Connection, gh: &Gh, repos: &[String]) -> Result<i64> {
+        let mut agents = conn.prepare_cached(
+            "SELECT DISTINCT session_id, agent_id FROM audit_cells WHERE day IS NULL",
+        )?;
+        let mut requests = conn.prepare_cached(
+            "SELECT timestamp FROM requests WHERE session_id = ?1 AND agent_id IS ?2",
+        )?;
+        let mut rows = agents.query([])?;
+        let mut count = 0;
+        while let Some(r) = rows.next()? {
+            let (session, agent): (String, Option<String>) = (r.get(0)?, r.get(1)?);
+            if !repos.is_empty() {
+                let charge = self.charges.of(&session, agent.as_deref());
+                let at = self.row(conn, gh, &session, charge)?;
+                let slug = self.rows[at].place.repo().unwrap_or("");
+                if !repos.iter().any(|r| r == slug) {
+                    continue;
+                }
+            }
+            for at in requests.query_map((&session, &agent), |r| r.get::<_, Option<String>>(0))? {
+                count += i64::from(at?.as_deref().and_then(parse_timestamp).is_none());
+            }
+        }
+        Ok(count)
     }
 
     /// Makes `session_id` lead chain row `at` when it starts before the
