@@ -1,0 +1,15 @@
+[package]
+name = "poll-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# point at a scratch worktree instrumented by instrument.py
+strate-core = { path = "WORKTREE/crates/strate-core" }
+serde_json = "1"
+
+[workspace]
+
+[profile.release]
+debug = false

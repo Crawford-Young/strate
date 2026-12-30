@@ -1,0 +1,93 @@
+first tabs() on the connection: 34.6 ms
+tabs=600 strip tabs=3
+
+## tab 1: drawn agents=1 edges=0 payload=183087 B needs_you=0
+read (ms)                                               median       p95
+0 POLL (1-4)                                            39.080    54.647
+1 tabs                                                  23.743    33.362
+1 tabs . chain_costs                                     0.951     1.151
+1 tabs . chain_index                                     2.552     3.584
+1 tabs . cloud_tabs                                      0.051     0.074
+1 tabs . listings                                        0.072     0.131
+1 tabs . names                                           1.038     1.358
+1 tabs . process_of(tab)                                 8.711    12.012
+1 tabs . tab_name                                        6.043     8.307
+1 tabs . tree                                            4.066     5.198
+1 tabs . waits                                           0.783     1.010
+2 needs_you                                              3.535     4.585
+2 needs_you . chain_index                                3.145     4.016
+3 live_graph                                            12.670    16.951
+3 live_graph . chain_agents                              1.092     1.369
+3 live_graph . chain_index                               2.878     3.554
+3 live_graph . effective_charge                          0.033     0.053
+3 live_graph . idle_notices(inside chain_agents)         0.045     0.072
+3 live_graph . listings                                  0.077     0.132
+3 live_graph . names                                     1.177     1.398
+3 live_graph . process_of(graph)                         0.037     0.053
+3 live_graph . session_totals                            0.175     0.232
+3 live_graph . spawn_parents                             3.289     4.801
+3 live_graph . tree                                      3.953     5.230
+3 live_graph . units                                     0.020     0.025
+4 serialize all three                                    0.334     0.451
+x spend_today (edge-deck)                                0.092     0.138
+
+## tab 5: drawn agents=1 edges=0 payload=183088 B needs_you=0
+read (ms)                                               median       p95
+0 POLL (1-4)                                            49.957    53.045
+1 tabs                                                  29.929    32.079
+1 tabs . chain_costs                                     1.029     1.121
+1 tabs . chain_index                                     3.339     3.514
+1 tabs . cloud_tabs                                      0.054     0.066
+1 tabs . listings                                        0.085     0.125
+1 tabs . names                                           1.190     1.289
+1 tabs . process_of(tab)                                10.560    11.479
+1 tabs . tab_name                                        7.230     7.844
+1 tabs . tree                                            4.810     5.162
+1 tabs . waits                                           0.883     0.960
+2 needs_you                                              4.143     4.433
+2 needs_you . chain_index                                3.638     3.899
+3 live_graph                                            15.486    16.255
+3 live_graph . chain_agents                              1.156     1.250
+3 live_graph . chain_index                               3.276     3.455
+3 live_graph . effective_charge                          0.036     0.047
+3 live_graph . idle_notices(inside chain_agents)         0.047     0.065
+3 live_graph . listings                                  0.075     0.131
+3 live_graph . names                                     1.224     1.315
+3 live_graph . process_of(graph)                         0.040     0.053
+3 live_graph . session_totals                            0.185     0.217
+3 live_graph . spawn_parents                             4.388     4.625
+3 live_graph . tree                                      4.805     5.021
+3 live_graph . units                                     0.024     0.028
+4 serialize all three                                    0.383     0.436
+x spend_today (edge-deck)                                0.096     0.123
+
+## tab 3: drawn agents=3 edges=2 payload=184137 B needs_you=0
+read (ms)                                               median       p95
+0 POLL (1-4)                                            52.499    57.319
+1 tabs                                                  30.183    33.149
+1 tabs . chain_costs                                     1.027     1.132
+1 tabs . chain_index                                     3.369     3.581
+1 tabs . cloud_tabs                                      0.054     0.069
+1 tabs . listings                                        0.066     0.122
+1 tabs . names                                           1.202     1.320
+1 tabs . process_of(tab)                                10.717    12.007
+1 tabs . tab_name                                        7.299     8.059
+1 tabs . tree                                            4.835     5.287
+1 tabs . waits                                           0.888     0.960
+2 needs_you                                              4.152     4.546
+2 needs_you . chain_index                                3.649     4.022
+3 live_graph                                            17.745    19.289
+3 live_graph . chain_agents                              1.164     1.266
+3 live_graph . chain_agents(unit)                        2.104     2.313
+3 live_graph . chain_index                               3.302     3.559
+3 live_graph . effective_charge                          0.052     0.071
+3 live_graph . idle_notices(inside chain_agents)         0.054     0.073
+3 live_graph . listings                                  0.075     0.142
+3 live_graph . names                                     1.237     1.363
+3 live_graph . process_of(graph)                         0.040     0.061
+3 live_graph . session_totals                            0.185     0.227
+3 live_graph . spawn_parents                             4.431     4.922
+3 live_graph . tree                                      4.854     5.242
+3 live_graph . units                                     0.026     0.030
+4 serialize all three                                    0.389     0.449
+x spend_today (edge-deck)                                0.096     0.119
