@@ -21,7 +21,14 @@ function field(cell: Cell): string {
  */
 const FORMULA = /^(?:[\t\r\n]|[\s\p{Cc}\p{Cf}]*[=+\-@\uFF1D\uFF0B\uFF0D\uFF20])/u
 
-const textField = (text: string) => field(FORMULA.test(text) ? `'${text}` : text)
+/**
+ * A spreadsheet that splits on `;` ignores the quotes around a whole field, and starts a cell at
+ * each `;` or line break inside it, so a formula there gets its `'` too.
+ */
+const INNER_FORMULA = /[;\r\n](?=[\s\p{Cc}\p{Cf}"]*[=+\-@\uFF1D\uFF0B\uFF0D\uFF20])/gu
+
+const textField = (text: string) =>
+  field((FORMULA.test(text) ? `'${text}` : text).replace(INNER_FORMULA, "$&'"))
 
 interface Flat {
   node: AuditNode
