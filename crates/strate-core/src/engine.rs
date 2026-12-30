@@ -3445,9 +3445,10 @@ mod tests {
             .expect("reading");
         let (batches_tx, batches) = unbounded();
         let (stop, worker) = run_loop(ingest, &root, batches);
-        batches_tx.send(caught_up(&root)).expect("sent");
+        // Not caught up, so no discovery wakes the loop.
         batches_tx.send(s1_batch(&root, 0, "00:00")).expect("sent");
-        thread::sleep(Duration::from_secs(1));
+        // The first try is over by then, and only its next one is to come.
+        thread::sleep(Duration::from_millis(2_500));
         assert!(size() > 0, "the reader keeps it");
         reader.execute_batch("COMMIT").expect("done reading");
         let started = Instant::now();

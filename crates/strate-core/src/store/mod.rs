@@ -169,9 +169,13 @@ impl Store {
                 Some(format!("unknown time zone {zone:?}: {e}")),
             )
         })?;
-        let mut wal = path.as_ref().as_os_str().to_owned();
+        let mut conn = Connection::open(&path)?;
+        // SQLite's own name for the file, which has any link resolved.
+        let mut wal = match conn.path() {
+            Some(real) => real.into(),
+            None => path.as_ref().as_os_str().to_owned(),
+        };
         wal.push("-wal");
-        let mut conn = Connection::open(path)?;
         // A start that fails leaves the database file as it was, and a -wal
         // beside it with all it held: `startup` may set them aside.
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
@@ -181,8 +185,9 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", true)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // Before the migrations too: a build that has the newer prices but
-        // not this schema could not open the store after them. Meta is v3's.
-        if version >= 3 {
+        // not this schema could not open the store after them. Meta is v3's,
+        // and what a newer schema keeps there is for `migrate` to refuse.
+        if (3..=migrate::MIGRATIONS.len() as i64).contains(&version) {
             account::refuse_newer(&conn)?;
         }
         migrate::migrate(&mut conn, migrate::MIGRATIONS)?;
@@ -400,10 +405,13 @@ impl Store {
         }
         // One `now` for every slice, so a session that fails is not due again.
         let now = Instant::now();
-        while self.settle(slice, now)? {
+        loop {
+            let more = self.settle(slice, now)?;
             self.trim_wal(Instant::now());
+            if !more {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
     /// Backs a first failed rollup or step off for `first` instead of 1 s.
@@ -699,7 +707,7 @@ mod tests {
     }
 
     /// One reader that never ends: a trim gives up soon and waits before
-    /// the next, and the store's own timeout is as it was.
+    /// the next. One that is through leaves the store's own timeout as it was.
     #[test]
     fn a_trim_a_reader_blocks_gives_up_soon_and_backs_off() {
         let mut s1 = S1::new("store-wal-blocked");
@@ -715,12 +723,6 @@ mod tests {
         let took = now.elapsed();
         assert!(took >= TRIM_WAIT / 2, "waits for readers: {took:?}");
         assert!(took < Duration::from_secs(1), "{took:?}");
-        let timeout: i64 = s1
-            .store
-            .conn
-            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
-            .expect("timeout");
-        assert_eq!(timeout, 5_000);
         let wait = s1.store.trim_wait(now).expect("owed");
         assert!(wait >= TRIM_AGAIN && wait < TRIM_AGAIN * 2, "{wait:?}");
         // Not due yet: no wait at all.
@@ -733,6 +735,12 @@ mod tests {
         s1.store.trim_wal(now + wait);
         assert_eq!(s1.store.trim_wait(now), None);
         assert_eq!(std::fs::metadata(wal).expect("wal").len(), 0);
+        let timeout: i64 = s1
+            .store
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .expect("timeout");
+        assert_eq!(timeout, 5_000);
     }
 
     /// Reads longer than the usual wait would keep every trim from ending:
@@ -762,6 +770,65 @@ mod tests {
             });
             assert_eq!(s1.store.trim_wait(Instant::now()), None, "older: {older}");
         }
+    }
+
+    /// SQLite writes the -wal beside the file a link leads to.
+    #[cfg(unix)]
+    #[test]
+    fn the_wal_of_a_linked_db_is_trimmed() {
+        let dir = test_dir("store-wal-link");
+        std::fs::create_dir(dir.join("real")).expect("dir");
+        let link = dir.join("strate.db");
+        std::os::unix::fs::symlink(dir.join("real/lorem.db"), &link).expect("link");
+        let mut store = Store::open(&link).expect("opens");
+        store.wal_limit = 0;
+        store
+            .gh_record_error("lorem", None, "ipsum")
+            .expect("stored");
+        let wal = dir.join("real/lorem.db-wal");
+        let size = || std::fs::metadata(&wal).expect("wal").len();
+        assert!(size() > 0);
+        store.trim_wal(Instant::now());
+        assert_eq!(size(), 0);
+    }
+
+    /// An open that settles a long upgrade trims as it goes: after the
+    /// re-read, here alone since the rollups fail, and after the rollups.
+    #[test]
+    fn settling_all_that_is_owed_trims_the_wal() {
+        for rollups_fail in [true, false] {
+            let mut s1 = S1::outdated("store-wal-settle");
+            s1.reopen_pending();
+            s1.store.wal_limit = 0;
+            if rollups_fail {
+                s1.fail("ROLLBACK");
+            }
+            let settled = s1.store.settle_all(SLICE);
+            assert_eq!(settled.is_err(), rollups_fail, "{settled:?}");
+            let wal = std::fs::metadata(s1.dir.join("strate.db-wal")).expect("wal");
+            assert_eq!(wal.len(), 0, "rollups fail: {rollups_fail}");
+        }
+    }
+
+    /// SQLite can fail the switch to WAL at once, whatever the timeout.
+    #[test]
+    fn a_switch_to_wal_that_fails_at_once_is_asked_again() {
+        let db = test_dir("store-wal-switch").join("strate.db");
+        let other = Connection::open(&db).expect("db");
+        other
+            .execute_batch("CREATE TABLE lorem (ipsum); BEGIN IMMEDIATE")
+            .expect("begun");
+        std::thread::scope(|s| {
+            let switch = s.spawn(|| {
+                let conn = Connection::open(&db).expect("db");
+                conn.busy_timeout(Duration::ZERO).expect("timeout");
+                use_wal(&conn)
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!switch.is_finished(), "asks again");
+            other.execute_batch("COMMIT").expect("ended");
+            assert_eq!(switch.join().expect("no panic"), Ok(()));
+        });
     }
 
     /// Copies of the app started together on a new store: one creates it,
@@ -1012,6 +1079,34 @@ mod tests {
             );
             assert_eq!(s1.stored(), before, "{key}");
         }
+    }
+
+    /// A newer build can commit between an open's first look and its own
+    /// transaction, which looks again.
+    #[test]
+    fn what_a_store_owes_is_not_written_over_a_newer_build() {
+        for (key, value) in newer() {
+            let s1 = S1::new("newer-between");
+            s1.set(key, &value);
+            let before = s1.stored();
+            let refused = account::owe(&s1.db(), "UTC").expect_err(key);
+            assert_eq!(Cause::of(&refused), Cause::TakenOver, "{key}");
+            assert_eq!(s1.stored(), before, "{key}");
+        }
+    }
+
+    /// A newer schema may keep its versions elsewhere: its number is enough.
+    #[test]
+    fn a_newer_schema_is_told_by_its_number_alone() {
+        let mut s1 = S1::new("newer-schema-alone");
+        s1.sql("DROP TABLE meta; PRAGMA user_version = 99");
+        let refused = s1.store.roll_up().expect_err("refused");
+        assert_eq!(Cause::of(&refused), Cause::TakenOver, "{refused}");
+        let refused = Store::open(s1.dir.join("strate.db")).err().expect("newer");
+        assert!(
+            refused.to_string().contains("newer than this build"),
+            "{refused}"
+        );
     }
 
     /// Before the migrations too, or neither build could open it after.

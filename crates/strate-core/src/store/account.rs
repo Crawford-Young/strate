@@ -589,26 +589,26 @@ pub(super) fn refuse_newer(conn: &Connection) -> Result<()> {
 }
 
 /// Refuses a write to a store that is no longer as [`owe`] left it: at this
-/// build's schema, prices, windows and rollup version. Another build has
+/// build's schema, prices, windows and rollup version, and a model no newer
+/// than its own. Another build has
 /// opened it since, so what this one would write is priced or shaped for a
 /// store that is gone, and stays wrong for good. For the start of every
 /// write transaction, which the other build's own then waits out.
 pub(super) fn still_ours(conn: &Connection) -> Result<()> {
+    let refused = || taken_over("Another version of strate has taken over this database");
     let schema: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    // First: another schema may not have the rest where this one looks.
+    if schema != migrate::MIGRATIONS.len() as i64 {
+        return Err(refused());
+    }
     let rollup = meta(conn, "rollup")?;
-    let ours = schema == migrate::MIGRATIONS.len() as i64
-        && rollup.as_deref().and_then(number) == number(ROLLUP_VERSION)
+    let ours = rollup.as_deref().and_then(number) == number(ROLLUP_VERSION)
         && meta(conn, "pricing_logic")?.as_deref() == Some(cost::PRICING_LOGIC_VERSION)
         && meta(conn, "prices")?.as_deref() == Some(cost::PRICES_JSON)
         && meta(conn, "windows")?.as_deref() == Some(cost::WINDOWS_JSON)
         // An older one's is rebuilt in a step of its own, so it can stand.
         && meta(conn, "model")?.and_then(|v| number(&v)) <= number(model::MODEL_VERSION);
-    if ours {
-        return Ok(());
-    }
-    Err(taken_over(
-        "Another version of strate has taken over this database",
-    ))
+    if ours { Ok(()) } else { Err(refused()) }
 }
 
 /// Writes down what the store owes when it was last accounted by a build
