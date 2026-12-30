@@ -22,8 +22,10 @@ pub struct Started {
 }
 
 /// Starts the engine on the store at `db`. A database SQLite calls damaged
-/// is set aside for a new one, and a hook port that is taken turns hooks off:
-/// both are notices. So is any other failure, and then nothing runs.
+/// is set aside for a new one, and a hook port that can't be listened on turns
+/// hooks off: both are notices. So is any other failure, and then nothing runs.
+/// A port that is only taken is the engine's to retry and to tell of
+/// ([`crate::trouble`]).
 pub fn start(
     db: &Path,
     settings: &Settings,
@@ -141,6 +143,7 @@ mod tests {
 
     use super::*;
     use crate::config::ClaudeSearch;
+    use crate::trouble;
 
     struct Scratch(PathBuf);
 
@@ -170,6 +173,18 @@ mod tests {
 
         fn start(&self, hooks: Option<HookOptions>) -> (Option<Started>, Vec<Notice>) {
             self.start_with(&self.settings(hooks))
+        }
+
+        /// As [`Scratch::start`], with what the engine can't do after what
+        /// startup said, as the window has them.
+        fn start_and_merge(&self, port: u16) -> (Option<Started>, Vec<Notice>) {
+            let (started, mut list) = self.start(Some(HookOptions {
+                port,
+                ..HookOptions::default()
+            }));
+            let health = started.as_ref().expect("runs").engine.progress().health();
+            list.extend(trouble::notices(&health, &list, None));
+            (started, list)
         }
 
         /// Ends before the window read the notices.
@@ -272,10 +287,7 @@ mod tests {
         let scratch = Scratch::new("port");
         let holder = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = holder.local_addr().expect("addr").port();
-        let (started, notices) = scratch.start(Some(HookOptions {
-            port,
-            ..HookOptions::default()
-        }));
+        let (started, notices) = scratch.start_and_merge(port);
         assert_eq!(started.as_ref().map(|s| s.engine.hook_addr()), Some(None));
         assert_runs(started);
         assert_eq!(notices.len(), 1);
@@ -292,10 +304,8 @@ mod tests {
         let scratch = Scratch::new("both");
         fs::write(scratch.db(), b"lorem ipsum").expect("write");
         let holder = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let (started, notices) = scratch.start(Some(HookOptions {
-            port: holder.local_addr().expect("addr").port(),
-            ..HookOptions::default()
-        }));
+        let port = holder.local_addr().expect("addr").port();
+        let (started, notices) = scratch.start_and_merge(port);
         assert_runs(started);
         let ids: Vec<_> = notices.iter().map(|n| n.id).collect();
         assert_eq!(ids, ["database", "hooks"]);
