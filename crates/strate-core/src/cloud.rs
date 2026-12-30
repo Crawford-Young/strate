@@ -58,7 +58,7 @@ const MAX_PAGES: usize = 50;
 const PER_PAGE: usize = 100;
 
 /// The only links kept: a session's page on claude.ai, under this.
-const URL_BASE: &str = "https://claude.ai/code/";
+pub(crate) const URL_BASE: &str = "https://claude.ai/code/";
 
 /// Who may write the roster: the repo's owner, a member of its
 /// organization or a collaborator (`author_association`).
@@ -346,7 +346,7 @@ fn parse(id: i64, body: &str) -> Result<Roster, String> {
 /// them `.` or `..`. So no dot segment, no percent-encoding (an encoded
 /// dot), no whitespace, backslash, query or fragment gets past it to the
 /// opener, whose capability glob matches the raw string.
-fn session_url(url: &str) -> bool {
+pub(crate) fn session_url(url: &str) -> bool {
     let Some(path) = url.strip_prefix(URL_BASE) else {
         return false;
     };

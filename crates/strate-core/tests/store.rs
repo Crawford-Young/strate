@@ -366,6 +366,26 @@ fn a_batch_and_its_checkpoint_commit_together() {
     assert_eq!(count(&reader(&tmp.db()), "events"), 1);
 }
 
+/// No real file is that long, but a host builds its own [`Checkpoint`]s: an
+/// offset past `i64::MAX` stays the largest one, never a negative one, which
+/// the `offsets` table refuses and with it the whole batch (#216).
+#[test]
+fn an_offset_past_i64_max_saturates_instead_of_wrapping_negative() {
+    let tmp = Temp::new("huge-offset");
+    let path = session_path(tmp.path(), "s1");
+    let mut store = Store::open(tmp.db()).expect("open");
+    let events = vec![record(&path, u64::MAX, json!({"type": "user"}))];
+    store
+        .ingest(&batch(&path, events, u64::MAX))
+        .expect("ingest");
+    let conn = reader(&tmp.db());
+    for table in ["events", "offsets"] {
+        let sql = format!("SELECT byte_offset FROM {table}");
+        let stored: i64 = conn.query_row(&sql, [], |r| r.get(0)).expect(table);
+        assert_eq!(stored, i64::MAX, "{table}");
+    }
+}
+
 #[test]
 fn a_rolled_back_batch_stores_neither_events_nor_checkpoint() {
     let tmp = Temp::new("rollback");

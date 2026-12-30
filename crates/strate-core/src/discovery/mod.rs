@@ -15,7 +15,8 @@ use serde_json::Value;
 
 pub use config_dir::resolve_config_dir;
 pub(crate) use jsonl::parse_line;
-pub use launch::{Launch, launches};
+pub use launch::{CloudLaunch, Launch, cloud_launches, launches};
+pub(crate) use launch::{only_cloud_launches_print, runs_side_by_side};
 pub use scan::Scanner;
 pub(crate) use scan::{is_transcript, meta_finished, meta_of, scalar_text, transcript_paths};
 

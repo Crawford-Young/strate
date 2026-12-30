@@ -9,6 +9,7 @@ import {
   auditRollup,
   auditTimeline,
   onStoreChanged,
+  status,
   writeExport,
   type Audit,
   type TimelineDay,
@@ -23,6 +24,7 @@ vi.mock('./api', () => ({
   auditRollup: vi.fn(),
   auditTimeline: vi.fn(),
   onStoreChanged: vi.fn(),
+  status: vi.fn(),
   writeExport: vi.fn(),
 }))
 // Spied, to see what a rerender recomputes.
@@ -58,7 +60,8 @@ const performanceMock = vi.mocked(auditPerformance)
 const refreshMock = vi.mocked(auditRefresh)
 const timelineMock = vi.mocked(auditTimeline)
 const writeMock = vi.mocked(writeExport)
-// Every store-changed listener; the event reaches them all. Audit should add none.
+const statusMock = vi.mocked(status)
+// Every store-changed listener; the event reaches them all. Audit listens only while indexing.
 let listeners: (() => void)[] = []
 const storeChanged = () => act(() => listeners.forEach((listener) => listener()))
 /** Lets settled reads land. */
@@ -151,11 +154,16 @@ beforeEach(() => {
   refreshMock.mockReset().mockResolvedValue()
   timelineMock.mockReset().mockResolvedValue(timelineDays)
   writeMock.mockReset().mockResolvedValue(true)
+  statusMock.mockReset().mockResolvedValue('live')
   listeners = []
-  vi.mocked(onStoreChanged).mockImplementation((listener) => {
-    listeners.push(listener)
-    return Promise.resolve(() => {})
-  })
+  vi.mocked(onStoreChanged)
+    .mockReset()
+    .mockImplementation((listener) => {
+      listeners.push(listener)
+      return Promise.resolve(() => {
+        listeners = listeners.filter((l) => l !== listener)
+      })
+    })
 })
 
 afterEach(() => {
@@ -179,9 +187,18 @@ const tableRow = (name: RegExp) => within(region('Breakdown')).getByRole('row', 
 const rowButton = (name: string) => within(region('Breakdown')).getByRole('button', { name })
 const pick = (name: string) => fireEvent.click(screen.getByRole('radio', { name }))
 
+const reposButton = () => screen.getByRole('button', { name: /^Repos \(\d+\)$/ })
+/** The repo chips, in their popover, which this opens when it is closed. */
+const chips = () => {
+  if (reposButton().getAttribute('aria-expanded') === 'false') fireEvent.click(reposButton())
+  return within(screen.getByRole('group', { name: 'Repos' }))
+}
 /** The repo chip `name`. */
-const chip = (name: string) =>
-  within(screen.getByRole('group', { name: 'Repos' })).getByRole('button', { name })
+const chip = (name: string) => chips().getByRole('button', { name })
+
+const tab = (name: string) => screen.getByRole('tab', { name })
+/** Switches to the tab `name`; Radix selects on mouse down. */
+const openTab = (name: string) => fireEvent.mouseDown(tab(name), { button: 0 })
 
 /** The chart's data table: one row per day, the day then each series. */
 const chartRows = () =>
@@ -208,7 +225,8 @@ describe('loading', () => {
     expect(reads()).toBe(1)
     for (let i = 0; i < 3; i++) storeChanged()
     await flush()
-    expect(onStoreChanged).not.toHaveBeenCalled()
+    expect(listeners).toHaveLength(0)
+    expect(statusMock).toHaveBeenCalledTimes(1)
     expect(reads()).toBe(1)
   })
 
@@ -242,6 +260,212 @@ describe('loading', () => {
     rollupMock.mockRejectedValue('bad day: 2026-13-01')
     render(<AuditView hidden={false} onBack={() => {}} />)
     expect(await screen.findByRole('alert')).toHaveTextContent('bad day: 2026-13-01')
+  })
+})
+
+describe('indexing', () => {
+  const empty = audit([])
+  const CHANGING = 'Indexing… These totals are still changing.'
+  const open = async () => {
+    const view = render(<AuditView hidden={false} onBack={() => {}} />)
+    await flush()
+    return view
+  }
+  /** The engine finishes indexing and says the store changed. */
+  const finish = async () => {
+    statusMock.mockResolvedValue('live')
+    storeChanged()
+    await flush()
+  }
+
+  beforeEach(() => {
+    statusMock.mockResolvedValue('indexing')
+  })
+
+  it('says it is indexing, not loading, before the first rollup lands', async () => {
+    rollupMock.mockReturnValue(new Promise(() => {}))
+    await open()
+    expect(screen.getByRole('status')).toHaveTextContent('Indexing…')
+    expect(screen.queryByText('Loading audit…')).toBeNull()
+  })
+
+  it('says it is indexing in place of an empty rollup, never that there is no data', async () => {
+    rollupMock.mockResolvedValue(empty)
+    await open()
+    expect(screen.getByRole('status')).toHaveTextContent('Indexing…')
+    expect(screen.queryByRole('table')).toBeNull()
+    expect(screen.queryByRole('tab')).toBeNull()
+    expect(screen.queryByText(/No data|No results/)).toBeNull()
+  })
+
+  it('marks the totals it shows as still changing', async () => {
+    await open()
+    expect(screen.getByRole('status')).toHaveTextContent(CHANGING)
+    expect(tableRows()).toEqual(['acme/web', 'acme/api', 'Unlinked'])
+  })
+
+  it('rereads once when indexing ends, then drops the mark and stops listening', async () => {
+    rollupMock.mockResolvedValue(empty)
+    await open()
+    storeChanged()
+    await flush()
+    expect(reads()).toBe(1)
+    rollupMock.mockResolvedValue(tree)
+    await finish()
+    expect(reads()).toBe(2)
+    expect(tableRows()).toEqual(['acme/web', 'acme/api', 'Unlinked'])
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(listeners).toHaveLength(0)
+    storeChanged()
+    await flush()
+    expect(reads()).toBe(2)
+  })
+
+  it('keeps saying so until the reread after indexing lands', async () => {
+    rollupMock.mockResolvedValue(empty)
+    await open()
+    let land = () => {}
+    rollupMock.mockImplementation(() => new Promise((r) => (land = () => r(tree))))
+    await finish()
+    expect(screen.getByRole('status')).toHaveTextContent('Indexing…')
+    expect(screen.queryByRole('table')).toBeNull()
+    await act(async () => land())
+    expect(screen.queryByRole('status')).toBeNull()
+    // A later read is not indexing's.
+    rollupMock.mockReturnValue(new Promise(() => {}))
+    pick('14d')
+    expect(screen.queryByRole('status')).toBeNull()
+  })
+
+  it('stays live when an earlier answer of indexing lands late', async () => {
+    await open()
+    let late = () => {}
+    statusMock.mockImplementationOnce(() => new Promise((r) => (late = () => r('indexing'))))
+    storeChanged()
+    statusMock.mockResolvedValue('live')
+    // Both land before React renders, so the listener is still there for the late one.
+    await act(async () => {
+      listeners.forEach((listener) => listener())
+      await Promise.resolve()
+      late()
+    })
+    await flush()
+    expect(screen.queryByRole('status')).toBeNull()
+  })
+
+  it('neither asks nor listens while hidden, and asks again when shown', async () => {
+    const { rerender } = await open()
+    rerender(<AuditView hidden onBack={() => {}} />)
+    await flush()
+    expect(listeners).toHaveLength(0)
+    expect(statusMock).toHaveBeenCalledTimes(1)
+    statusMock.mockResolvedValue('live')
+    rerender(<AuditView hidden={false} onBack={() => {}} />)
+    await flush()
+    expect(statusMock).toHaveBeenCalledTimes(2)
+    expect(screen.queryByRole('status')).toBeNull()
+  })
+
+  it('reads only once the engine has answered, so no rollup is older than its answer', async () => {
+    let answer = () => {}
+    statusMock.mockImplementation(() => new Promise((r) => (answer = () => r('live'))))
+    await open()
+    expect([reads(), performanceMock.mock.calls.length]).toEqual([0, 0])
+    await act(async () => answer())
+    await flush()
+    expect([reads(), performanceMock.mock.calls.length]).toEqual([1, 1])
+  })
+
+  it('asks only once it is listening, so the change that ends indexing is not missed', async () => {
+    let listen = () => {}
+    vi.mocked(onStoreChanged).mockImplementation(
+      () => new Promise((r) => (listen = () => r(() => {}))),
+    )
+    await open()
+    expect(statusMock).not.toHaveBeenCalled()
+    await act(async () => listen())
+    expect(statusMock).toHaveBeenCalledTimes(1)
+  })
+
+  /** Indexing has ended over an empty rollup, and the reread it started is not in yet. */
+  const rereading = async () => {
+    rollupMock.mockResolvedValue(empty)
+    const view = await open()
+    const reread = { land: () => {}, fail: () => {} }
+    rollupMock.mockImplementation(
+      () =>
+        new Promise((resolve, reject) => {
+          reread.land = () => resolve(tree)
+          reread.fail = () => reject('database is locked')
+        }),
+    )
+    await finish()
+    return { ...view, reread }
+  }
+  const stillIndexing = () => {
+    expect(screen.getByRole('status')).toHaveTextContent('Indexing…')
+    expect(screen.queryByRole('table')).toBeNull()
+  }
+
+  it('keeps saying so through a GitHub refresh during that reread', async () => {
+    const { reread } = await rereading()
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh GitHub' }))
+    await flush()
+    stillIndexing()
+    // The read in flight lands behind the version, and the one queued after it is current.
+    await act(async () => reread.land())
+    await act(async () => reread.land())
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(tableRows()).toEqual(['acme/web', 'acme/api', 'Unlinked'])
+  })
+
+  it('keeps saying so when left and reopened during that reread', async () => {
+    const { rerender } = await rereading()
+    rerender(<AuditView hidden onBack={() => {}} />)
+    rerender(<AuditView hidden={false} onBack={() => {}} />)
+    await flush()
+    stillIndexing()
+  })
+
+  it('shows a failed reread of an empty rollup as its error alone', async () => {
+    const { reread } = await rereading()
+    await act(async () => reread.fail())
+    expect(screen.getByRole('alert')).toHaveTextContent('database is locked')
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(screen.queryByRole('table')).toBeNull()
+    expect(screen.queryByRole('tab')).toBeNull()
+  })
+
+  it('reports a failed status read, claiming neither indexing nor no data', async () => {
+    rollupMock.mockResolvedValue(empty)
+    await open()
+    statusMock.mockRejectedValue('ipc closed')
+    storeChanged()
+    await flush()
+    expect(screen.getByRole('alert')).toHaveTextContent('Status read failed: ipc closed')
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(screen.queryByRole('tab')).toBeNull()
+    expect(reads()).toBe(1)
+    // The next store change asks again.
+    rollupMock.mockResolvedValue(tree)
+    await finish()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(reads()).toBe(2)
+    expect(tableRows()).toEqual(['acme/web', 'acme/api', 'Unlinked'])
+  })
+
+  it('still reads when the first status read fails', async () => {
+    statusMock.mockRejectedValue('ipc closed')
+    await open()
+    expect(screen.getByRole('alert')).toHaveTextContent('Status read failed: ipc closed')
+    expect(tableRows()).toEqual(['acme/web', 'acme/api', 'Unlinked'])
+  })
+
+  it('shows a failed read as its error alone', async () => {
+    rollupMock.mockRejectedValue('strate did not start')
+    await open()
+    expect(screen.getByRole('alert')).toHaveTextContent('strate did not start')
+    expect(screen.queryByRole('status')).toBeNull()
   })
 })
 
@@ -294,10 +518,50 @@ describe('controls', () => {
 
   it("list the read's repos as chips, then Unlinked, with All repos first", async () => {
     await show()
-    const chips = within(screen.getByRole('group', { name: 'Repos' }))
-      .getAllByRole('button')
-      .map((b) => b.textContent)
-    expect(chips).toEqual(['All repos', 'acme/api', 'acme/web', 'Unlinked'])
+    expect(
+      chips()
+        .getAllByRole('button')
+        .map((b) => b.textContent),
+    ).toEqual(['All repos', 'acme/api', 'acme/web', 'Unlinked'])
+  })
+
+  it('keep the repo chips in a popover, closed until its button is clicked', async () => {
+    await show()
+    expect(screen.queryByRole('group', { name: 'Repos' })).toBeNull()
+    fireEvent.click(reposButton())
+    const popover = screen.getByRole('dialog', { name: 'Filter by repo' })
+    expect(popover).toContainElement(screen.getByRole('group', { name: 'Repos' }))
+    fireEvent.keyDown(popover, { key: 'Escape' })
+    expect(screen.queryByRole('group', { name: 'Repos' })).toBeNull()
+  })
+
+  it('count the repos shown on the popover button: all of them, or the ones picked', async () => {
+    await show()
+    // acme/api, acme/web and Unlinked.
+    expect(reposButton()).toHaveTextContent('Repos (3)')
+    expect(reposButton()).not.toHaveClass('border-accent')
+    fireEvent.click(chip('acme/web'))
+    // The popover stays open, to pick more than one.
+    expect(screen.getByRole('group', { name: 'Repos' })).toBeInTheDocument()
+    expect(reposButton()).toHaveTextContent('Repos (1)')
+    expect(reposButton()).toHaveClass('border-accent')
+    fireEvent.click(chip('Unlinked'))
+    expect(reposButton()).toHaveTextContent('Repos (2)')
+    fireEvent.click(chip('All repos'))
+    expect(reposButton()).toHaveTextContent('Repos (3)')
+    expect(reposButton()).not.toHaveClass('border-accent')
+  })
+
+  it('leave the count off the popover button until the first rollup lists the repos', () => {
+    rollupMock.mockReturnValue(new Promise(() => {}))
+    render(<AuditView hidden={false} onBack={() => {}} />)
+    expect(screen.getByRole('button', { name: /^Repos/ })).toHaveTextContent(/^Repos$/)
+  })
+
+  it('cut a long slug off inside its chip, with the whole of it as the title', async () => {
+    await show()
+    expect(chip('acme/web')).toHaveClass('max-w-full', 'truncate')
+    expect(chip('acme/web')).toHaveAttribute('title', 'acme/web')
   })
 
   it('filter to any repos picked, Unlinked as the empty slug, All repos for every one', async () => {
@@ -357,6 +621,18 @@ describe('controls', () => {
     expect(screen.getByRole('main')).toHaveAttribute('aria-busy', 'false')
   })
 
+  it('drop the busy mark and the last filter’s tree when the new filter fails to read', async () => {
+    await show()
+    rollupMock.mockRejectedValue('bad day')
+    pick('14d')
+    await flush()
+    expect(screen.getByRole('alert')).toHaveTextContent('bad day')
+    expect(screen.getByRole('main')).toHaveAttribute('aria-busy', 'false')
+    // The last filter's figures would read as this one's.
+    expect(screen.queryByRole('table')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Export CSV' })).toBeDisabled()
+  })
+
   it('have no Group by picker: every dimension is a column of the one tree', async () => {
     await show()
     expect(screen.queryByRole('combobox')).toBeNull()
@@ -372,31 +648,25 @@ describe('performance', () => {
       .map((d) => d.textContent)
   const perfCalls = () => performanceMock.mock.calls.map(([f]) => f)
 
-  it('sits above the spend chart and tree: outcome, agents, bottleneck, waste, then spend', async () => {
+  it('has a tab of its own: outcome, agents, bottleneck, then waste', async () => {
     await show()
-    await screen.findByRole('region', { name: 'Outcome' })
-    const sections = within(screen.getByRole('main'))
+    await flush()
+    openTab('Performance')
+    const sections = within(screen.getByRole('tabpanel', { name: 'Performance' }))
       .getAllByRole('heading', { level: 2 })
       .map((h) => h.textContent)
-    expect(sections).toEqual([
-      'Outcome',
-      'Agents & models',
-      'Bottleneck',
-      'Waste & rework',
-      'Spend',
-    ])
-    expect(region('Spend')).toContainElement(region('Breakdown'))
+    expect(sections).toEqual(['Outcome', 'Agents & models', 'Bottleneck', 'Waste & rework'])
   })
 
   it('takes only the median elapsed from the rollup, the other range figures from the days', async () => {
     await show()
-    await screen.findByRole('region', { name: 'Outcome' })
+    await flush()
     expect(tile('Median elapsed')).toEqual(['1d 4h', 'range: first window to close'])
     expect(tile('$ per closed issue')).toEqual(['$—'])
     expect(tile('Issues closed')).toEqual(['0', 'completed only'])
   })
 
-  it('has no headline of its own any more: the outcome tiles carry it', async () => {
+  it('has no Headline section: the KPI tiles carry its figures', async () => {
     await show()
     expect(screen.queryByRole('region', { name: 'Headline' })).toBeNull()
   })
@@ -448,22 +718,64 @@ describe('performance', () => {
     expect(performanceMock).toHaveBeenCalledTimes(2)
   })
 
+  it('marks only the last filter’s performance figures busy while its own read is out', async () => {
+    await show()
+    await flush()
+    const lands: (() => void)[] = []
+    performanceMock.mockImplementation(() => new Promise((r) => lands.push(() => r(perf))))
+    pick('14d')
+    await flush()
+    // The rollup has landed, so the table is this filter's; the performance figures are not yet.
+    const busy = (el: HTMLElement) => el.closest('[aria-busy="true"]')
+    const kpi = () => screen.getByText('Issues closed', { selector: 'dt' })
+    expect(screen.getByRole('main')).toHaveAttribute('aria-busy', 'false')
+    expect(busy(kpi())).not.toBeNull()
+    expect(busy(region('Breakdown'))).toBeNull()
+    openTab('Performance')
+    expect(busy(region('Outcome'))).not.toBeNull()
+    openTab('Spend')
+    await act(async () => lands.forEach((land) => land()))
+    expect(busy(kpi())).toBeNull()
+    openTab('Performance')
+    expect(busy(region('Outcome'))).toBeNull()
+  })
+
+  it('leaves the busy mark to the whole view while the rollup is still being read', async () => {
+    await show()
+    await flush()
+    rollupMock.mockImplementation(() => new Promise(() => {}))
+    performanceMock.mockImplementation(() => new Promise(() => {}))
+    pick('14d')
+    // One mark only: a second one inside it would dim the figures twice.
+    expect(document.querySelectorAll('[aria-busy="true"]')).toHaveLength(1)
+    expect(screen.getByRole('main')).toHaveAttribute('aria-busy', 'true')
+  })
+
   it('reports a failed read and still shows the spend tree', async () => {
     performanceMock.mockRejectedValue('bad day: 2026-13-01')
     await show()
     await flush()
     expect(screen.getByRole('alert')).toHaveTextContent('bad day: 2026-13-01')
-    expect(screen.queryByRole('region', { name: 'Outcome' })).toBeNull()
     expect(region('Breakdown')).toBeInTheDocument()
+    openTab('Performance')
+    // The report is above the tabs, so it stays; there is nothing to show under it.
+    expect(screen.getByRole('alert')).toHaveTextContent('bad day: 2026-13-01')
+    expect(screen.queryByRole('region', { name: 'Outcome' })).toBeNull()
   })
 
   it('notes that cloud spend is not counted, only when it applies', async () => {
     await show()
-    await screen.findByRole('region', { name: 'Outcome' })
+    await flush()
     expect(screen.queryByText(/Cloud sessions/)).not.toBeInTheDocument()
     rollupMock.mockResolvedValue({ ...tree, headline: headline({ cloudUncounted: true }) })
     pick('14d')
-    expect(await screen.findByText(/Cloud sessions are not counted/)).toBeInTheDocument()
+    await flush()
+    // Both tabs show $ it is missing from.
+    for (const name of ['Spend', 'Performance']) {
+      openTab(name)
+      const panel = within(screen.getByRole('tabpanel', { name }))
+      expect(panel.getByText(/Cloud sessions are not counted/)).toBeInTheDocument()
+    }
   })
 
   it('warns about repos with no GitHub data', async () => {
@@ -473,6 +785,92 @@ describe('performance', () => {
     })
     render(<AuditView hidden={false} onBack={() => {}} />)
     expect(await screen.findByRole('alert')).toHaveTextContent('acme/web: gh: not logged in')
+  })
+
+  it('says each GitHub error once, in a list the keyboard can reach and scroll', async () => {
+    const long = `bad gh response:\n${'lorem '.repeat(200)}end`
+    rollupMock.mockResolvedValue({
+      ...tree,
+      githubErrors: [
+        { repo: 'api', error: long },
+        ...['a', 'b', 'c', 'd', 'e'].map((repo) => ({ repo, error: 'gh: not logged in' })),
+      ],
+    })
+    render(<AuditView hidden={false} onBack={() => {}} />)
+    const alert = await screen.findByRole('alert')
+    const list = within(alert).getByRole('list', { name: 'GitHub errors' })
+    const items = within(list).getAllByRole('listitem')
+    expect(items.map((i) => i.textContent)).toEqual([
+      '5 repos (a, b, c and 2 more): gh: not logged in',
+      `api: ${long}`,
+    ])
+    // Capped, so it cannot fill the window; scrolled, so nothing of it is lost.
+    expect(list).toHaveClass('max-h-24', 'overflow-y-auto')
+    expect(list).toHaveAttribute('tabindex', '0')
+    // The description is a <p>, which cannot hold a list.
+    expect(list.closest('p')).toBeNull()
+  })
+})
+
+describe('tabs', () => {
+  it('are Spend, shown first, then Performance, one panel at a time', async () => {
+    await show()
+    await flush()
+    const tabs = within(screen.getByRole('main')).getAllByRole('tab')
+    expect(tabs.map((t) => t.textContent)).toEqual(['Spend', 'Performance'])
+    expect(tab('Spend')).toHaveAttribute('aria-selected', 'true')
+    // The tab names the panel; a heading would say it twice and push the table down.
+    expect(screen.queryByRole('heading', { name: 'Spend' })).toBeNull()
+    expect(screen.getByRole('tabpanel')).toBe(screen.getByRole('tabpanel', { name: 'Spend' }))
+    openTab('Performance')
+    expect(tab('Performance')).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByRole('tabpanel')).toBe(screen.getByRole('tabpanel', { name: 'Performance' }))
+    expect(screen.queryByRole('region', { name: 'Breakdown' })).toBeNull()
+  })
+
+  it('put the four KPI tiles, the daily chart, then the table on Spend', async () => {
+    await show()
+    await flush()
+    const spend = screen.getByRole('tabpanel', { name: 'Spend' })
+    const labels = [...spend.querySelectorAll('dt')]
+    expect(labels.map((l) => l.textContent)).toEqual([
+      '$ per closed issue',
+      '$ per merged PR',
+      'Issues closed',
+      'Median elapsed',
+    ])
+    const order = [labels[3] as HTMLElement, region('Per day'), region('Breakdown')]
+    order.slice(1).forEach((el, i) => {
+      const before = order[i] as HTMLElement
+      expect(before.compareDocumentPosition(el)).toBe(Node.DOCUMENT_POSITION_FOLLOWING)
+    })
+  })
+
+  it('keep the table as it was, rows expanded, across a visit to Performance', async () => {
+    await show()
+    fireEvent.click(screen.getByRole('button', { name: 'Expand repo acme/web' }))
+    openTab('Performance')
+    openTab('Spend')
+    expect(tableRows()).toEqual(['acme/web', '#10 Epic', '#13 Guess', 'acme/api', 'Unlinked'])
+  })
+
+  it('keep the tab picked while Audit is hidden', async () => {
+    const { rerender } = await show()
+    openTab('Performance')
+    rerender(<AuditView hidden onBack={() => {}} />)
+    rerender(<AuditView hidden={false} onBack={() => {}} />)
+    expect(tab('Performance')).toHaveAttribute('aria-selected', 'true')
+  })
+
+  it('show the row detail on Spend only, where its row is, and bring it back', async () => {
+    await show()
+    fireEvent.click(rowButton('acme/api'))
+    openTab('Performance')
+    expect(screen.queryByRole('complementary', { name: 'Row detail' })).toBeNull()
+    openTab('Spend')
+    const detail = screen.getByRole('complementary', { name: 'Row detail' })
+    fireEvent.click(within(detail).getByRole('button', { name: 'Close row detail' }))
+    expect(rowButton('acme/api')).toHaveFocus()
   })
 })
 
@@ -561,7 +959,7 @@ describe('daily chart', () => {
     expect(within(region('Per day')).getByRole('heading')).toHaveTextContent(
       'Agent-hours per day, stacked by repo',
     )
-    expect(chartRows().at(-2)?.slice(1)).toEqual(['3h', '0.5h', '—'])
+    expect(chartRows().at(-2)?.slice(1)).toEqual(['3h', '30m', '—'])
   })
 
   it('charts the rows of the filtered tree, so a repo picked charts what its tree shows', async () => {
@@ -721,7 +1119,7 @@ describe('tree table', () => {
     await show()
     rollupMock.mockImplementation(() => new Promise(() => {}))
     pick('14d')
-    expect(rowButton('acme/web')).toBeDisabled()
+    expect(rowButton('acme/web')).toHaveAttribute('aria-disabled', 'true')
   })
 
   it('drops the selection once its row is gone from the new rollup', async () => {
@@ -806,6 +1204,95 @@ describe('row detail', () => {
       ['repo', 'acme/web'],
       ['issue', '13'],
     ])
+  })
+
+  const esc = () => fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' })
+  const noDetail = () =>
+    expect(screen.queryByRole('complementary', { name: 'Row detail' })).toBeNull()
+
+  /** The timeline's scroll box, a stop of the keyboard's. */
+  const timeline = () => within(detail()).getByRole('region', { name: '#11 Fix' })
+  const fix = () => screen.getByRole('button', { name: '#11 Fix' })
+
+  it('closes on Esc from the timeline, focus on its row', async () => {
+    await show()
+    selectFix()
+    timeline().focus()
+    esc()
+    noDetail()
+    expect(fix()).toHaveFocus()
+  })
+
+  it('closes on Esc from elsewhere and leaves focus there', async () => {
+    await show()
+    selectFix()
+    reposButton().focus()
+    // A trip through the row and back would scroll the page to the row.
+    const moved = vi.fn()
+    document.addEventListener('focusin', moved)
+    esc()
+    document.removeEventListener('focusin', moved)
+    noDetail()
+    expect(reposButton()).toHaveFocus()
+    expect(moved).not.toHaveBeenCalled()
+  })
+
+  it('closes on Esc from the resize handle, which goes too, focus on its row', async () => {
+    await show()
+    selectFix()
+    screen.getByRole('separator').focus()
+    esc()
+    noDetail()
+    expect(fix()).toHaveFocus()
+  })
+
+  it('keeps focus on a row name when picking it closes and opens the detail', async () => {
+    await show()
+    selectFix()
+    fix().focus()
+    fireEvent.click(fix())
+    noDetail()
+    expect(fix()).toHaveFocus()
+    fireEvent.click(fix())
+    expect(detail()).toBeInTheDocument()
+    expect(fix()).toHaveFocus()
+  })
+
+  it('keeps its detail through an Esc pressed while Audit is hidden', async () => {
+    const { rerender } = await show()
+    selectFix()
+    rerender(<AuditView hidden onBack={() => {}} />)
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+    rerender(<AuditView hidden={false} onBack={() => {}} />)
+    expect(detail()).toBeInTheDocument()
+    await flush()
+  })
+
+  it('leaves the first Esc to an open popover', async () => {
+    await show()
+    selectFix()
+    fireEvent.click(reposButton())
+    fireEvent.keyDown(screen.getByRole('dialog', { name: 'Filter by repo' }), { key: 'Escape' })
+    expect(reposButton()).toHaveAttribute('aria-expanded', 'false')
+    expect(detail()).toBeInTheDocument()
+  })
+
+  it('closes on Esc onto its row while a new filter is read, and stays there once it lands', async () => {
+    await show()
+    selectFix()
+    let land = () => {}
+    rollupMock.mockImplementation(
+      () => new Promise((resolve) => (land = () => resolve(structuredClone(tree)))),
+    )
+    pick('14d')
+    timeline().focus()
+    esc()
+    noDetail()
+    expect(fix()).toHaveFocus()
+    expect(fix()).toHaveAttribute('aria-disabled', 'true')
+    await act(async () => land())
+    expect(fix()).toHaveAttribute('aria-disabled', 'false')
+    expect(fix()).toHaveFocus()
   })
 
   it('closes with its close button, or by selecting the row again', async () => {
@@ -913,7 +1400,10 @@ describe('control bar', () => {
     expect(screen.getAllByRole('banner')).toEqual([bar])
     expect(bar.firstElementChild).toBe(heading)
     expect(within(bar).getByRole('radio', { name: '7d' })).toBeInTheDocument()
-    expect(within(bar).getByRole('group', { name: 'Repos' })).toBeInTheDocument()
+    expect(bar).toContainElement(reposButton())
+    // One row at any width: what doesn't fit scrolls, so Back to live is never clipped away.
+    expect(bar.className).not.toMatch(/flex-wrap/)
+    expect(bar).toHaveClass('relative', 'overflow-x-auto', '*:shrink-0')
     expect(within(bar).getByRole('radio', { name: 'Hours' })).toBeInTheDocument()
     const buttons = within(bar)
       .getAllByRole('button')
@@ -936,6 +1426,12 @@ describe('keyboard focus', () => {
     fireEvent.click(rowButton('acme/web'))
     const detail = screen.getByRole('complementary', { name: 'Row detail' })
     expect(await within(detail).findByRole('region', { name: 'acme/web' })).toHaveClass(...RING)
+  })
+
+  it('rings the Spend and Performance tabs inside their own box, like the other tabs', async () => {
+    await show()
+    for (const name of ['Spend', 'Performance'])
+      expect(tab(name)).toHaveClass(...RING, 'focus-visible:ring-offset-0')
   })
 })
 

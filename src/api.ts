@@ -7,18 +7,31 @@ import { openUrl } from '@tauri-apps/plugin-opener'
 
 export const STORE_CHANGED = 'store-changed'
 
-/** `indexing` until the initial scan is stored, then `live`. */
+/**
+ * `indexing` until the initial scan is stored and what it, an upgrade or an earlier run left
+ * owed (a re-read, the agent model, rollups) is done or has failed, then `live`. What failed is
+ * a notice.
+ */
 export type Status = 'indexing' | 'live'
+
+/**
+ * Whether the live sessions are what `claude agents` lists: not `waiting` for its first answer,
+ * nor `failing`, when no tab doesn't mean no live session.
+ */
+export type Listing = 'waiting' | 'read' | 'failing'
 
 export type AgentState = 'working' | 'needs_you' | 'idle' | 'done'
 
 export type AgentKind = 'orchestrator' | 'subagent' | 'teammate'
 
-/** One orchestrator tab: a merge-resolved workstream. */
-export interface Workstream {
+/** One tab: a `/clear` chain. */
+export interface Tab {
   id: number
   name: string
-  /** The name is the cwd/branch fallback, not a user-set name. */
+  /**
+   * Its orchestrator has no charge (Unlinked), so the name is not a charge key: it is the session's
+   * title or registry name, which you may have set, else its cwd and branch, else its session id.
+   */
   fallback: boolean
   /** Sum of priced requests; null with none. */
   costUsd: number | null
@@ -28,9 +41,9 @@ export interface Workstream {
   /** The session liveGraph draws. */
   sessionId: string | null
   live: boolean
-  /** The latest segment start (ISO). */
+  /** The start of the chain's latest link (ISO). */
   startedAt: string | null
-  /** The live workstream whose tab this one nests under; null for a top-level tab. */
+  /** The live tab this one nests under; null for a top-level tab. */
   director: number | null
   /** The drawn session's registry process id; null with no row or a background session. */
   pid: number | null
@@ -47,8 +60,8 @@ export interface Workstream {
   cloud: boolean
 }
 
-export interface WorkstreamCost {
-  workstream: number
+export interface TabCost {
+  tab: number
   costUsd: number | null
   unpriced: number
 }
@@ -60,9 +73,19 @@ export interface NeedsYou {
   agentId: string | null
   waitingFor: string | null
   sinceMs: number | null
-  workstream: number | null
+  tab: number | null
   /** A parked background job's id in `claude agents --json`, for `claude attach <id>`; else null. */
   bgId: string | null
+}
+
+/** Something wrong with strate itself, until its cause ends; `id` names the cause. */
+export interface Notice {
+  id: string
+  title: string
+  /** Where to look, a path in a few words. */
+  place: string | null
+  /** As long as it has to be: a failed migration carries its SQL. */
+  detail: string
 }
 
 /** How an agent runs, kebab-case. Lanes added later arrive as their own string. */
@@ -71,14 +94,18 @@ export type Lane = 'subagent' | 'background-session' | 'interactive' | 'cloud' |
 /** A cloud session's status as claude.ai buckets it; `blocked` waits on you. */
 export type CloudStatus = 'working' | 'blocked' | 'review_ready' | 'completed' | 'failed'
 
-/** What the roster says of a cloud session beyond the graph's fields (#178). */
+/**
+ * What is known of a cloud session beyond the graph's fields: its roster entry (#178), or only its
+ * link when the roster doesn't list a session a local agent launched (#113).
+ */
 export interface CloudAgent {
-  status: CloudStatus
-  /** Its claude.ai/code page; null when the roster gives none. */
+  /** Null (unknown) for a launched session the roster doesn't list. */
+  status: CloudStatus | null
+  /** Its claude.ai/code page; null when neither the roster nor its launch gives one. */
   url: string | null
   tags: string[]
-  /** When the roster last saw it change (RFC 3339, as written). */
-  updatedAt: string
+  /** When the roster last saw it change (RFC 3339, as written); null as `status` is. */
+  updatedAt: string | null
 }
 
 /** How fresh the cloud roster is, and whether its last read failed. */
@@ -127,7 +154,7 @@ export interface GraphAgent {
   parent: number | null
   /** The agent row's session. */
   sessionId: string
-  /** The role its name gives; null when it names none. */
+  /** Its role, null when unknown; not to be read from `name`, which can be an earlier link's title. */
   role: string | null
   lane: Lane
   /** Its effective charge; null when Unlinked. */
@@ -145,8 +172,9 @@ export interface GraphAgent {
   /** The git branch it works on; null when unrecorded. */
   gitBranch: string | null
   /**
-   * A cloud session's roster entry; null on a local agent. A cloud agent's cost, context and
-   * transcript are unknown (null, never 0): they stay on the server.
+   * A cloud session's roster entry, or what its launch says of it (#113); null on a local agent.
+   * A cloud agent's cost, context and transcript are unknown (null, never 0): they stay on the
+   * server. So does the state of one with a null `status`: its `state` is only a neutral dot.
    */
   cloud: CloudAgent | null
 }
@@ -161,11 +189,11 @@ export interface GraphEdge {
   child: number
 }
 
-/** The live session of a workstream and its directed units, with their running workers. */
+/** The live session of a tab, or its latest one, and its directed units, with their running workers. */
 export interface LiveGraph {
   sessionId: string
   live: boolean
-  /** The priced requests of the drawn chain's links in this workstream that count toward it; null with none. */
+  /** The priced requests of the drawn link and the chain's links before it; null with none. */
   sessionCostUsd: number | null
   /** Those links' wall times summed, each first record to last, as of this read. */
   runMs: number | null
@@ -175,7 +203,10 @@ export interface LiveGraph {
   pid: number | null
   /** That registry row's process start (ms since the epoch); null with no row. */
   startedAtMs: number | null
-  /** On a cloud tab's graph, the roster's freshness; null on a local one. */
+  /**
+   * The roster's freshness, on a cloud tab's graph and on a local one that draws a launched session
+   * the roster lists (#113); else null.
+   */
   roster: CloudRoster | null
 }
 
@@ -402,9 +433,9 @@ export interface OutcomeDay {
 export interface Outcome {
   /** Every local day of the range, in order, the quiet ones too. */
   days: OutcomeDay[]
-  /** The range's $ on no issue or epic charge. */
+  /** The range's $ on no known issue or epic: a PR the GitHub cache links to no issue is here. */
   unlinkedUsd: number
-  /** Charges whose $ is on no issue or epic (Unlinked counting as one). */
+  /** Charges with work in the range, $ or not, on no known issue or epic (Unlinked counts as one). */
   unlinkedCharges: number
   /** The range's $ on issues not closed (or not in the GitHub cache). */
   openUsd: number
@@ -447,12 +478,12 @@ export interface BottleneckDay {
   askMs: number
   /** From the last reply to your next prompt. */
   promptWaitMs: number
-  /** Proxy: a blocked dispatch's last record to its parent's next prompt or dispatch. */
+  /** Proxy: a blocked dispatch's last record to its parent's next prompt or dispatch, less its session's other waits. */
   blockedMs: number
   /** The main agent's active time. */
   activeMs: number
   blockedReports: number
-  /** Permission prompts that started this day: the answered ones' waits. */
+  /** Permission prompts that started this day: the answered ones' waits, less the time their session waited for you anyway. */
   permissionMs: number
   /** Those prompts, open ones included. */
   permissionPrompts: number
@@ -522,17 +553,42 @@ export interface Performance {
   waste: Waste
 }
 
+/** An agent the search found: a subagent, or an orchestrator's whole `/clear` chain. */
+export interface SearchResult {
+  /** The agent row to open; for a chain, its live link or else its latest. */
+  id: number
+  kind: AgentKind
+  name: string | null
+  agentType: string | null
+  description: string | null
+  cwd: string | null
+  sessionId: string
+  agentId: string | null
+  /** When its first and last records were written; both null when none carries a time. */
+  firstMs: number | null
+  lastMs: number | null
+  /** The chain's agent rows in start order; empty for a subagent. */
+  links: number[]
+}
+
 export const status = () => invoke<Status>('status')
 
-export const workstreams = () => invoke<Workstream[]>('workstreams')
+export const listing = () => invoke<Listing>('listing')
 
-export const workstreamCosts = () => invoke<WorkstreamCost[]>('workstream_costs')
+export const tabs = () => invoke<Tab[]>('tabs')
+
+export const tabCosts = () => invoke<TabCost[]>('tab_costs')
 
 export const needsYou = () => invoke<NeedsYou[]>('needs_you')
 
-/** Null when the workstream has no session. */
-export const liveGraph = (workstream: number) =>
-  invoke<LiveGraph | null>('live_graph', { workstream })
+export const notices = () => invoke<Notice[]>('notices')
+
+/** The newest `limit` agents matching every word of `query`, live or past; none for a blank one. */
+export const search = (query: string, limit: number) =>
+  invoke<SearchResult[]>('search', { query, limit })
+
+/** Null when `tab` is no tab's id. */
+export const liveGraph = (tab: number) => invoke<LiveGraph | null>('live_graph', { tab })
 
 /**
  * What the agent row's own transcript records gained after event `cursor` (null: from the start),
@@ -569,7 +625,7 @@ export const auditRefresh = (): Promise<void> => invoke('audit_refresh')
 
 /**
  * Opens a cloud session's page in the default browser. The capability lets the opener open only
- * `https://claude.ai/code/*`, the only links the roster keeps.
+ * `https://claude.ai/code/*`, the only links strate keeps from the roster or a launch's output.
  */
 export const openCloudSession = (url: string): Promise<void> => openUrl(url)
 

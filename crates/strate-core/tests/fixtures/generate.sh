@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerates the synthetic fixtures (claude-home/ for discovery, workstreams-home/ for #13, cost-home/ for #14, audit-home/ and github/audit-home.json for #26, nest-home/ and github/nest-home.json for #47, perf-home/ and github/perf-home.json for #51, directs-home/ for #53, chain-home/ for #63, teams-home/ for #83, model-home/ and github/model-home.json for #107, lanes-home/ for #108, peers-home/ for #133, sender-home/ for #119, peer-home/ for #138, cloud/ for #178). Field names come from
+# Regenerates the synthetic fixtures (claude-home/ for discovery, workstreams-home/ for #13, cost-home/ for #14, audit-home/ and github/audit-home.json for #26, nest-home/ and github/nest-home.json for #47, perf-home/ and github/perf-home.json for #51, directs-home/ for #53, chain-home/ for #63, teams-home/ for #83, model-home/ and github/model-home.json for #107, lanes-home/ for #108, peers-home/ for #133, sender-home/ for #119, peer-home/ for #138, search-home/ for #20, launch-home/ for #113, cloud/ for #178). Field names come from
 # the "~/.claude format, as observed" comment on strate #10; every value is a placeholder.
 set -eu
 cd "$(dirname "$0")/.."
@@ -635,7 +635,7 @@ aat $N4 /work/demo-repo "\"isSidechain\":false,\"session_id\":\"$N4\""
 # links, L1 10:00, L2 11:00 and L3 12:00, each dispatching one foreground
 # subagent (J1, J2, J3). L2 messages ticket-chain-repo-7 (U1, a --bg unit),
 # which dispatches J4, then /clears into U2 (same name, J8). A second process
-# (root P1) crosses workstreams: chain-repo-5 (P1, J5), then /clear and
+# (root P1) changes name between links: chain-repo-5 (P1, J5), then /clear and
 # /rename chain-repo-6 (P2, J6), then /clear and /rename back to chain-repo-5
 # (P3, J7). Every orchestrator request is opus ($0.008), every subagent's
 # sonnet ($0.0035).
@@ -750,6 +750,10 @@ aat $TL /work/team-repo '"isSidechain":true,"agentId":"a7000000000000003"'
 tturn 01:00 06:00 t3 > "$TP/$TL/subagents/agent-a7000000000000003.jsonl"
 aat $TL /work/team-repo '"isSidechain":true,"agentId":"a7000000000000004"'
 { tturn 01:00 03:00 t4a; tturn 08:00 08:30 t4b; } > "$TP/$TL/subagents/agent-a7000000000000004.jsonl"
+# A TeammateIdle hook body with no agent_id (#85): the field names of "TeammateIdle input" at
+# https://code.claude.com/docs/en/hooks (read 2026-12-23), placeholder values.
+mkdir -p "$T/hooks"
+echo "{\"session_id\":\"$TL\",\"transcript_path\":\"/work/claude/projects/-work-team-repo/$TL.jsonl\",\"cwd\":\"/work/team-repo\",\"permission_mode\":\"default\",\"hook_event_name\":\"TeammateIdle\",\"teammate_name\":\"lorem-mate\",\"team_name\":\"team-lorem\"}" > "$T/hooks/teammate-idle.json"
 
 # ---- model-home: the generic agent model (#107); hand values in tests/model.rs ----
 # 2026-10-20Z. M1 (manager_epic_strate-105) works on branch feat/agent-model,
@@ -1088,6 +1092,80 @@ aat $P5 /work/ipsum '"isSidechain":false'
   pmeta 2026-12-03T09:00:10 p5-02 "\"Lorem preamble.\\n\\n$PCROSS\\n\\n$PMATE\"" "$(porigin ipsum-lead)"
   areply 2026-12-03T09:00:20 p5-03 req_p5a $OPUS "$UO" "$TEXT"
 } > "$PH/projects/-work-ipsum/$P5.jsonl"
+# ---- search-home: finding a past agent (#20); hand values in tests/search.rs ----
+# Z times. H is one process across three /clear links: H1 (director_topic_lorem-1,
+# 12-05), H2 (director_topic_dolor-2, 12-08 into 12-09 in Paris) and H3 (unnamed,
+# 12-10). T is ticket_repo_ipsum-7 (12-07). H1, H2 and T each dispatched a
+# subagent. G (12-06) has no name of its own; its test gives it a registry row.
+SH=fixtures/search-home
+H1=5e55f0f0-0000-4000-8000-0000000000a1
+H2=5e55f0f0-0000-4000-8000-0000000000a2
+H3=5e55f0f0-0000-4000-8000-0000000000a3
+T1=5e55f0f0-0000-4000-8000-0000000000b1
+G1=5e55f0f0-0000-4000-8000-0000000000c1
+rm -rf "$SH"
+mkdir -p "$SH/projects"
+swork() { # sessionId root cwd dir uuid-prefix first last [title]: an orchestrator dispatching once
+  mkdir -p "$SH/projects/$4"
+  aat "$1" "$3" "\"isSidechain\":false,\"session_id\":\"$2\""
+  { if [ -n "${8:-}" ]; then atitle "$8"; fi
+    aprompt "$6" "$5-01"
+    areply "$6" "$5-02" "req_$5" $OPUS "$UO" "$(ktool "toolu_$5" Agent '{"subagent_type":"implementer","description":"Lorem","prompt":"Lorem ipsum."}')"
+    aresult "$7" "$5-03" "toolu_$5"
+  } > "$SH/projects/$4/$1.jsonl"
+}
+ssub() { # sessionId cwd dir agentId uuid-prefix first last description: the subagent of `swork` uuid-prefix
+  mkdir -p "$SH/projects/$3/$1/subagents"
+  aat "$1" "$2" "\"isSidechain\":true,\"agentId\":\"$4\""
+  { atask "$6" "$5-s1"; areply "$7" "$5-s2" "req_$5-s" $SONNET "$US" "$TEXT"; } > "$SH/projects/$3/$1/subagents/agent-$4.jsonl"
+  echo "{\"agentType\":\"implementer\",\"description\":\"$8\",\"toolUseId\":\"toolu_$5\",\"spawnDepth\":1}" > "$SH/projects/$3/$1/subagents/agent-$4.meta.json"
+}
+swork $H1 $H1 /work/hub -work-hub h1 2026-12-05T09:00:00 2026-12-05T09:10:00 director_topic_lorem-1
+swork $H2 $H1 /work/hub -work-hub h2 2026-12-08T22:30:00 2026-12-08T23:30:00 director_topic_dolor-2
+swork $H3 $H1 /work/hub -work-hub h3 2026-12-10T10:00:00 2026-12-10T10:05:00
+swork $T1 $T1 /work/ipsum -work-ipsum t1 2026-12-07T08:00:00 2026-12-07T12:00:00 ticket_repo_ipsum-7
+swork $G1 $G1 /work/ipsum -work-ipsum g1 2026-12-06T08:00:00 2026-12-06T08:20:00
+ssub $H1 /work/hub -work-hub a9000000000000001 h1 2026-12-05T09:02:00 2026-12-05T09:05:00 'Lorem index sit'
+ssub $H2 /work/hub -work-hub a9000000000000002 h2 2026-12-08T22:50:00 2026-12-08T23:20:00 'Dolor layout amet'
+ssub $T1 /work/ipsum -work-ipsum a9000000000000003 t1 2026-12-07T09:00:00 2026-12-07T09:10:00 'Amet INDEX elit'
+# ---- launch-home: cloud sessions started from here (#113); hand values in tests/cloud_launch.rs ----
+# 2026-12-12Z. CL runs `claude --cloud` with a two-line task: the CLI prints
+# session_launch1 and its page, with a query. Its second launch fails
+# ("ok":false), and its third command only messages session_launch1, so it
+# starts nothing. Its subagent W runs `claude -p --environment`, whose JSON
+# result names session_launch2, its title and its page.
+LH=fixtures/launch-home
+CL=5e55c1c1-0000-4000-8000-0000000000a1
+CW=a9200000000000001
+CLD="$LH/projects/-work-launch"
+rm -rf "$LH"
+mkdir -p "$CLD/$CL/subagents"
+cshell() { # time uuid toolUseId model usage command (JSON-escaped): a Bash call
+  areply "$1" "$2" "req_$2" "$4" "$5" "$(ktool "$3" Bash "{\"command\":\"$6\",\"description\":\"Lorem\"}")"
+}
+cout() { # time uuid toolUseId stdout (JSON-escaped): what it printed
+  aenv "$1" "$2"; echo "{$AE,\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"$3\",\"content\":\"$4\",\"is_error\":false}]},\"toolUseResult\":{\"stdout\":\"$4\",\"stderr\":\"\",\"interrupted\":false}}"
+}
+CP=https://claude.ai/code
+CT=2026-12-12T10
+aat $CL /work/launch "\"isSidechain\":false,\"session_id\":\"$CL\""
+{ aprompt $CT:00:00 cl-01
+  cshell $CT:01:00 cl-02 toolu_cl1 $OPUS "$UO" 'claude --cloud \"Lorem ipsum dolor.\nSit amet.\"'
+  cout $CT:01:05 cl-03 toolu_cl1 "Session ID: session_launch1\\nView: $CP/session_launch1?from=cli&m=0"
+  cshell $CT:02:00 cl-04 toolu_cl2 $OPUS "$UO" 'claude -p \"Lorem.\" --environment ccpool_lorem1 --output-format json'
+  cout $CT:02:05 cl-05 toolu_cl2 '{\"ok\":false,\"error\":\"lorem\"}'
+  cshell $CT:03:00 cl-06 toolu_cl3 $OPUS "$UO" 'claude -p \"Ipsum.\" --cloud session_launch1'
+  cout $CT:03:05 cl-07 toolu_cl3 "Session ID: session_launch1\\nView: $CP/session_launch1"
+  areply $CT:04:00 cl-08 req_cl-08 $OPUS "$UO" "$(ktool toolu_cl4 Agent '{"subagent_type":"implementer","description":"Lorem","prompt":"Lorem ipsum."}')"
+  aresult $CT:06:00 cl-09 toolu_cl4
+} > "$CLD/$CL.jsonl"
+aat $CL /work/launch "\"isSidechain\":true,\"agentId\":\"$CW\""
+{ atask $CT:04:10 cw-01
+  cshell $CT:05:00 cw-02 toolu_cw1 $SONNET "$US" 'claude -p \"Amet elit.\" --environment ccpool_lorem1 --output-format json'
+  cout $CT:05:05 cw-03 toolu_cw1 "{\\\"ok\\\":true,\\\"session_id\\\":\\\"session_launch2\\\",\\\"title\\\":\\\"Dolor title\\\",\\\"url\\\":\\\"$CP/session_launch2\\\",\\\"pool_id\\\":\\\"ccpool_lorem1\\\"}"
+} > "$CLD/$CL/subagents/agent-$CW.jsonl"
+mmeta implementer "Lorem task" '"toolUseId":"toolu_cl4"' > "$CLD/$CL/subagents/agent-$CW.meta.json"
+
 # The cloud roster (#178; cloud/): issue comments as `gh api
 # repos/{o}/{r}/issues/{n}/comments?per_page=100&page=N` returns them.
 # page1.json is a full page of 100: 97 plain comments, an older roster, a

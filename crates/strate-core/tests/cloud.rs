@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 use strate_core::cloud::{self, Roster, STALE_AFTER, Source, Status, fetch, refresh};
-use strate_core::store::views::{self, AgentState, GraphAgent, Lane, LiveGraph, Workstream};
+use strate_core::store::views::{self, AgentState, GraphAgent, Lane, LiveGraph, Tab};
 
 mod common;
 
@@ -51,9 +51,9 @@ const WRITTEN_MS: i64 = 1_796_292_000_000;
 /// A clock a minute after it.
 const NOW_MS: i64 = WRITTEN_MS + 60_000;
 
-fn cloud_tabs(db: &Connection) -> Vec<Workstream> {
-    views::workstreams(db)
-        .expect("workstreams")
+fn cloud_tabs(db: &Connection) -> Vec<Tab> {
+    views::tabs(db)
+        .expect("tabs")
         .into_iter()
         .filter(|w| w.cloud)
         .collect()
@@ -327,13 +327,13 @@ fn the_roster_draws_as_cloud_tabs_each_root_over_its_tree() {
     assert_eq!(root.name.as_deref(), Some("Lorem director"));
     assert_eq!(root.model.as_deref(), Some("claude-opus-5-5"));
     let info = root.cloud.as_ref().expect("cloud info");
-    assert_eq!(info.status, Status::Working);
+    assert_eq!(info.status, Some(Status::Working));
     assert_eq!(
         info.url.as_deref(),
         Some("https://claude.ai/code/session_lorem1")
     );
     assert_eq!(info.tags, ["lorem", "company"]);
-    assert_eq!(info.updated_at, "2026-12-03T09:59:00Z");
+    assert_eq!(info.updated_at.as_deref(), Some("2026-12-03T09:59:00Z"));
     let worker = by_session(&g, "session_lorem3");
     assert_eq!(worker.parent, Some(id("session_lorem2")));
     assert_eq!(worker.role.as_deref(), Some("implementer"));
@@ -368,11 +368,7 @@ fn the_roster_draws_as_cloud_tabs_each_root_over_its_tree() {
     let wait = &waits[0];
     assert_eq!(wait.source, "cloud");
     assert_eq!(wait.session_id.as_deref(), Some("session_lorem2"));
-    assert_eq!(
-        wait.workstream,
-        Some(director.id),
-        "counts on its root's tab"
-    );
+    assert_eq!(wait.tab, Some(director.id), "counts on its root's tab");
     assert_eq!(wait.waiting_for.as_deref(), Some("director_repo_lorem"));
     assert_eq!(wait.since_ms, Some(WRITTEN_MS - 10 * 60_000));
     assert_eq!(wait.agent_id, None);

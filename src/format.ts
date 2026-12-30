@@ -1,6 +1,7 @@
 // Display formatting for the shell, following the mockup's copy.
 import type { AgentNodeState } from '@crawfordyoung/ui'
-import type { AgentState, CloudRoster, CloudStatus, Lane, LiveGraph, Workstream } from './api'
+import { localDay } from './audit'
+import type { AgentState, CloudRoster, CloudStatus, Lane, LiveGraph, Tab } from './api'
 
 /** Dollars to the cent; a dash when nothing is priced. */
 export function money(usd: number | null): string {
@@ -38,6 +39,13 @@ export function clockTime(iso: string): string {
   return `${pad(t.getHours())}:${pad(t.getMinutes())}:${pad(t.getSeconds())}`
 }
 
+/** The local days a span of ms times covers, `2026-10-12` or `2026-10-12 to 2026-10-14`. */
+export function daySpan(firstMs: number | null, lastMs: number | null): string | null {
+  if (firstMs === null || lastMs === null) return null
+  const [first, last] = [localDay(new Date(firstMs)), localDay(new Date(lastMs))]
+  return first === last ? first : `${first} to ${last}`
+}
+
 /** Each state in words. */
 export const STATE_LABEL = {
   working: 'working',
@@ -55,6 +63,11 @@ export const CLOUD_STATUS_LABEL = {
   failed: 'failed',
 } as const satisfies Record<CloudStatus, string>
 
+/** A cloud status in words; null (a launch the roster doesn't list) is unknown, never idle. */
+export function cloudStatusLabel(status: CloudStatus | null): string {
+  return status === null ? 'unknown' : CLOUD_STATUS_LABEL[status]
+}
+
 /** How long ago the roster was written, in whole minutes; a clock behind the writer's reads as just now. */
 export function rosterAge(writtenAtMs: number, nowMs: number): string {
   const ms = nowMs - writtenAtMs
@@ -70,15 +83,15 @@ export function isStale(roster: CloudRoster | null, nowMs: number): boolean {
  * The line over a cloud tab's canvas: the roster's age (stale marked) and needs-you. A cloud
  * session's run time and $ stay on the server, so neither shows.
  */
-export function cloudLine(ws: Workstream, roster: CloudRoster | null, nowMs: number): string {
+export function cloudLine(tab: Tab, roster: CloudRoster | null, nowMs: number): string {
   const written = roster?.writtenAtMs ?? null
   const parts = [
-    ws.live ? 'cloud' : 'cloud, finished',
+    tab.live ? 'cloud' : 'cloud, finished',
     written === null ? 'roster not read yet' : `roster ${rosterAge(written, nowMs)}`,
   ]
   if (isStale(roster, nowMs)) parts.push('stale')
   if (roster?.error != null) parts.push('last read failed')
-  if (ws.needsYou > 0) parts.push(`${ws.needsYou} needs you`)
+  if (tab.needsYou > 0) parts.push(`${tab.needsYou} needs you`)
   return parts.join(' · ')
 }
 
@@ -88,18 +101,18 @@ export function nodeState(state: AgentState): AgentNodeState {
 }
 
 /**
- * The line over the canvas: running time, session $, total $, needs-you. The session $ is only the
- * part of the drawn session in this workstream, so it never exceeds the total. The running time is
- * the session's run time as read, plus `sinceReadMs` of local time since.
+ * The line over the canvas: running time, session $, total $, needs-you. The session $ is the
+ * drawn link's and the links' before it, so it never exceeds the total. The running time is the
+ * session's run time as read, plus `sinceReadMs` of local time since.
  */
-export function sessionLine(ws: Workstream, graph: LiveGraph | null, sinceReadMs: number): string {
+export function sessionLine(tab: Tab, graph: LiveGraph | null, sinceReadMs: number): string {
   const runMs = graph?.runMs ?? null
   const running = runMs === null ? 'running' : `running ${duration(runMs + sinceReadMs)}`
   const parts = [
-    ws.live ? running : 'finished',
+    tab.live ? running : 'finished',
     `${money(graph?.sessionCostUsd ?? null)} this session`,
-    `${money(ws.costUsd)} total`,
+    `${money(tab.costUsd)} total`,
   ]
-  if (ws.needsYou > 0) parts.push(`${ws.needsYou} needs you`)
+  if (tab.needsYou > 0) parts.push(`${tab.needsYou} needs you`)
   return parts.join(' · ')
 }

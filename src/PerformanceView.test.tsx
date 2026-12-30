@@ -11,7 +11,7 @@ import {
 } from '../tests/performance-fixtures'
 import type { Headline, Performance } from './api'
 import { scrollBoxes, unpositioned } from '../tests/scroll-boxes'
-import { PerformanceView } from './PerformanceView'
+import { KpiTiles, PerformanceView } from './PerformanceView'
 
 const HOUR = 3_600_000
 
@@ -54,6 +54,9 @@ function show(perf: Partial<Parameters<typeof performance>[0]> = {}, h: Headline
   return render(<PerformanceView headline={h} performance={p} />)
 }
 
+/** The four KPI tiles, which the Spend tab shows. */
+const showKpis = (o = twoDays, h = range) => render(<KpiTiles headline={h} outcome={o} />)
+
 const region = (name: string) => screen.getByRole('region', { name })
 const squash = (s: string | null) => (s ?? '').replace(/\s+/g, ' ').trim()
 
@@ -87,6 +90,63 @@ const headers = (name: string) =>
     .getAllByRole('columnheader')
     .map((h) => squash(h.textContent))
 
+/** The headers of the table under the region `name` whose column is right-aligned tabular mono. */
+const numericHeaders = (name: string) => {
+  const [head, ...body] = within(region(name)).getAllByRole('row') as [HTMLElement, HTMLElement]
+  const cells = within(body[0]).getAllByRole('cell')
+  return within(head)
+    .getAllByRole('columnheader')
+    .filter((h, i) => {
+      const right = h.classList.contains('text-right')
+      expect((cells[i] as HTMLElement).classList.contains('text-right')).toBe(right)
+      if (right) expect(cells[i]).toHaveClass('font-mono', 'tabular-nums')
+      // A header that wraps is a button, centred unless told otherwise.
+      if (right) expect(h).toHaveClass('[&>button]:text-right')
+      return right
+    })
+    .map((h) => squash(h.textContent))
+}
+
+describe('table padding', () => {
+  it.each(['Agents & models', 'Bottleneck'])('is 1rem in every header and cell of %s', (name) => {
+    show({ agents: [agentRow()], days: [bottleneckDay()] })
+    const visible = within(region(name))
+      .getAllByRole('table')
+      .filter((t) => t.closest('.sr-only') === null)
+    expect(visible).toHaveLength(1)
+    const shown = within(visible[0] as HTMLElement)
+    for (const h of shown.getAllByRole('columnheader')) expect(h).toHaveClass('px-4')
+    for (const c of shown.getAllByRole('cell')) expect(c).toHaveClass('px-4', '[&:is(td)]:py-4')
+  })
+})
+
+describe('KPI tiles', () => {
+  it('show the four headline figures over the whole range, with no delta', () => {
+    showKpis()
+    expect(tile('$ per closed issue')).toEqual(['$8.22'])
+    expect(tile('$ per merged PR')).toEqual(['$6.39'])
+    expect(tile('Issues closed')).toEqual(['28', 'completed only'])
+    expect(tile('Median elapsed')).toEqual(['1d 4h', 'range: first window to close'])
+    expect(document.querySelectorAll('dl')).toHaveLength(4)
+  })
+
+  it('show dashes when nothing closed or merged', () => {
+    showKpis(outcome(), headline())
+    expect(tile('$ per closed issue')).toEqual(['$—'])
+    expect(tile('$ per merged PR')).toEqual(['$—'])
+    expect(tile('Issues closed')).toEqual(['0', 'completed only'])
+    expect(tile('Median elapsed')[0]).toBe('—')
+  })
+
+  it('note that cloud spend is not counted, only when it applies', () => {
+    const { unmount } = showKpis()
+    expect(screen.queryByText(/Cloud sessions/)).not.toBeInTheDocument()
+    unmount()
+    showKpis(twoDays, { ...range, cloudUncounted: true })
+    expect(screen.getByText(/Cloud sessions are not counted/)).toBeInTheDocument()
+  })
+})
+
 describe('outcome', () => {
   it('has the section heading and its question', () => {
     show()
@@ -94,29 +154,36 @@ describe('outcome', () => {
     expect(region('Outcome')).toHaveTextContent('Is the harness getting better?')
   })
 
-  it('shows each tile over the whole range, with no delta', () => {
+  it('shows the hours per issue over the whole range, with no delta', () => {
     show()
-    expect(tile('$ per closed issue')).toEqual(['$8.22'])
     expect(tile('Hours per closed issue')).toEqual(['0.72 h', 'active main-agent time'])
-    expect(tile('$ per merged PR')).toEqual(['$6.39'])
-    expect(tile('Issues closed')).toEqual(['28', 'completed only'])
     expect(region('Outcome')).not.toHaveTextContent(/vs|Tiles:/)
   })
 
-  it('shows the spend with no outcome, and the median elapsed over the range', () => {
+  it('leaves the four KPI tiles to the Spend tab', () => {
     show()
-    expect(tile('No linked outcome')).toEqual(['$220.00', '10 unlinked', 'no <repo>-<issue> name'])
-    expect(tile('Spent on open issues')).toEqual(['$134.00', '9 issues', 'not yet an outcome'])
-    expect(tile('Median elapsed')).toEqual(['1d 4h', 'range: first window to close'])
+    const labels = [...region('Outcome').querySelectorAll('dt')].map((l) => l.textContent)
+    expect(labels).toEqual(['Hours per closed issue', 'No linked outcome', 'Spent on open issues'])
   })
 
-  it('shows dashes when nothing closed or merged', () => {
+  it('shows the spend with no outcome', () => {
+    show()
+    expect(tile('No linked outcome')).toEqual([
+      '$220.00',
+      '10 groups of work',
+      'no known issue: a group per topic, repo or PR, one for the rest',
+    ])
+    expect(tile('Spent on open issues')).toEqual(['$134.00', '9 issues', 'not yet an outcome'])
+  })
+
+  it('counts a single group of spend with no outcome in the singular', () => {
+    show({ outcome: outcome({ unlinkedCharges: 1 }) })
+    expect(tile('No linked outcome')[1]).toBe('1 group of work')
+  })
+
+  it('shows a dash for the hours when nothing closed', () => {
     show({ outcome: outcome() }, headline())
-    expect(tile('$ per closed issue')).toEqual(['$—'])
     expect(tile('Hours per closed issue')).toEqual(['—', 'active main-agent time'])
-    expect(tile('$ per merged PR')).toEqual(['$—'])
-    expect(tile('Issues closed')).toEqual(['0', 'completed only'])
-    expect(tile('Median elapsed')[0]).toBe('—')
   })
 
   it('notes that cloud spend is not counted, only when it applies', () => {
@@ -124,7 +191,10 @@ describe('outcome', () => {
     expect(screen.queryByText(/Cloud sessions/)).not.toBeInTheDocument()
     unmount()
     show({}, { ...range, cloudUncounted: true })
-    expect(screen.getByText(/Cloud sessions are not counted/)).toBeInTheDocument()
+    // No issue number: it means nothing to a reader of the app.
+    expect(squash(screen.getByText(/Cloud sessions/).textContent)).toBe(
+      'Cloud sessions are not counted: their spend is not in the store.',
+    )
   })
 
   it('charts $ per closed issue and merged PR by day over the day’s spend, gaps as dashes', () => {
@@ -189,6 +259,11 @@ describe('agents & models', () => {
       'Cache hit',
     ])
     expect(region('Agents & models')).toHaveTextContent('Sorted by $.')
+  })
+
+  it('right-aligns every column but the agent and model, in tabular mono', () => {
+    show({ agents })
+    expect(numericHeaders('Agents & models')).toEqual(headers('Agents & models').slice(2))
   })
 
   it('shows each lane, success over the dispatches with an outcome', () => {
@@ -345,19 +420,19 @@ describe('bottleneck', () => {
     show({ days })
     const b = region('Bottleneck')
     expect(tile('Answering questions', b)).toEqual([
-      '2.0 h',
-      '20% of 10.0 h active',
+      '2h',
+      '20% of 10h active',
       'AskUserQuestion, ExitPlanMode',
     ])
     expect(tile('Waiting for your prompt', b)).toEqual([
-      '1.0 h',
+      '1h',
       '10% of active',
       'last reply → your next message',
     ])
     expect(tile('Blocked (proxy)', b)).toEqual([
-      '0.5 h',
+      '30m',
       '3 blocked reports',
-      'NEEDS_CONTEXT → next prompt or dispatch',
+      'NEEDS_CONTEXT → next prompt or dispatch, less other waits',
     ])
   })
 
@@ -372,7 +447,7 @@ describe('bottleneck', () => {
   it('totals the permission waits, counting the open prompts apart, since the first recorded', () => {
     show({ days, permissionWaits: recorded })
     expect(tile('Permission prompts', region('Bottleneck'))).toEqual([
-      '0.5 h',
+      '30m',
       '3 prompts, 1 still open',
       'recorded since Oct 5',
     ])
@@ -384,7 +459,7 @@ describe('bottleneck', () => {
       permissionWaits: { recordedSince: '2026-10-12', open: 0 },
     })
     expect(tile('Permission prompts', region('Bottleneck'))).toEqual([
-      '1.0 h',
+      '1h',
       '1 prompt',
       'recorded since Oct 12',
     ])
@@ -392,21 +467,21 @@ describe('bottleneck', () => {
 
   it('dashes the shares when there is no active time', () => {
     show()
-    expect(tile('Answering questions', region('Bottleneck'))[1]).toBe('— of 0.0 h active')
+    expect(tile('Answering questions', region('Bottleneck'))[1]).toBe('— of 0m active')
   })
 
-  it('stacks questions, prompt wait, blocked and permission prompts per day, in hours', () => {
+  it('stacks questions, prompt wait, blocked and permission prompts per day', () => {
     show({ days, permissionWaits: recorded })
-    expect(headers('Per day, hours')).toEqual([
+    expect(headers('Time per day')).toEqual([
       'Day',
       'Answering questions',
       'Waiting for prompt',
       'Blocked (proxy)',
       'Permission prompts',
     ])
-    expect(rows('Per day, hours')).toEqual([
-      ['Oct 12', '2h', '1h', '0h', '0.5h'],
-      ['Oct 13', '0h', '0h', '0.5h', '0h'],
+    expect(rows('Time per day')).toEqual([
+      ['Oct 12', '2h', '1h', '0m', '30m'],
+      ['Oct 13', '0m', '0m', '30m', '0m'],
     ])
   })
 
@@ -422,26 +497,46 @@ describe('bottleneck', () => {
       'Wait share',
     ])
     expect(rows('Per repo')).toEqual([
-      ['acme/web', '2.0 h', '0.0 h', '0.5 h', '0.5 h', '8.0 h', '38%'],
-      ['Unlinked', '0.0 h', '1.0 h', '0.0 h', '0.0 h', '2.0 h', '50%'],
+      ['acme/web', '2h', '0m', '30m', '30m', '8h', '38%'],
+      ['Unlinked', '0m', '1h', '0m', '0m', '2h', '50%'],
     ])
+  })
+
+  it('right-aligns every column but the repo, in tabular mono, permission recorded or not', () => {
+    const { unmount } = show({ days, permissionWaits: recorded })
+    expect(numericHeaders('Per repo')).toEqual(headers('Per repo').slice(1))
+    unmount()
+    show({ days })
+    expect(numericHeaders('Per repo')).toEqual(headers('Per repo').slice(1))
+  })
+
+  it('fills the bar and states the true number when the wait share passes 100%', () => {
+    show({
+      days: [bottleneckDay({ repo: 'acme/api', blockedMs: 4 * HOUR, activeMs: HOUR })],
+      permissionWaits: recorded,
+    })
+    expect(rows('Per repo')).toEqual([['acme/api', '0m', '0m', '4h', '0m', '1h', '400%']])
+    const meter = within(region('Per repo')).getByRole('progressbar', { name: 'Wait share' })
+    expect(meter).toHaveAttribute('aria-valuenow', '100')
+    expect(meter).toHaveAttribute('aria-valuetext', '400%')
   })
 
   it('dashes the wait share of a repo with no active time', () => {
     show({ days: [bottleneckDay({ repo: 'acme/api', askMs: HOUR })], permissionWaits: recorded })
-    expect(rows('Per repo')).toEqual([
-      ['acme/api', '1.0 h', '0.0 h', '0.0 h', '0.0 h', '0.0 h', '—'],
-    ])
+    expect(rows('Per repo')).toEqual([['acme/api', '1h', '0m', '0m', '0m', '0m', '—']])
   })
 
   it('dashes permission per repo and charts no permission series until a prompt is recorded', () => {
     show({ days })
     expect(rows('Per repo').map((r) => r[4])).toEqual(['—', '—'])
-    expect(headers('Per day, hours')).not.toContain('Permission prompts')
+    expect(headers('Time per day')).not.toContain('Permission prompts')
   })
 
-  it('notes that the wait share can pass 100%', () => {
+  it('notes that waits at the same time count once and the wait share can pass 100%', () => {
     show({ days })
+    expect(region('Per repo')).toHaveTextContent(
+      'Waits at the same time in one session count once: as questions or prompt wait, then permission, then blocked.',
+    )
     expect(region('Per repo')).toHaveTextContent(
       "Wait share can pass 100%: blocked and subagent permission time fall outside the main agent's active time.",
     )

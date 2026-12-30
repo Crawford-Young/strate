@@ -1,4 +1,4 @@
-// The Audit performance view (#51), over the spend chart and tree: Outcome (is the harness
+// The Audit's Performance tab (#51), and the KPI tiles its Spend tab opens with: Outcome (is the harness
 // getting better), Agents & models (routing), Bottleneck (your own time in the loop) and Waste &
 // rework (what to change in the harness), in the approved mockup's order and copy.
 import {
@@ -8,6 +8,7 @@ import {
   StackedBarChart,
   StatTile,
   TrendChart,
+  type DataTableColumnMeta,
 } from '@crawfordyoung/ui'
 import type { ColumnDef } from '@tanstack/react-table'
 import { memo, type ReactNode } from 'react'
@@ -21,6 +22,7 @@ import type {
   PermissionWaits,
   Waste,
 } from './api'
+import { NUMERIC } from './AuditTable'
 import { duration, money } from './format'
 import {
   bottleneckChart,
@@ -29,6 +31,7 @@ import {
   rangeMean,
   share,
   successPct,
+  timeLabel,
   totals,
   trendRows,
   waited,
@@ -37,7 +40,7 @@ import {
 } from './performance'
 
 interface PerformanceViewProps {
-  /** The rollup's: its median elapsed and cloud note only, the rest coming from the days. */
+  /** The rollup's: its cloud note only. */
   headline: Headline
   performance: Performance
 }
@@ -58,15 +61,7 @@ export const PerformanceView = memo(function PerformanceView({
 })
 
 /** A view section: its heading, then the question it answers. */
-export function Section({
-  title,
-  sub,
-  children,
-}: {
-  title: string
-  sub: ReactNode
-  children: ReactNode
-}) {
+function Section({ title, sub, children }: { title: string; sub: ReactNode; children: ReactNode }) {
   return (
     <section aria-label={title} className="space-y-3">
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
@@ -95,26 +90,60 @@ const Tiles = ({ children }: { children: ReactNode }) => (
 )
 
 const named = (s: string) => s || 'unknown'
-const percent = (n: number | null) => (n === null ? '—' : `${n}%`)
-const perIssueHours = (ms: number | null) => (ms === null ? '—' : hours(ms, 2))
+const CloudNote = () => (
+  <p className="text-xs text-muted-foreground">
+    Cloud sessions are not counted: their spend is not in the store.
+  </p>
+)
 
-function OutcomeSection({ headline: h, outcome: o }: { headline: Headline; outcome: Outcome }) {
+interface KpiTilesProps {
+  /** The rollup's: its median elapsed and cloud note only, the rest coming from the days. */
+  headline: Headline
+  outcome: Outcome
+}
+
+/** The four headline figures over the whole range. Memoized, as `PerformanceView` is. */
+export const KpiTiles = memo(function KpiTiles({ headline: h, outcome: { days } }: KpiTilesProps) {
   const perIssue = rangeMean(
-    o.days,
+    days,
     (d) => d.usdPerClosedIssue,
     (d) => d.issuesClosed,
   )
+  const perPr = rangeMean(
+    days,
+    (d) => d.usdPerMergedPr,
+    (d) => d.prsMerged,
+  )
+  return (
+    <>
+      <Tiles>
+        <StatTile label="$ per closed issue" value={money(perIssue)} />
+        <StatTile label="$ per merged PR" value={money(perPr)} />
+        <StatTile
+          label="Issues closed"
+          value={days.reduce((n, d) => n + d.issuesClosed, 0)}
+          hint="completed only"
+        />
+        <StatTile
+          label="Median elapsed"
+          value={h.medianElapsedMs === null ? '—' : duration(h.medianElapsedMs)}
+          hint="range: first window to close"
+        />
+      </Tiles>
+      {h.cloudUncounted && <CloudNote />}
+    </>
+  )
+})
+
+const percent = (n: number | null) => (n === null ? '—' : `${n}%`)
+const perIssueHours = (ms: number | null) => (ms === null ? '—' : hours(ms))
+
+function OutcomeSection({ headline: h, outcome: o }: { headline: Headline; outcome: Outcome }) {
   const perIssueMs = rangeMean(
     o.days,
     (d) => d.activeMsPerClosedIssue,
     (d) => d.issuesClosed,
   )
-  const perPr = rangeMean(
-    o.days,
-    (d) => d.usdPerMergedPr,
-    (d) => d.prsMerged,
-  )
-  const closed = o.days.reduce((n, d) => n + d.issuesClosed, 0)
   return (
     <Section
       title="Outcome"
@@ -126,19 +155,20 @@ function OutcomeSection({ headline: h, outcome: o }: { headline: Headline; outco
       }
     >
       <Tiles>
-        <StatTile label="$ per closed issue" value={money(perIssue)} />
         <StatTile
           label="Hours per closed issue"
           value={perIssueHours(perIssueMs)}
           hint="active main-agent time"
         />
-        <StatTile label="$ per merged PR" value={money(perPr)} />
-        <StatTile label="Issues closed" value={closed} hint="completed only" />
         <StatTile
           label="No linked outcome"
           value={money(o.unlinkedUsd)}
-          delta={{ label: `${o.unlinkedCharges} unlinked` }}
-          hint="no <repo>-<issue> name"
+          // Charges, not sessions: sessions that share a topic, repo or PR are one, as are all with
+          // no charge. A charge with time but no $ in the range counts too.
+          delta={{
+            label: `${o.unlinkedCharges} ${o.unlinkedCharges === 1 ? 'group' : 'groups'} of work`,
+          }}
+          hint="no known issue: a group per topic, repo or PR, one for the rest"
         />
         <StatTile
           label="Spent on open issues"
@@ -146,17 +176,8 @@ function OutcomeSection({ headline: h, outcome: o }: { headline: Headline; outco
           delta={{ label: `${o.openIssues} issues` }}
           hint="not yet an outcome"
         />
-        <StatTile
-          label="Median elapsed"
-          value={h.medianElapsedMs === null ? '—' : duration(h.medianElapsedMs)}
-          hint="range: first window to close"
-        />
       </Tiles>
-      {h.cloudUncounted && (
-        <p className="text-xs text-muted-foreground">
-          Cloud sessions are not counted: their spend is not in the store (#29).
-        </p>
-      )}
+      {h.cloudUncounted && <CloudNote />}
       <Panel title="Per outcome, by day">
         <TrendChart
           data={trendRows(o.days)}
@@ -175,21 +196,31 @@ function OutcomeSection({ headline: h, outcome: o }: { headline: Headline; outco
   )
 }
 
-/** A whole percent as a small bar and its number. */
+/** A whole percent as a small bar and its number; over 100% the bar is full and the number true. */
 function Meter({ label, pct, text = `${pct}%` }: { label: string; pct: number; text?: string }) {
   return (
     <span className="inline-flex items-center gap-1.5">
-      <Progress aria-label={label} value={pct} size="sm" className="w-14" />
+      <Progress
+        aria-label={label}
+        aria-valuetext={text}
+        value={Math.min(pct, 100)}
+        size="sm"
+        className="w-14"
+      />
       {text}
     </span>
   )
 }
 
+/** These tables' padding, over the library's tighter default: 1rem, for a header its sides only. */
+const ROOMY = 'px-4 [&:is(td)]:py-4'
+
 /** A count to look into, flagged when it is not 0. */
 const Flag = ({ n }: { n: number }) => (n > 0 ? <Badge variant="warning">{n}</Badge> : <>0</>)
 
 /**
- * A sortable column over an agent row, its cell the value unless `cell` says otherwise. A
+ * A sortable column over an agent row, numeric unless `text` is set, its cell the value unless
+ * `cell` says otherwise. A
  * main-agent row has no dispatches: with `dispatch` set its cell is a dash and it sorts last,
  * as does a missing value. Main-agent rows are muted.
  */
@@ -199,7 +230,8 @@ function agentColumn(
   {
     cell = value,
     dispatch = false,
-  }: { cell?: (r: AgentRow) => ReactNode; dispatch?: boolean } = {},
+    text = false,
+  }: { cell?: (r: AgentRow) => ReactNode; dispatch?: boolean; text?: boolean } = {},
 ): ColumnDef<AgentRow> {
   const none = (r: AgentRow) => dispatch && r.main
   return {
@@ -207,6 +239,7 @@ function agentColumn(
     header,
     accessorFn: (r) => (none(r) ? undefined : (value(r) ?? undefined)),
     sortUndefined: 'last',
+    meta: { className: text ? ROOMY : `${ROOMY} ${NUMERIC}` } satisfies DataTableColumnMeta,
     cell: ({ row: { original: r } }) => (
       <span className={r.main ? 'text-muted-foreground' : undefined}>
         {none(r) ? '—' : cell(r)}
@@ -222,8 +255,8 @@ const agentName = ({ role, main }: AgentRow) =>
 const inputTokens = ({ tokens: t }: AgentRow) => t.input + t.cacheRead + t.cacheWrite
 
 const AGENT_COLUMNS: ColumnDef<AgentRow>[] = [
-  agentColumn('Agent', agentName),
-  agentColumn('Model', (r) => named(r.model)),
+  agentColumn('Agent', agentName, { text: true }),
+  agentColumn('Model', (r) => named(r.model), { text: true }),
   agentColumn('Dispatches', (r) => r.dispatches, { dispatch: true }),
   agentColumn('Success', successPct, {
     cell: (r) => {
@@ -268,23 +301,25 @@ function AgentsSection({ agents }: { agents: AgentRow[] }) {
   )
 }
 
-/** A per-repo column; Unlinked sorts last either way, as in the tree table. */
+/** A per-repo column, numeric unless `text` is set; Unlinked sorts last either way, as in the tree table. */
 function repoColumn(
   header: string,
   value: (r: RepoSums) => number | string,
   cell: (r: RepoSums) => ReactNode,
+  text = false,
 ): ColumnDef<RepoSums> {
   return {
     id: header,
     header,
     accessorFn: (r) => (r.repo === null ? undefined : value(r)),
     sortUndefined: 'last',
+    meta: { className: text ? ROOMY : `${ROOMY} ${NUMERIC}` } satisfies DataTableColumnMeta,
     cell: ({ row }) => cell(row.original),
   }
 }
 
 const hoursColumn = (header: string, ms: (r: RepoSums) => number) =>
-  repoColumn(header, ms, (r) => hours(ms(r)))
+  repoColumn(header, ms, (r) => timeLabel(ms(r)))
 
 const waitShare = (r: RepoSums) => share(waited(r), r.activeMs)
 
@@ -294,6 +329,7 @@ const repoColumns = (recorded: boolean): ColumnDef<RepoSums>[] => [
     'Repo',
     (r) => r.repo as string,
     (r) => r.repo ?? 'Unlinked',
+    true,
   ),
   hoursColumn('Questions', (r) => r.askMs),
   hoursColumn('Prompt wait', (r) => r.promptWaitMs),
@@ -333,26 +369,28 @@ function BottleneckSection({ bottleneck }: { bottleneck: Bottleneck }) {
       <Tiles>
         <StatTile
           label="Answering questions"
-          value={hours(t.askMs)}
-          delta={{ label: `${percent(share(t.askMs, t.activeMs))} of ${hours(t.activeMs)} active` }}
+          value={timeLabel(t.askMs)}
+          delta={{
+            label: `${percent(share(t.askMs, t.activeMs))} of ${timeLabel(t.activeMs)} active`,
+          }}
           hint="AskUserQuestion, ExitPlanMode"
         />
         <StatTile
           label="Waiting for your prompt"
-          value={hours(t.promptWaitMs)}
+          value={timeLabel(t.promptWaitMs)}
           delta={{ label: `${percent(share(t.promptWaitMs, t.activeMs))} of active` }}
           hint="last reply → your next message"
         />
         <StatTile
           label="Blocked (proxy)"
-          value={hours(t.blockedMs)}
+          value={timeLabel(t.blockedMs)}
           delta={{ label: `${t.blockedReports} blocked reports` }}
-          hint="NEEDS_CONTEXT → next prompt or dispatch"
+          hint="NEEDS_CONTEXT → next prompt or dispatch, less other waits"
         />
         <PermissionTile sums={t} waits={bottleneck.permissionWaits} />
       </Tiles>
       <div className="grid gap-3 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
-        <Panel title="Per day, hours">
+        <Panel title="Time per day">
           <StackedBarChart
             data={chart.data}
             series={chart.series}
@@ -370,8 +408,9 @@ function BottleneckSection({ bottleneck }: { bottleneck: Bottleneck }) {
             getRowId={repoRowId}
           />
           <p className="mt-2 text-xs text-muted-foreground">
-            Wait share can pass 100%: blocked and subagent permission time fall outside the main
-            agent&apos;s active time.
+            Waits at the same time in one session count once: as questions or prompt wait, then
+            permission, then blocked. Wait share can pass 100%: blocked and subagent permission time
+            fall outside the main agent&apos;s active time.
           </p>
         </Panel>
       </div>
@@ -394,7 +433,7 @@ function PermissionTile({ sums, waits }: { sums: BottleneckSums; waits: Permissi
   return (
     <StatTile
       label="Permission prompts"
-      value={hours(sums.permissionMs)}
+      value={timeLabel(sums.permissionMs)}
       delta={{ label: waits.open > 0 ? `${prompts}, ${waits.open} still open` : prompts }}
       hint={`recorded since ${shortDay(waits.recordedSince)}`}
     />

@@ -23,7 +23,9 @@ describe('IconEmptyState', () => {
   it('shows its message under a 24 px icon', () => {
     const { container } = render(<IconEmptyState icon={Inbox} message="No lorem." />)
     expect(screen.getByText('No lorem.')).toBeInTheDocument()
-    // Important: the library sizes a direct svg child itself, with a stronger selector.
-    expect(container.querySelector('svg')).toHaveClass('size-6!')
+    // The library sizes a direct svg child itself, so the icon carries no size of its own.
+    const svg = container.querySelector('svg')
+    expect(svg?.parentElement).toHaveClass('[&>svg]:size-6')
+    expect(svg).not.toHaveClass('size-6!')
   })
 })

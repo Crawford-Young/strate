@@ -3,8 +3,10 @@
 //! stored events, recomputed for every session a batch touches: in the
 //! batch's transaction, or once at the end of a catch-up burst for the
 //! sessions its batches marked stale ([`defer`], #114). So re-ingest is
-//! idempotent and an incremental build converges to a cold one. Every
-//! function runs inside the caller's transaction.
+//! idempotent and an incremental build converges to a cold one. A stale
+//! session's mark is its own, so the views that show a tab's $ sum the
+//! requests of that session alone and read the others' rollups (#255).
+//! Every function runs inside the caller's transaction.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Once;
@@ -14,8 +16,9 @@ use jiff::tz::TimeZone;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use super::{Result, model, transcript};
+use super::{Result, migrate, model, transcript};
 use crate::cost::{self, SYNTHETIC, Usage, truthy};
+use crate::health::{CostsBehind, WriteError};
 use crate::time::{self, Cat, IDLE_GAP_MS, Record, Split, Timed};
 
 /// The accounting columns of one event (see `0003_cost_time.sql`,
@@ -205,22 +208,47 @@ pub(super) fn touched(
 /// its rollup: `rollup_stale:<session_id>` (#114).
 const STALE: &str = "rollup_stale:";
 
+/// The meta key marking `session_id` stale.
+pub(super) fn stale_key(session_id: &str) -> String {
+    format!("{STALE}{session_id}")
+}
+
+/// Every stale session's id, sorted.
+pub(super) fn stale(conn: &Connection) -> Result<Vec<String>> {
+    conn.prepare_cached(
+        "SELECT substr(key, length(?1) + 1) FROM meta
+         WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key",
+    )?
+    .query_map([STALE], |r| r.get(0))?
+    .collect()
+}
+
 /// Marks the given sessions stale, for [`roll_up_stale`]: a catch-up
 /// batch leaves its rollups to the end of the burst. The mark commits with
-/// the batch, so one left by an exit is rolled up on the next open.
+/// the batch, so one left by an exit is rolled up in the next run.
 pub(super) fn defer<'a>(conn: &Connection, ids: impl IntoIterator<Item = &'a str>) -> Result<()> {
     let mut stmt =
         conn.prepare_cached("INSERT OR IGNORE INTO meta (key, value) VALUES (?1, '')")?;
     for id in ids {
-        stmt.execute([format!("{STALE}{id}")])?;
+        stmt.execute([stale_key(id)])?;
     }
     Ok(())
+}
+
+/// [`defer`] for every session.
+fn defer_all(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO meta (key, value) SELECT ?1 || session_id, '' FROM sessions",
+        [STALE],
+    )
+    .map(drop)
 }
 
 /// Recomputes every session marked stale ([`rollup`]) whose retry is due
 /// at `now` ([`Retries::due`]), starting none once `budget` is spent but
 /// always one; returns how many it recomputed and whether any due session
-/// is left.
+/// is left. One with an event a re-read under way has yet to read waits for
+/// that: its figures would mix two builds' (#143).
 pub(super) fn roll_up_stale(
     conn: &Connection,
     retries: &mut Retries,
@@ -228,18 +256,18 @@ pub(super) fn roll_up_stale(
     budget: Duration,
 ) -> Result<(usize, bool)> {
     let started = Instant::now();
-    let ids: Vec<String> = conn
-        .prepare_cached(
-            "SELECT substr(key, length(?1) + 1) FROM meta
-             WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key",
-        )?
-        .query_map([STALE], |r| r.get(0))?
-        .collect::<Result<_>>()?;
+    let ids = stale(conn)?;
+    // One no longer stale has nothing left to retry.
+    retries.failing.retain(|id, _| ids.contains(id));
     let due: Vec<&str> = ids
         .iter()
         .map(String::as_str)
         .filter(|id| retries.due(id, now))
         .collect();
+    let due = match reread_from(conn)? {
+        Some(from) => through_with(conn, due, from)?,
+        None => due,
+    };
     let mut taken = 0;
     let slice = due.iter().copied().take_while(|_| {
         let take = taken == 0 || started.elapsed() < budget;
@@ -248,6 +276,20 @@ pub(super) fn roll_up_stale(
     });
     let done = rollup(conn, slice, retries, now)?;
     Ok((done, taken < due.len()))
+}
+
+/// Those of `ids` with no event up to `from`.
+fn through_with<'a>(conn: &Connection, ids: Vec<&'a str>, from: i64) -> Result<Vec<&'a str>> {
+    let mut unread = conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE session_id = ?1 AND id <= ?2)",
+    )?;
+    let mut through = Vec::new();
+    for id in ids {
+        if !unread.query_row(params![id, from], |r| r.get(0))? {
+            through.push(id);
+        }
+    }
+    Ok(through)
 }
 
 /// Recomputes the rollups and audit cells of the given sessions and their
@@ -270,7 +312,7 @@ pub(super) fn rollup<'a>(
         conn.execute_batch("SAVEPOINT rollup")?;
         let recomputed = session(conn, id, &tz).and_then(|()| {
             conn.prepare_cached("DELETE FROM meta WHERE key = ?1")?
-                .execute([format!("{STALE}{id}")])
+                .execute([stale_key(id)])
                 .map(drop)
         });
         match recomputed {
@@ -279,7 +321,7 @@ pub(super) fn rollup<'a>(
                 done += 1;
             }
             Err(e) => {
-                let starts = retries.failed(id, now);
+                let starts = retries.failed(id, now, (&e).into());
                 // A failure that rolled back the whole transaction took the
                 // savepoint with it; its "no such savepoint" would hide `e`.
                 if conn.execute_batch("ROLLBACK TO rollup").is_err() {
@@ -302,18 +344,24 @@ pub(super) fn rollup<'a>(
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 /// The longest wait between retries of a failing rollup.
 const RETRY_CAP: Duration = Duration::from_secs(300);
+/// The longest while the store takes no write at all ([`Cause::blocks`]), as
+/// for the engine's owed writes: its notice stands until one is tried.
+///
+/// [`Cause::blocks`]: crate::health::Cause::blocks
+const BLOCKED_CAP: Duration = Duration::from_secs(30);
 
 /// When a session whose rollup failed is recomputed again (#173). It stays
 /// marked stale, but a roll-up skips it until its stored events move (a
 /// batch of its own, or one sharing a request with it: [`Self::touch`]),
 /// or its backoff runs out: [`RETRY_FIRST`] after the first failure,
-/// doubling with each failure in a row, at most [`RETRY_CAP`]. So a failing
+/// doubling with each failure in a row, at most [`RETRY_CAP`], or
+/// [`BLOCKED_CAP`] while the store takes no write at all. So a failing
 /// session still being written to is retried with each of its own batches,
 /// since new events can change the result; the backoff only spares the
-/// batches of other sessions. Nothing wakes for the backoff; the first
-/// roll-up after it, such as any live batch's, retries the session. A
+/// batches of other sessions. The engine wakes for the first backoff to run
+/// out ([`Self::next`]); any roll-up after it retries the session. A
 /// success forgets it. This lives in memory, so a new [`super::Store`]
-/// tries every stale session once on open. A session is logged as it
+/// tries every stale session at once. A session is logged as it
 /// starts failing, so one that recovers and fails again is logged again
 /// (#181).
 #[derive(Debug)]
@@ -326,6 +374,9 @@ pub(super) struct Retries {
 
 #[derive(Debug)]
 struct Retry {
+    /// Its last failure's error, and when it was.
+    error: WriteError,
+    failed: Instant,
     /// The wait after its last failure.
     after: Duration,
     /// When the backoff runs out; `None` once its events moved, which
@@ -356,6 +407,13 @@ impl Retries {
         Self { log, ..self }
     }
 
+    /// The wait `id`'s last failure backed it off for; `None` when it is
+    /// not failing.
+    #[cfg(test)]
+    pub(super) fn wait(&self, id: &str) -> Option<Duration> {
+        self.failing.get(id).map(|r| r.after)
+    }
+
     /// Whether a roll-up at `now` recomputes `id`: it is not failing, its
     /// events moved since it failed, or its backoff ran out.
     pub(super) fn due(&self, id: &str, now: Instant) -> bool {
@@ -374,23 +432,54 @@ impl Retries {
         }
     }
 
-    /// Records a failed rollup of `id` at `now` and backs it off; whether
+    /// Records a rollup of `id` that failed at `now` with `error` and backs it off; whether
     /// this failure starts a run of them (the one to log).
-    pub(super) fn failed(&mut self, id: &str, now: Instant) -> bool {
+    pub(super) fn failed(&mut self, id: &str, now: Instant, error: WriteError) -> bool {
         let first = self.first;
         let mut starts = false;
         let retry = self.failing.entry(id.to_string()).or_insert_with(|| {
             starts = true;
             Retry {
+                error: error.clone(),
+                failed: now,
                 after: first,
                 at: None,
             }
         });
         if !starts {
-            retry.after = (retry.after * 2).min(RETRY_CAP);
+            retry.after *= 2;
         }
+        let cap = if error.cause.blocks() {
+            BLOCKED_CAP
+        } else {
+            RETRY_CAP
+        };
+        retry.after = retry.after.min(cap);
         retry.at = Some(now + retry.after);
+        retry.error = error;
+        retry.failed = now;
         starts
+    }
+
+    /// How many sessions are failing, and the latest error of theirs; `None`
+    /// with none.
+    pub(super) fn behind(&self) -> Option<CostsBehind> {
+        // By id among those of one roll-up, so the same one is always told.
+        let latest = self.failing.iter().max_by_key(|(id, r)| (r.failed, *id));
+        latest.map(|(_, retry)| CostsBehind {
+            sessions: self.failing.len(),
+            error: retry.error.message.clone(),
+        })
+    }
+
+    /// `id`'s last failure; `None` when it is not failing.
+    pub(super) fn error(&self, id: &str) -> Option<&WriteError> {
+        self.failing.get(id).map(|r| &r.error)
+    }
+
+    /// When the first backoff runs out.
+    pub(super) fn next(&self) -> Option<Instant> {
+        self.failing.values().filter_map(|r| r.at).min()
     }
 
     pub(super) fn succeeded(&mut self, id: &str) {
@@ -414,7 +503,7 @@ pub(super) fn system_zone() -> String {
         })
 }
 
-/// The zone the stored days are in. Store::open writes meta `tz` before any
+/// The zone the stored days are in. [`owe`] writes meta `tz` before any
 /// rollup, so the UTC fallback only covers a name this build cannot load.
 pub(super) fn zone(conn: &Connection) -> Result<TimeZone> {
     Ok(meta(conn, "tz")?
@@ -422,13 +511,13 @@ pub(super) fn zone(conn: &Connection) -> Result<TimeZone> {
         .unwrap_or(TimeZone::UTC))
 }
 
-fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
+pub(super) fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
     conn.prepare_cached("SELECT value FROM meta WHERE key = ?1")?
         .query_row([key], |r| r.get(0))
         .optional()
 }
 
-fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
+pub(super) fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
     conn.prepare_cached(
         "INSERT INTO meta (key, value) VALUES (?1, ?2)
          ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -439,7 +528,8 @@ fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
 
 /// What the stored fields and cells hold, under meta `rollup`. Bump it when
 /// [`fields`] or the cells gain something a store accounted by an older
-/// build lacks: the next open re-reads and recomputes everything once.
+/// build lacks: a store at another version is re-read and recomputed once
+/// ([`owe`]).
 /// 2: `audit_cells.ask_ms`. 3: the notification, SendMessage and API-error
 /// event columns and the agents' outcome, follow-ups and context peak (v8).
 /// 4: the sent and peer msg_id event columns, and `directs` from them (v9).
@@ -448,93 +538,219 @@ fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
 /// (v26, #179).
 const ROLLUP_VERSION: &str = "6";
 
-/// Recomputes every rollup and audit cell unless the store was last
-/// accounted at the vendored prices, at [`cost::PRICING_LOGIC_VERSION`], in
-/// `zone` (an IANA name), at [`ROLLUP_VERSION`] and under the vendored
-/// context-window table ([`cost::WINDOWS_JSON`]). A new price list,
-/// pricing-logic version or rollup version also re-reads every event's
-/// accounting fields from `raw` and rebuilds the message edges from them. A store
-/// from before v3 (no prices) or v6 (no zone) is filled here too. A session
-/// whose recompute fails is backed off in `retries` ([`rollup`]).
-pub(super) fn refresh(conn: &Connection, zone: &str, retries: &mut Retries) -> Result<()> {
-    let repriced = meta(conn, "prices")?.as_deref() != Some(cost::PRICES_JSON)
-        || meta(conn, "pricing_logic")?.as_deref() != Some(cost::PRICING_LOGIC_VERSION);
-    let rezoned = meta(conn, "tz")?.as_deref() != Some(zone);
-    let reversioned = meta(conn, "rollup")?.as_deref() != Some(ROLLUP_VERSION);
-    // context_pct and the context peaks divide by the window table, so a new
-    // table needs the rollups again but not a re-read of the events (#156).
-    let rewindowed = meta(conn, "windows")?.as_deref() != Some(cost::WINDOWS_JSON);
-    if !repriced && !rezoned && !reversioned && !rewindowed {
-        return Ok(());
-    }
-    if repriced || reversioned {
-        reread_fields(conn)?;
-        model::messages(conn)?;
-    }
-    set_meta(conn, "tz", zone)?;
-    let ids: Vec<String> = conn
-        .prepare("SELECT session_id FROM sessions ORDER BY session_id")?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<_>>()?;
-    rollup(
-        conn,
-        ids.iter().map(String::as_str),
-        retries,
-        Instant::now(),
-    )?;
-    set_meta(conn, "rollup", ROLLUP_VERSION)?;
-    set_meta(conn, "pricing_logic", cost::PRICING_LOGIC_VERSION)?;
-    set_meta(conn, "windows", cost::WINDOWS_JSON)?;
-    set_meta(conn, "prices", cost::PRICES_JSON)
+/// A store another build has taken over: it says `message` as
+/// [`Cause::TakenOver`](crate::health::Cause::TakenOver).
+fn taken_over(message: &str) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(crate::health::TAKEN_OVER),
+        Some(message.to_owned()),
+    )
 }
 
-/// Re-reads every event's accounting fields from `raw`.
-fn reread_fields(conn: &Connection) -> Result<()> {
-    let mut after = 0i64;
+/// The version in a stored `rollup`, `pricing_logic` or `model`.
+fn number(stored: &str) -> Option<u64> {
+    let version = stored
+        .split_once('@')
+        .map_or(stored, |(version, _)| version);
+    version.parse().ok()
+}
+
+/// Refuses a store whose stored accounting is newer than this build's: a
+/// later rollup, pricing-logic or model version, or a price list or window
+/// table checked on a later day (every edit of either moves its
+/// `verified`). This build would put its own, older figures over them.
+pub(super) fn refuse_newer(conn: &Connection) -> Result<()> {
+    let verified = |table: &str| -> Option<String> {
+        let table: Value = serde_json::from_str(table).ok()?;
+        Some(table.get("verified")?.as_str()?.to_owned())
+    };
+    let mut newer = false;
+    for (key, own) in [
+        ("rollup", ROLLUP_VERSION),
+        ("pricing_logic", cost::PRICING_LOGIC_VERSION),
+        ("model", model::MODEL_VERSION),
+    ] {
+        newer |= meta(conn, key)?.and_then(|v| number(&v)) > number(own);
+    }
+    for (key, own) in [
+        ("prices", cost::PRICES_JSON),
+        ("windows", cost::WINDOWS_JSON),
+    ] {
+        // The day of the same table is its own: no need to read either.
+        newer |= meta(conn, key)?.is_some_and(|v| v != own && verified(&v) > verified(own));
+    }
+    if newer {
+        return Err(taken_over(
+            "A newer version of strate has updated this database, so only that version or a \
+             later one can open it",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a write to a store that is no longer as [`owe`] left it: at this
+/// build's schema, prices, windows and rollup version, and a model no newer
+/// than its own. Another build has
+/// opened it since, so what this one would write is priced or shaped for a
+/// store that is gone, and stays wrong for good. For the start of every
+/// write transaction, which the other build's own then waits out.
+pub(super) fn still_ours(conn: &Connection) -> Result<()> {
+    let refused = || taken_over("Another version of strate has taken over this database");
+    let schema: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    // First: another schema may not have the rest where this one looks.
+    if schema != migrate::MIGRATIONS.len() as i64 {
+        return Err(refused());
+    }
+    let rollup = meta(conn, "rollup")?;
+    let ours = rollup.as_deref().and_then(number) == number(ROLLUP_VERSION)
+        && meta(conn, "pricing_logic")?.as_deref() == Some(cost::PRICING_LOGIC_VERSION)
+        && meta(conn, "prices")?.as_deref() == Some(cost::PRICES_JSON)
+        && meta(conn, "windows")?.as_deref() == Some(cost::WINDOWS_JSON)
+        // An older one's is rebuilt in a step of its own, so it can stand.
+        && meta(conn, "model")?.and_then(|v| number(&v)) <= number(model::MODEL_VERSION);
+    if ours { Ok(()) } else { Err(refused()) }
+}
+
+/// Writes down what the store owes when it was last accounted by a build
+/// with another price list, [`cost::PRICING_LOGIC_VERSION`] or
+/// [`ROLLUP_VERSION`] (or by none), in another zone than `zone` (an IANA
+/// name), or under another context-window table ([`cost::WINDOWS_JSON`]):
+/// the first three a re-read of every event ([`reread`]) and the stale
+/// marks, the others the stale marks alone. A re-read marks every session
+/// from its start, since each slice moves stored $ under the rollups
+/// (#143). It does none of that work. The marks and meta commit together,
+/// so a stop at any point leaves the rest owed (#228). A store a newer
+/// build has written is refused ([`refuse_newer`]).
+pub(super) fn owe(conn: &Connection, zone: &str) -> Result<()> {
+    refuse_newer(conn)?;
+    let differs =
+        |key, want: &str| -> Result<bool> { Ok(meta(conn, key)?.as_deref() != Some(want)) };
+    let repriced = differs("prices", cost::PRICES_JSON)?
+        || differs("pricing_logic", cost::PRICING_LOGIC_VERSION)?;
+    if repriced || (reread_from(conn)?.is_none() && differs("rollup", ROLLUP_VERSION)?) {
+        let newest: i64 =
+            conn.query_row("SELECT ifnull(max(id), 0) FROM events", [], |r| r.get(0))?;
+        set_reread_from(conn, newest)?;
+        set_meta(conn, "prices", cost::PRICES_JSON)?;
+        set_meta(conn, "pricing_logic", cost::PRICING_LOGIC_VERSION)?;
+        if newest == 0 {
+            // A new store: with nothing to read, both steps end here.
+            reread(conn, Duration::ZERO)?;
+            model::refresh(conn)?;
+        }
+    }
+    // Also one an earlier build began, which marked them only at its end.
+    if reread_from(conn)?.is_some() {
+        defer_all(conn)?;
+    }
+    // context_pct and the context peaks divide by the window table, so a new
+    // table needs the rollups again but not a re-read of the events (#156).
+    if differs("tz", zone)? || differs("windows", cost::WINDOWS_JSON)? {
+        defer_all(conn)?;
+        set_meta(conn, "tz", zone)?;
+        set_meta(conn, "windows", cost::WINDOWS_JSON)?;
+    }
+    Ok(())
+}
+
+/// The newest event a re-read has yet to read; `None` with none under way
+/// at this rollup version. Meta `rollup` holds it as `<version>@<id>` until
+/// the re-read ends, so to any build at another version, or from before
+/// #228, the store is simply not at its own.
+fn reread_from(conn: &Connection) -> Result<Option<i64>> {
+    Ok(meta(conn, "rollup")?.and_then(|v| {
+        v.strip_prefix(ROLLUP_VERSION)?
+            .strip_prefix('@')?
+            .parse()
+            .ok()
+    }))
+}
+
+fn set_reread_from(conn: &Connection, id: i64) -> Result<()> {
+    set_meta(conn, "rollup", &format!("{ROLLUP_VERSION}@{id}"))
+}
+
+/// How many events a re-read loads at once.
+const REREAD_PAGE: i64 = 100;
+
+/// Goes on with the re-read the store owes, if any: re-reads events'
+/// accounting fields from `raw`, starting none once `budget` is spent but
+/// always one, and writes down where it stopped. Returns whether one was
+/// owed. It goes from the newest event to the oldest, so it never reaches
+/// one stored since it began, which has this build's fields. After the
+/// oldest, in a call of its own, so that failing there undoes no event's
+/// re-read, it rebuilds what reads those fields: the message edges, or nothing if another version
+/// built the model, which is then rebuilt whole in a step of its own
+/// ([`model::refresh`], #244). It leaves every session stale.
+pub(super) fn reread(conn: &Connection, budget: Duration) -> Result<bool> {
+    let Some(mut from) = reread_from(conn)? else {
+        return Ok(false);
+    };
+    let started = Instant::now();
+    let mut any = false;
     loop {
         let rows: Vec<(i64, String)> = conn
             .prepare_cached(
                 "SELECT id, raw FROM events
-                 WHERE id > ?1 AND type IN ('assistant', 'user', 'queue-operation', 'attachment')
-                 ORDER BY id LIMIT 1000",
+                 WHERE id <= ?1 AND type IN ('assistant', 'user', 'queue-operation', 'attachment')
+                 ORDER BY id DESC LIMIT ?2",
             )?
-            .query_map([after], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([from, REREAD_PAGE], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_>>()?;
-        let Some(&(last, _)) = rows.last() else {
-            return Ok(());
-        };
-        for (id, raw) in rows {
-            let f = fields(&serde_json::from_str(&raw).unwrap_or(Value::Null));
-            conn.prepare_cached(
-                "UPDATE events SET request_key = ?2, model = ?3, usage = ?4, output_tokens = ?5,
-                     cost_usd = ?6, tool_uses = ?7, tool_results = ?8, prompt = ?9,
-                     notification_task = ?10, notification_status = ?11, message_to = ?12,
-                     api_error = ?13, sent_msg_id = ?14, peer_msg_id = ?15, peer_name = ?16,
-                     peer_message = ?17
-                 WHERE id = ?1",
-            )?
-            .execute(params![
-                id,
-                f.request_key,
-                f.model,
-                f.usage,
-                f.output_tokens,
-                f.cost_usd,
-                f.tool_uses,
-                f.tool_results,
-                f.prompt,
-                f.notification_task,
-                f.notification_status,
-                f.message_to,
-                f.api_error,
-                f.sent_msg_id,
-                f.peer_msg_id,
-                f.peer_name,
-                f.peer_message
-            ])?;
+        if rows.is_empty() {
+            if any {
+                set_reread_from(conn, from)?;
+                return Ok(true);
+            }
+            if model::current(conn)? {
+                model::messages(conn)?;
+            }
+            defer_all(conn)?;
+            set_meta(conn, "rollup", ROLLUP_VERSION)?;
+            return Ok(true);
         }
-        after = last;
+        for (id, raw) in rows {
+            if any && started.elapsed() >= budget {
+                set_reread_from(conn, id)?;
+                return Ok(true);
+            }
+            reread_event(conn, id, &raw)?;
+            any = true;
+            from = id - 1;
+        }
     }
+}
+
+fn reread_event(conn: &Connection, id: i64, raw: &str) -> Result<()> {
+    let f = fields(&serde_json::from_str(raw).unwrap_or(Value::Null));
+    conn.prepare_cached(
+        "UPDATE events SET request_key = ?2, model = ?3, usage = ?4, output_tokens = ?5,
+             cost_usd = ?6, tool_uses = ?7, tool_results = ?8, prompt = ?9,
+             notification_task = ?10, notification_status = ?11, message_to = ?12,
+             api_error = ?13, sent_msg_id = ?14, peer_msg_id = ?15, peer_name = ?16,
+             peer_message = ?17
+         WHERE id = ?1",
+    )?
+    .execute(params![
+        id,
+        f.request_key,
+        f.model,
+        f.usage,
+        f.output_tokens,
+        f.cost_usd,
+        f.tool_uses,
+        f.tool_results,
+        f.prompt,
+        f.notification_task,
+        f.notification_status,
+        f.message_to,
+        f.api_error,
+        f.sent_msg_id,
+        f.peer_msg_id,
+        f.peer_name,
+        f.peer_message
+    ])
+    .map(drop)
 }
 
 /// A stored event as the time model reads it.
@@ -727,6 +943,41 @@ impl Lines {
     fn also(&self) -> Vec<i64> {
         self.agents.values().flatten().map(|t| t.at).collect()
     }
+
+    /// When `agent`'s own first and last timed records were (`None`: the
+    /// orchestrator's), in epoch ms. `None` with no timed record.
+    fn span(&self, agent: Option<&str>) -> Option<(i64, i64)> {
+        let own = agent.map_or(Some(&self.main), |a| self.agents.get(a))?;
+        let times = own.iter().map(|t| t.at);
+        times.clone().min().zip(times.max())
+    }
+}
+
+/// [`spans`]' query: [`LINES_SQL`]'s records, from the same index.
+const SPANS_SQL: &str = "SELECT agent_id, min(timestamp), max(timestamp)
+     FROM events
+     WHERE session_id = ?1 AND timestamp IS NOT NULL
+       AND ifnull(type, '') NOT IN ('custom-title', 'ai-title', 'cost-state')
+     GROUP BY agent_id";
+
+/// The spans ([`Lines::span`]) of a session's agents, by agent id, read
+/// from its records: what its rollup will store in `agents`. The stamps are
+/// compared as text, a quarter of [`Lines::load`]'s time (#20), so an agent
+/// whose first or last one does not parse has no span until that rollup.
+pub(super) fn spans(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<HashMap<Option<String>, (i64, i64)>> {
+    let mut out = HashMap::new();
+    let mut stmt = conn.prepare_cached(SPANS_SQL)?;
+    let mut rows = stmt.query([session_id])?;
+    while let Some(r) = rows.next()? {
+        let (first, last): (String, String) = (r.get(1)?, r.get(2)?);
+        if let Some(span) = time::parse_timestamp(&first).zip(time::parse_timestamp(&last)) {
+            out.insert(r.get(0)?, span);
+        }
+    }
+    Ok(out)
 }
 
 /// One run of a session's time (`time::runs`), placed as its audit cell
@@ -739,27 +990,43 @@ pub(super) struct Run {
     pub(super) cat: Cat,
 }
 
+/// The runs of a timeline, cut at each local midnight in `tz`.
+fn runs(records: &[Timed], also: &[i64], tz: &TimeZone) -> Vec<time::Span> {
+    day_cuts(records, also, tz)
+        .and_then(|cuts| time::runs(records, also, IDLE_GAP_MS, &cuts))
+        .unwrap_or_default()
+}
+
+/// The orchestrator's runs alone, as [`session_runs`] has them.
+pub(super) fn main_runs(
+    conn: &Connection,
+    session_id: &str,
+    tz: &TimeZone,
+) -> Result<Vec<time::Span>> {
+    let lines = Lines::load(conn, session_id)?;
+    Ok(runs(&lines.main, &lines.also(), tz))
+}
+
 /// The runs of `session_id`'s timelines in `tz`, cut where [`rollup`]
 /// cuts its cells, so each lies in one cell's (agent, day) and a cell's
 /// time is the sum of its runs.
 pub(super) fn session_runs(conn: &Connection, session_id: &str, tz: &TimeZone) -> Result<Vec<Run>> {
     let lines = Lines::load(conn, session_id)?;
-    let runs = |records: &[Timed], also: &[i64]| {
-        day_cuts(records, also, tz)
-            .and_then(|all| time::runs(records, also, IDLE_GAP_MS, &all))
-            .unwrap_or_default()
-    };
     let mut out = Vec::new();
     for (agent, records) in &lines.agents {
-        out.extend(runs(records, &[]).into_iter().map(|(start, end, cat)| Run {
-            agent: Some(agent.clone()),
-            day: time::local_day(tz, start),
-            start,
-            end,
-            cat,
-        }));
+        out.extend(
+            runs(records, &[], tz)
+                .into_iter()
+                .map(|(start, end, cat)| Run {
+                    agent: Some(agent.clone()),
+                    day: time::local_day(tz, start),
+                    start,
+                    end,
+                    cat,
+                }),
+        );
     }
-    let main = runs(&lines.main, &lines.also());
+    let main = runs(&lines.main, &lines.also(), tz);
     out.extend(main.into_iter().map(|(start, end, cat)| Run {
         agent: None,
         day: time::local_day(tz, start),
@@ -896,10 +1163,10 @@ fn session(conn: &Connection, session_id: &str, tz: &TimeZone) -> Result<()> {
     for (id, agent_id, name) in agents {
         // The orchestrator runs over its own records and waits as long as
         // its session; a subagent's run is its own.
+        let (first_ms, last_ms) = lines.span(agent_id.as_deref()).unzip();
         let (run_ms, wait_ms) = match &agent_id {
             None => {
-                let own = main.iter().map(|t| t.at);
-                let wall = own.clone().max().zip(own.min()).map(|(b, a)| b - a);
+                let wall = last_ms.zip(first_ms).map(|(last, first)| last - first);
                 (wall, whole.map(|s| s.user_ms))
             }
             Some(a) => agent_splits.get(a).map(|s| (s.wall_ms, s.user_ms)).unzip(),
@@ -928,7 +1195,8 @@ fn session(conn: &Connection, session_id: &str, tz: &TimeZone) -> Result<()> {
                      WHERE session_id = ?2 AND agent_id IS ?3),
                  unpriced = (SELECT count(*) - count(cost_usd) FROM requests
                      WHERE session_id = ?2 AND agent_id IS ?3),
-                 run_ms = ?4, wait_ms = ?5, context_tokens = ?6, context_pct = ?7
+                 run_ms = ?4, wait_ms = ?5, context_tokens = ?6, context_pct = ?7,
+                 first_ms = ?8, last_ms = ?9
              WHERE id = ?1",
         )?
         .execute(params![
@@ -938,7 +1206,9 @@ fn session(conn: &Connection, session_id: &str, tz: &TimeZone) -> Result<()> {
             run_ms,
             wait_ms,
             depth.map(|d| d.0),
-            depth.and_then(|d| d.1)
+            depth.and_then(|d| d.1),
+            first_ms,
+            last_ms
         ])?;
         let (outcome, followups) = match &agent_id {
             None => (None, None),
@@ -1049,8 +1319,16 @@ fn followups(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::health::Cause;
     use crate::store::{Store, query_plan};
     use crate::tail::test_dir;
+
+    fn lorem() -> WriteError {
+        WriteError {
+            cause: Cause::Other,
+            message: "lorem".into(),
+        }
+    }
 
     /// Two requests near `i64::MAX` saturate the per-model sums instead of
     /// overflow-panicking, and a count above `i64::MAX` does not wrap (#201).
@@ -1080,25 +1358,46 @@ mod tests {
         let mut retries = Retries::default();
         assert!(retries.due("s1", t0), "never failed");
 
-        retries.failed("s1", t0);
+        retries.failed("s1", t0, lorem());
         assert!(!retries.due("s1", t0));
         assert!(!retries.due("s1", t0 + RETRY_FIRST - MS));
         assert!(retries.due("s1", t0 + RETRY_FIRST));
         assert!(retries.due("s2", t0), "another session");
 
         let t1 = t0 + RETRY_FIRST;
-        retries.failed("s1", t1);
+        retries.failed("s1", t1, lorem());
         assert!(!retries.due("s1", t1 + RETRY_FIRST * 2 - MS));
         assert!(retries.due("s1", t1 + RETRY_FIRST * 2), "doubled");
 
         let mut t = t1;
         for _ in 0..12 {
-            retries.failed("s1", t);
+            retries.failed("s1", t, lorem());
             t += RETRY_CAP;
         }
         let last = t - RETRY_CAP;
         assert!(!retries.due("s1", last + RETRY_CAP - MS));
         assert!(retries.due("s1", last + RETRY_CAP), "capped");
+    }
+
+    /// A write refused as the whole store takes none, such as on a full disk,
+    /// is tried again within 30 s, so its notice soon goes once it can be.
+    #[test]
+    fn a_failure_of_the_whole_store_backs_off_for_30_s_at_most() {
+        const BLOCKED: Duration = Duration::from_secs(30);
+        let mut t = Instant::now();
+        let mut retries = Retries::default();
+        let full = WriteError {
+            cause: Cause::Full,
+            ..lorem()
+        };
+        for error in [lorem(), full] {
+            for _ in 0..12 {
+                t += RETRY_CAP;
+                retries.failed("s1", t, error.clone());
+            }
+        }
+        assert!(!retries.due("s1", t + BLOCKED - MS));
+        assert!(retries.due("s1", t + BLOCKED));
     }
 
     /// A failing session whose stored events moved is due at the next
@@ -1107,15 +1406,18 @@ mod tests {
     fn a_failing_session_whose_events_moved_is_due_at_once() {
         let t0 = Instant::now();
         let mut retries = Retries::default();
-        retries.failed("s1", t0);
+        retries.failed("s1", t0, lorem());
         retries.touch(["s1", "s2"]);
         assert!(retries.due("s1", t0), "its events moved");
         assert!(retries.due("s2", t0), "not failing");
 
-        retries.failed("s1", t0);
+        retries.failed("s1", t0, lorem());
         assert!(!retries.due("s1", t0 + RETRY_FIRST * 2 - MS));
         assert!(retries.due("s1", t0 + RETRY_FIRST * 2), "still doubling");
-        assert!(retries.failed("s2", t0), "a touch made s2 no failure");
+        assert!(
+            retries.failed("s2", t0, lorem()),
+            "a touch made s2 no failure"
+        );
     }
 
     /// A failure is logged as a run of them starts: a session that recovers
@@ -1124,11 +1426,17 @@ mod tests {
     fn a_session_that_recovers_and_fails_again_is_logged_again() {
         let t0 = Instant::now();
         let mut retries = Retries::default();
-        assert!(retries.failed("s1", t0), "logged");
-        assert!(!retries.failed("s1", t0), "still failing: not logged");
+        assert!(retries.failed("s1", t0, lorem()), "logged");
+        assert!(
+            !retries.failed("s1", t0, lorem()),
+            "still failing: not logged"
+        );
         retries.succeeded("s1");
         assert!(retries.due("s1", t0), "forgotten");
-        assert!(retries.failed("s1", t0), "failed again: logged again");
+        assert!(
+            retries.failed("s1", t0, lorem()),
+            "failed again: logged again"
+        );
         assert!(retries.due("s1", t0 + RETRY_FIRST), "backoff starts over");
     }
 
@@ -1142,11 +1450,12 @@ mod tests {
         let db = dir.join("strate.db");
         drop(Store::open(&db).expect("open"));
         let conn = Store::open_reader(&db).expect("reader");
-        let plan = query_plan(&conn, LINES_SQL).join("\n");
-        assert_eq!(
-            plan,
-            "SEARCH events USING COVERING INDEX events_timeline (session_id=?)"
-        );
+        for sql in [LINES_SQL, SPANS_SQL] {
+            assert_eq!(
+                query_plan(&conn, sql).join("\n"),
+                "SEARCH events USING COVERING INDEX events_timeline (session_id=?)"
+            );
+        }
         drop(conn);
         std::fs::remove_dir_all(dir).expect("cleanup");
     }

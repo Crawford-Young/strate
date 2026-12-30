@@ -4,6 +4,7 @@ import {
   compact,
   dailyChart,
   dayRange,
+  groupGithubErrors,
   hasPath,
   hoursLabel,
   lastDays,
@@ -87,11 +88,33 @@ describe('numbers', () => {
     expect(compact(3_400_000)).toBe('3.4M')
   })
 
-  it('shows hours to one decimal', () => {
-    expect(hoursLabel(0)).toBe('0h')
-    expect(hoursLabel(1.25)).toBe('1.3h')
+  it('shows time in one unit, to three digits', () => {
+    expect(hoursLabel(0)).toBe('0m')
+    expect(hoursLabel(0.0005)).toBe('1.8s')
+    expect(hoursLabel(0.0095)).toBe('34.2s')
+    expect(hoursLabel(0.019)).toBe('1.14m')
+    expect(hoursLabel(0.38)).toBe('22.8m')
+    expect(hoursLabel(1.05)).toBe('1.05h')
     expect(hoursLabel(12)).toBe('12h')
+    expect(hoursLabel(1155)).toBe('1155h')
   })
+
+  it('carries a value that rounds up to the next unit', () => {
+    expect(hoursLabel(59.97 / 3600)).toBe('1m')
+    expect(hoursLabel(59.97 / 60)).toBe('1h')
+  })
+
+  // Steps as recharts picks them: multiples of 0.05 of the step's power of ten.
+  it.each([
+    0.0005, 0.0095, 0.019, 0.035, 0.0495, 0.095, 0.19, 0.285, 0.35, 0.6, 1.05, 2.85, 28.5, 350,
+  ])(
+    'keeps the labels of an axis stepping by %d hours apart, and short enough for one line',
+    (step) => {
+      const labels = [0, 1, 2, 3, 4].map((i) => hoursLabel(i * step))
+      expect(new Set(labels).size).toBe(labels.length)
+      for (const label of labels) expect(label).toMatch(/^[\d.]{1,4}[smh]$/)
+    },
+  )
 })
 
 describe('the daily chart', () => {
@@ -129,6 +152,51 @@ describe('the daily chart', () => {
     const chart = dailyChart(tree, 'hours', '2026-10-07', '2026-10-07')
     const [api, web] = chart.series.map((s) => s.key)
     expect(chart.data).toEqual([{ day: '2026-10-07', [api as string]: 3, [web as string]: 1 }])
+  })
+
+  // Six rows have a colour each. `usd` is each repo's $ on the 5th; its hours run the other way.
+  const many = (usd: number[]) =>
+    audit(
+      usd.map((n, i) => {
+        const day = slice('2026-10-05', n, (10 - n) * HOUR)
+        return node('repo', `acme/r${i}`, { costUsd: n, agentMs: day.agentMs, byDay: [day] })
+      }),
+    )
+
+  it('names every row while each has its own colour', () => {
+    const chart = dailyChart(many([1, 2, 3, 4, 5, 6]), 'usd', '2026-10-05', '2026-10-05')
+    expect(chart.series.map((s) => s.label)).toEqual([0, 1, 2, 3, 4, 5].map((i) => `acme/r${i}`))
+  })
+
+  it('past that names the five largest, in tree order, and adds up the rest', () => {
+    const tree = many([1, 9, 3, 8, 2, 7, 6])
+    const chart = dailyChart(tree, 'usd', '2026-10-05', '2026-10-06')
+    expect(chart.series.map((s) => s.label)).toEqual([
+      'acme/r1',
+      'acme/r2',
+      'acme/r3',
+      'acme/r5',
+      'acme/r6',
+      '2 more',
+    ])
+    expect(new Set(chart.series.map((s) => s.key)).size).toBe(6)
+    const rest = chart.series[5]?.key as string
+    expect(chart.data[0]?.[rest]).toBe(3)
+    // A day on which none of the rest worked stays empty.
+    expect(chart.data[1]).toEqual({ day: '2026-10-06' })
+  })
+
+  it('picks the largest on the measure shown', () => {
+    const chart = dailyChart(many([1, 9, 3, 8, 2, 7, 6]), 'hours', '2026-10-05', '2026-10-05')
+    expect(chart.series.map((s) => s.label)).toEqual([
+      'acme/r0',
+      'acme/r2',
+      'acme/r4',
+      'acme/r5',
+      'acme/r6',
+      '2 more',
+    ])
+    expect(chart.data[0]?.[chart.series[5]?.key as string]).toBe(3)
   })
 })
 
@@ -230,5 +298,66 @@ describe('breakdown colours', () => {
   it('measures $, or agent-hours in hours', () => {
     expect(measured(slice('a', 2.5, 90 * 60_000), 'usd')).toBe(2.5)
     expect(measured(slice('a', 2.5, 90 * 60_000), 'hours')).toBe(1.5)
+  })
+})
+
+describe('groupGithubErrors', () => {
+  const failed = (repo: string, error: string) => ({ repo, error })
+
+  it('says a single repo plainly, with its message as it came', () => {
+    const error = 'GitHub: no repository acme/web'
+    expect(groupGithubErrors([failed('web', error)])).toEqual([{ who: 'web', error }])
+    expect(groupGithubErrors([])).toEqual([])
+  })
+
+  it('says each message once, naming up to three repos', () => {
+    const same = (...repos: string[]) => groupGithubErrors(repos.map((r) => failed(r, 'gh: down')))
+    expect(same('a', 'b')).toEqual([{ who: '2 repos (a, b)', error: 'gh: down' }])
+    expect(same('a', 'b', 'c')).toEqual([{ who: '3 repos (a, b, c)', error: 'gh: down' }])
+    expect(same('a', 'b', 'c', 'd', 'e')).toEqual([
+      { who: '5 repos (a, b, c and 2 more)', error: 'gh: down' },
+    ])
+  })
+
+  it('puts the largest group first and keeps ties in the order they came', () => {
+    const groups = groupGithubErrors([
+      failed('a', 'first'),
+      failed('b', 'second'),
+      failed('c', 'third'),
+      failed('d', 'third'),
+    ])
+    expect(groups.map((g) => g.who)).toEqual(['2 repos (c, d)', 'a', 'b'])
+  })
+
+  it('groups messages that differ only by the repo they name, and keeps the owner', () => {
+    const cannot = (name: string) =>
+      `Could not resolve to a Repository with the name '${name}'. See github.com/${name}.`
+    expect(
+      groupGithubErrors([
+        failed('web', cannot('acme-labs/web')),
+        failed('api.v2', cannot('acme-labs/api.v2')),
+        failed('cli', cannot('other-org/cli')),
+      ]),
+    ).toEqual([
+      { who: '2 repos (web, api.v2)', error: cannot('acme-labs/<repo>') },
+      { who: 'cli', error: cannot('other-org/cli') },
+    ])
+  })
+
+  it('takes only owner/name for the repo, not the same word elsewhere', () => {
+    // Repos named like parts of gh's own text.
+    const error = 'Post "https://api.github.com/graphql": gh timed out'
+    expect(
+      groupGithubErrors([failed('graphql', error), failed('gh', error), failed('api', error)]),
+    ).toEqual([{ who: '3 repos (graphql, gh, api)', error }])
+    // A longer name that starts with the repo's is another repo.
+    expect(
+      groupGithubErrors([
+        failed('web', 'no repository o/web-old'),
+        failed('app', 'no repository o/web-old'),
+        failed('lib', 'no repository o/lib.js'),
+        failed('cli', 'no repository o/lib.js'),
+      ]).map((g) => g.who),
+    ).toEqual(['2 repos (web, app)', '2 repos (lib, cli)'])
   })
 })

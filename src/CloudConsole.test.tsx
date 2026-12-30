@@ -190,3 +190,48 @@ describe('CloudConsole', () => {
     expect(screen.getAllByRole('button')).toHaveLength(1)
   })
 })
+
+describe('CloudConsole for a launch no roster lists', () => {
+  const launched = (url: string | null = 'https://claude.ai/code/session_lorem2') => (
+    <CloudConsole
+      agent={agent({ name: 'Lorem ipsum', model: null, state: 'idle' })}
+      cloud={info({ status: null, url, tags: [], updatedAt: null })}
+      // Another session of the same graph may be listed, and its last read may have failed.
+      roster={roster({ error: 'gh: lorem down' })}
+      labelledBy="h"
+    />
+  )
+
+  it('says what is unknown and where the session came from, and nothing of the roster', () => {
+    render(launched())
+    expect(row('Title')).toHaveTextContent('Lorem ipsum')
+    for (const term of ['Status', 'Model', 'Cost', 'Context'])
+      expect(row(term)).toHaveTextContent(/^unknown$/)
+    expect(row('Transcript')).toHaveTextContent('unknown: it stays on claude.ai')
+    const region = screen.getByRole('region')
+    expect(region).toHaveTextContent(
+      'Started by an agent on this tab; its state is only on claude.ai.',
+    )
+    for (const term of ['Tags', 'Updated', 'Roster', 'Link'])
+      expect(screen.queryByText(term, { selector: 'dt' })).toBeNull()
+    expect(region).not.toHaveTextContent(/roster|idle|done|needs you|—|\$0|0%/i)
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('opens its page, or says its launch gave no link', async () => {
+    openMock.mockResolvedValueOnce()
+    const { rerender } = render(launched())
+    await act(async () =>
+      fireEvent.click(screen.getByRole('button', { name: 'Open in claude.ai' })),
+    )
+    expect(openMock).toHaveBeenCalledWith('https://claude.ai/code/session_lorem2')
+    rerender(launched(null))
+    expect(screen.queryByRole('button')).toBeNull()
+    expect(row('Link')).toHaveTextContent('none in the launch output')
+  })
+
+  it('does not say a listed session was started from here', () => {
+    render(<CloudConsole agent={agent()} cloud={info()} roster={roster()} labelledBy="h" />)
+    expect(screen.queryByText(/Started by an agent on this tab/)).toBeNull()
+  })
+})

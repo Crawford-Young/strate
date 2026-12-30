@@ -19,23 +19,35 @@ use strate_core::discovery::resolve_config_dir;
 use strate_core::engine::Config;
 use strate_core::github::{self, resolve_gh};
 use strate_core::hooks::HookOptions;
-use strate_core::registry::{cli_runner, resolve_claude};
+use strate_core::registry::{Runner, cli_runner, resolve_claude};
 
 pub const HOOK_PORT: &str = "STRATE_HOOK_PORT";
 pub const HOOK_TOKEN: &str = "STRATE_HOOK_TOKEN";
 pub const DB_PATH: &str = "STRATE_DB";
 pub const CLOUD_ROSTER: &str = "STRATE_CLOUD_ROSTER";
 
+/// The registry error while there is no `claude` to run.
+pub const NO_CLAUDE: &str = "claude was not found on PATH or in ~/.local/bin";
+
+/// The `PATH` value and the home dir [`resolve_claude`] searches.
+#[derive(Debug, Clone, Default)]
+pub struct ClaudeSearch {
+    pub path: Option<OsString>,
+    pub home: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     /// The Claude Code config dir.
     pub root: PathBuf,
-    /// The `claude` binary; `None` leaves the registry off.
-    pub claude: Option<PathBuf>,
+    /// Where the `claude` binary is looked for.
+    pub claude: ClaudeSearch,
     /// The `gh` binary; `None` makes every refresh record a per-repo error.
     pub gh: Option<PathBuf>,
     /// `Some` when the hook receiver is opted in.
     pub hooks: Option<HookOptions>,
+    /// Why it is off although it was asked for: a value that is no use.
+    pub hooks_error: Option<String>,
     /// The issue holding the cloud roster; `None` leaves cloud off.
     pub cloud: Option<Source>,
 }
@@ -47,11 +59,19 @@ impl Settings {
     ) -> Result<Self, String> {
         let root = resolve_config_dir(env("CLAUDE_CONFIG_DIR"), home.clone())
             .ok_or("no home dir to find ~/.claude in, and CLAUDE_CONFIG_DIR is unset")?;
+        let (hooks, hooks_error) = match hook_options(env(HOOK_PORT), env(HOOK_TOKEN)) {
+            Ok(hooks) => (hooks, None),
+            Err(error) => (None, Some(error)),
+        };
         Ok(Self {
             root,
-            claude: resolve_claude(None, env("PATH"), home),
+            claude: ClaudeSearch {
+                path: env("PATH"),
+                home,
+            },
             gh: resolve_gh(env("PATH")),
-            hooks: hook_options(env(HOOK_PORT), env(HOOK_TOKEN))?,
+            hooks,
+            hooks_error,
             cloud: cloud_source(env(CLOUD_ROSTER))?,
         })
     }
@@ -60,7 +80,7 @@ impl Settings {
     pub fn engine(self, db: PathBuf) -> Config {
         let gh = |path: Option<PathBuf>| path.map_or_else(missing_gh, github::cli_runner);
         Config {
-            registry: self.claude.map(cli_runner),
+            registry: Some(claude_runner(self.claude)),
             cloud: self
                 .cloud
                 .map(|source| cloud::Options::new(source, gh(self.gh.clone()))),
@@ -69,6 +89,16 @@ impl Settings {
             ..Config::new(self.root, db)
         }
     }
+}
+
+/// Looks for `claude` at every poll, so one installed or moved while strate
+/// runs is found. Without one every poll fails, for a notice to say (#273).
+fn claude_runner(search: ClaudeSearch) -> Runner {
+    Box::new(move || {
+        let claude = resolve_claude(None, search.path.clone(), search.home.clone())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, NO_CLAUDE))?;
+        cli_runner(claude)()
+    })
 }
 
 /// The runner when `gh` is not installed: every call fails, so a refresh
@@ -115,6 +145,8 @@ fn cloud_source(value: Option<OsString>) -> Result<Option<Source>, String> {
         .map_err(|e| format!("{CLOUD_ROSTER}: {e}"))
 }
 
+/// The hook receiver's options, when a port is set. A token that can't be
+/// used is an error too: without it the receiver would take any local POST.
 fn hook_options(
     port: Option<OsString>,
     token: Option<OsString>,
@@ -126,7 +158,10 @@ fn hook_options(
         .to_str()
         .and_then(|p| p.trim().parse::<u16>().ok())
         .filter(|&p| p != 0)
-        .ok_or_else(|| format!("{HOOK_PORT} must be a port from 1 to 65535"))?;
+        .ok_or_else(|| {
+            let port = port.to_string_lossy();
+            format!("{HOOK_PORT} must be a port from 1 to 65535, got {port:?}")
+        })?;
     let token = token
         .filter(|t| !t.is_empty())
         .map(|t| {
@@ -186,11 +221,34 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_hook_port_is_an_error_not_a_silent_off() {
-        for bad in ["0", "lorem", "70000", "-1"] {
-            let err = Settings::from_env(env(&[(HOOK_PORT, bad)]), home()).expect_err(bad);
-            assert!(err.contains(HOOK_PORT), "{err}");
+    fn a_bad_hook_port_leaves_hooks_off_and_says_the_variable_and_its_value() {
+        for bad in ["0", "abc", "70000", "-1"] {
+            let settings = Settings::from_env(env(&[(HOOK_PORT, bad)]), home()).expect(bad);
+            assert!(settings.hooks.is_none());
+            let error = settings.hooks_error.expect("not a silent off");
+            assert!(error.contains(HOOK_PORT), "{error}");
+            assert!(error.contains(&format!("got \"{bad}\"")), "{error}");
         }
+        let good = Settings::from_env(env(&[(HOOK_PORT, "47615")]), home()).expect("settings");
+        assert_eq!(good.hooks_error, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_token_that_is_no_text_leaves_hooks_off_and_is_not_shown() {
+        use std::os::unix::ffi::OsStringExt;
+        let env = |key: &str| match key {
+            HOOK_PORT => Some(OsString::from("47615")),
+            HOOK_TOKEN => Some(OsString::from_vec(b"lorem\xff".to_vec())),
+            _ => None,
+        };
+        let settings = Settings::from_env(env, home()).expect("settings");
+        assert!(settings.hooks.is_none(), "never open to any local POST");
+        let error = settings.hooks_error.expect("not a silent off");
+        assert!(
+            error.contains(HOOK_TOKEN) && !error.contains("lorem"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -237,15 +295,21 @@ mod tests {
     fn the_engine_config_debounces_to_four_hertz_and_polls_each_second() {
         let settings = Settings {
             root: PathBuf::from("/cfg"),
-            claude: None,
+            claude: ClaudeSearch::default(),
             gh: None,
             hooks: None,
+            hooks_error: None,
             cloud: None,
         };
         let config = settings.engine(PathBuf::from("/data/strate.db"));
         assert_eq!(config.debounce, Duration::from_millis(250));
         assert_eq!(config.poll.every, Duration::from_secs(1));
-        assert!(config.registry.is_none());
+        let mut claude = config
+            .registry
+            .expect("always on, so a missing claude is said");
+        let err = claude().expect_err("no claude");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(err.to_string(), NO_CLAUDE);
         let mut gh = config
             .github
             .expect("always on, so a refresh records its error");

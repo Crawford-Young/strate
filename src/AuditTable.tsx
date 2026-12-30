@@ -12,7 +12,7 @@ import {
   type InlineStackedBarSegment,
 } from '@crawfordyoung/ui'
 import type { ColumnDef, Row } from '@tanstack/react-table'
-import { memo, useMemo, type ReactNode } from 'react'
+import { createContext, memo, useContext, useMemo, type ReactNode } from 'react'
 import {
   compact,
   hoursLabel,
@@ -28,6 +28,25 @@ import {
 } from './audit'
 import type { AuditNode, AuditPath, Metrics, NodeKind, Slice } from './api'
 import { duration, money } from './format'
+
+/**
+ * A numeric column, header and cells. Its sort button moves right, keeps the text font, and
+ * right-aligns a label that wraps (a button centres it).
+ */
+export const NUMERIC =
+  'text-right font-mono tabular-nums [&:is(td)]:whitespace-nowrap [&>button]:ml-auto [&>button]:text-right [&>button]:font-sans' as const
+
+/**
+ * This table's cells: less side padding than the library's, one line each, headers too, and rows
+ * as tall as their content, not the library's 48px or more.
+ */
+const COMPACT = 'px-2.5 py-2 whitespace-nowrap [&:is(td)]:h-auto'
+
+/**
+ * The selected row's tint. `DataTable` can't mark its rows, so the Name cell carries the state;
+ * the tint is on the cells, since the pinned one is opaque and would cover the row's.
+ */
+const SELECTED_ROW = '[&_tr:has([data-state=selected])>td]:bg-surface-raised'
 
 /** Node kinds read from GitHub: only these can lack GitHub data worth flagging. */
 const FROM_GITHUB = new Set(['epic', 'issue', 'pr'])
@@ -65,7 +84,7 @@ const rowId = (n: AuditNode, _index: number, parent?: Row<AuditNode>): string =>
 const tokenTotal = ({ tokens: t }: Metrics) => t.input + t.output + t.cacheRead + t.cacheWrite
 
 /**
- * A sortable column over a node's metrics. Unlinked's sort value is undefined and undefined
+ * A sortable numeric column over a node's metrics. Unlinked's sort value is undefined and undefined
  * sorts last in either direction, which keeps Unlinked last; its cell still shows its value.
  */
 function column(
@@ -78,6 +97,7 @@ function column(
     header,
     accessorFn: (n) => (n.kind === 'unlinked' ? undefined : value(n.metrics, n)),
     sortUndefined: 'last',
+    meta: { className: `${COMPACT} ${NUMERIC}` } satisfies DataTableColumnMeta,
     cell: ({ row }) => cell(row.original.metrics, row.original),
   }
 }
@@ -99,6 +119,66 @@ interface AuditTableProps {
   disabled?: boolean
 }
 
+/** Which row is picked, and picking one: what a Name cell reads apart from its column. */
+type Picking = Required<Pick<AuditTableProps, 'selected' | 'onSelect' | 'disabled'>>
+const PickingContext = createContext<Picking | null>(null)
+
+/** A row's name, the button that picks it, and its level. */
+function NameCell({ row }: { row: Row<AuditNode> }) {
+  const { selected, onSelect, disabled } = useContext(PickingContext) as Picking
+  const node = row.original
+  const path = pathOf(row)
+  const isSelected = samePath(selected, path)
+  return (
+    <span
+      data-state={isSelected ? 'selected' : undefined}
+      className="inline-flex items-center gap-1.5"
+    >
+      <button
+        type="button"
+        aria-pressed={isSelected}
+        data-path={JSON.stringify(path)}
+        // Not `disabled`: closing the row's detail meanwhile still hands it focus.
+        aria-disabled={disabled}
+        onClick={() => {
+          if (!disabled) onSelect(path, node.label)
+        }}
+        // As wide as the name, so caret, name and badge share a line; past the cap it wraps,
+        // mid-token if need be (window names have no spaces).
+        className="w-max max-w-64 shrink-0 whitespace-normal wrap-anywhere rounded text-left not-aria-disabled:hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-disabled:cursor-not-allowed aria-pressed:font-semibold aria-pressed:text-accent"
+      >
+        {node.label}
+      </button>
+      <Badge variant="outline" data-testid="level" className="text-muted-foreground">
+        {LEVEL[node.kind]}
+      </Badge>
+      {!node.github && FROM_GITHUB.has(node.kind) && (
+        <Badge variant="outline" title="Known only from a window name: no GitHub data">
+          no GitHub
+        </Badge>
+      )}
+    </span>
+  )
+}
+
+/**
+ * One object for good: the table mounts a cell afresh when its `cell` function changes, which
+ * drops focus from the name in it. So what changes reaches the cell through `PickingContext`.
+ */
+const NAME_COLUMN: ColumnDef<AuditNode> = {
+  id: 'Name',
+  header: 'Name',
+  // Stays in view while the metric columns scroll sideways (#195). The library indents nested
+  // rows, by an inline style, from 0.75rem: 0.25rem short of `pl-4`, which the margin adds.
+  meta: {
+    pinned: 'left',
+    className: `${COMPACT} pl-4 [&[style]]:before:mr-1`,
+  } satisfies DataTableColumnMeta,
+  accessorFn: (n) => (n.kind === 'unlinked' ? undefined : n.label),
+  sortUndefined: 'last',
+  cell: ({ row }) => <NameCell row={row} />,
+}
+
 /** Memoized: Audit rerenders on every store change, which leaves these props alone. */
 export const AuditTable = memo(function AuditTable({
   root,
@@ -115,23 +195,24 @@ export const AuditTable = memo(function AuditTable({
     }),
     [root],
   )
-  const columns = useMemo(
-    () => columnsFor({ selected, onSelect, disabled, days, measure, splits }),
-    [selected, onSelect, disabled, days, measure, splits],
-  )
+  const columns = useMemo(() => columnsFor({ days, measure, splits }), [days, measure, splits])
+  const picking = useMemo(() => ({ selected, onSelect, disabled }), [selected, onSelect, disabled])
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap gap-x-8 gap-y-1.5">
         <Legend split={splits.role} />
         <Legend split={splits.model} />
       </div>
-      <DataTable
-        columns={columns}
-        data={root.children}
-        getSubRows={(n) => (n.children.length ? n.children : undefined)}
-        getRowId={rowId}
-        getRowLabel={(n) => `${n.kind} ${n.label}`}
-      />
+      <PickingContext value={picking}>
+        <DataTable
+          className={SELECTED_ROW}
+          columns={columns}
+          data={root.children}
+          getSubRows={(n) => (n.children.length ? n.children : undefined)}
+          getRowId={rowId}
+          getRowLabel={(n) => `${n.kind} ${n.label}`}
+        />
+      </PickingContext>
     </div>
   )
 })
@@ -181,9 +262,6 @@ function SplitBar({
 }
 
 interface ColumnsFor {
-  selected: AuditPath | null
-  onSelect: AuditTableProps['onSelect']
-  disabled: boolean
   days: string[]
   measure: Measure
   splits: { role: Split; model: Split }
@@ -194,17 +272,11 @@ const breakdown = (header: string, cell: (n: AuditNode) => ReactNode): ColumnDef
   id: header,
   header,
   enableSorting: false,
+  meta: { className: COMPACT } satisfies DataTableColumnMeta,
   cell: ({ row }) => cell(row.original),
 })
 
-function columnsFor({
-  selected,
-  onSelect,
-  disabled,
-  days,
-  measure,
-  splits,
-}: ColumnsFor): ColumnDef<AuditNode>[] {
+function columnsFor({ days, measure, splits }: ColumnsFor): ColumnDef<AuditNode>[] {
   const format = measure === 'usd' ? money : hoursLabel
   const split = ({ name, palette, label }: Split, slices: Slice[]) => (
     <SplitBar
@@ -214,40 +286,7 @@ function columnsFor({
     />
   )
   return [
-    {
-      id: 'Name',
-      header: 'Name',
-      // Stays in view while the metric columns scroll sideways (#195).
-      meta: { pinned: 'left' } satisfies DataTableColumnMeta,
-      accessorFn: (n) => (n.kind === 'unlinked' ? undefined : n.label),
-      sortUndefined: 'last',
-      cell: ({ row }) => {
-        const node = row.original
-        const path = pathOf(row)
-        return (
-          <span className="inline-flex items-center gap-1.5">
-            <button
-              type="button"
-              aria-pressed={samePath(selected, path)}
-              data-path={JSON.stringify(path)}
-              disabled={disabled}
-              onClick={() => onSelect(path, node.label)}
-              className="rounded text-left hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-pressed:font-semibold aria-pressed:text-accent"
-            >
-              {node.label}
-            </button>
-            <Badge variant="outline" data-testid="level" className="text-muted-foreground">
-              {LEVEL[node.kind]}
-            </Badge>
-            {!node.github && FROM_GITHUB.has(node.kind) && (
-              <Badge variant="outline" title="Known only from a window name: no GitHub data">
-                no GitHub
-              </Badge>
-            )}
-          </span>
-        )
-      },
-    },
+    NAME_COLUMN,
     column(
       'Elapsed',
       (m) => m.elapsedMs ?? -1,

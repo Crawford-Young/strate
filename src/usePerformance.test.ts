@@ -89,6 +89,6 @@ describe('usePerformance', () => {
     performanceMock.mockRejectedValueOnce('bad day')
     const { result } = setup(week, true)
     await settle()
-    expect(result.current).toEqual({ performance: null, error: 'bad day', pending: true })
+    expect(result.current).toEqual({ performance: null, error: 'bad day', pending: false })
   })
 })

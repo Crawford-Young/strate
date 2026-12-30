@@ -7,6 +7,7 @@ import {
   rangeMean,
   share,
   successPct,
+  timeLabel,
   totals,
   trendRows,
 } from './performance'
@@ -56,10 +57,13 @@ describe('rangeMean', () => {
 })
 
 describe('hours', () => {
-  it('shows ms as hours, one decimal unless asked for more', () => {
-    expect(hours(1.5 * HOUR)).toBe('1.5 h')
-    expect(hours(0.85 * HOUR, 2)).toBe('0.85 h')
-    expect(hours(0)).toBe('0.0 h')
+  it('shows ms as hours to two decimals', () => {
+    expect(hours(0.85 * HOUR)).toBe('0.85 h')
+  })
+
+  it('shows ms in the unit that fits', () => {
+    expect(timeLabel(15_000)).toBe('15s')
+    expect(timeLabel(1.5 * HOUR)).toBe('1.5h')
   })
 })
 

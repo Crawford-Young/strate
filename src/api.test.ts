@@ -9,13 +9,16 @@ import {
   auditRefresh,
   auditRollup,
   auditTimeline,
+  listing,
   liveGraph,
   needsYou,
+  notices,
   onStoreChanged,
   openCloudSession,
+  search,
   status,
-  workstreamCosts,
-  workstreams,
+  tabCosts,
+  tabs,
   writeExport,
   type Audit,
   type AuditFilter,
@@ -42,16 +45,24 @@ beforeEach(() => {
 describe('commands', () => {
   it.each([
     ['status', status, 'live'],
-    ['workstreams', workstreams, []],
-    ['workstream_costs', workstreamCosts, []],
+    ['listing', listing, 'read'],
+    ['tabs', tabs, []],
+    ['tab_costs', tabCosts, []],
     ['needs_you', needsYou, []],
+    ['notices', notices, []],
   ] as const)('%s invokes its command with no arguments', async (command, call, answer) => {
     invokeMock.mockResolvedValueOnce(answer)
     await expect(call()).resolves.toEqual(answer)
     expect(invokeMock).toHaveBeenCalledWith(command)
   })
 
-  it('live_graph passes the workstream id', async () => {
+  it('search passes the query and the most it wants', async () => {
+    invokeMock.mockResolvedValueOnce([])
+    await expect(search('lorem 2026-10-12', 50)).resolves.toEqual([])
+    expect(invokeMock).toHaveBeenCalledWith('search', { query: 'lorem 2026-10-12', limit: 50 })
+  })
+
+  it('live_graph passes the tab id', async () => {
     const graph: LiveGraph = {
       sessionId: 's-alpha',
       live: true,
@@ -90,7 +101,7 @@ describe('commands', () => {
     }
     invokeMock.mockResolvedValueOnce(graph)
     await expect(liveGraph(7)).resolves.toEqual(graph)
-    expect(invokeMock).toHaveBeenCalledWith('live_graph', { workstream: 7 })
+    expect(invokeMock).toHaveBeenCalledWith('live_graph', { tab: 7 })
   })
 
   it('agent_transcript passes the agent row id and cursor and returns the page after it', async () => {
@@ -352,8 +363,8 @@ describe('commands', () => {
   })
 
   it('a command error rejects with the message', async () => {
-    invokeMock.mockRejectedValueOnce('no such table: workstreams')
-    await expect(workstreams()).rejects.toBe('no such table: workstreams')
+    invokeMock.mockRejectedValueOnce('no such table: agents')
+    await expect(tabs()).rejects.toBe('no such table: agents')
   })
 })
 

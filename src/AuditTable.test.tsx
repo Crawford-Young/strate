@@ -56,7 +56,13 @@ describe('AuditTable', () => {
     const picked: unknown[] = []
     render(table([web], { onSelect: (p) => picked.push(p), disabled: true }))
     const name = screen.getByRole('button', { name: 'acme/web' })
-    expect(name).toBeDisabled()
+    // Not `disabled`, which can't take focus: closing the detail hands focus to its row.
+    expect(name).toHaveAttribute('aria-disabled', 'true')
+    expect(name).toHaveClass(
+      'aria-disabled:cursor-not-allowed',
+      'not-aria-disabled:hover:underline',
+    )
+    expect(name).not.toHaveClass('hover:underline')
     fireEvent.click(name)
     expect(picked).toEqual([])
   })
@@ -80,6 +86,89 @@ describe('AuditTable', () => {
     render(table([web], { onSelect: (...args) => picked.push(args) }))
     fireEvent.click(screen.getByRole('button', { name: 'acme/web' }))
     expect(picked).toEqual([[[['repo', 'acme/web']], 'acme/web']])
+  })
+})
+
+describe('layout', () => {
+  const NUMERIC = [
+    'Elapsed',
+    'Active',
+    'Agent-hours (wall)',
+    'Waiting on you',
+    '$',
+    'Tokens',
+    'Sessions',
+    'Agents',
+    'Peer messages',
+    'Progress',
+  ]
+
+  it('pads every header and cell compactly', () => {
+    render(table([web]))
+    for (const cell of [
+      ...screen.getAllByRole('columnheader'),
+      ...within(row('acme/web')).getAllByRole('cell'),
+    ])
+      expect(cell).toHaveClass('px-2.5', 'py-2')
+  })
+
+  it('leaves a row as tall as its content, under no minimum height from the library', () => {
+    render(table([web]))
+    for (const cell of within(row('acme/web')).getAllByRole('cell'))
+      expect(cell).toHaveClass('[&:is(td)]:h-auto')
+  })
+
+  it('sets the numeric columns, and only them, right-aligned in tabular mono', () => {
+    render(table([web]))
+    const cells = within(row('acme/web')).getAllByRole('cell')
+    const numeric = screen.getAllByRole('columnheader').filter((h, i) => {
+      const right = h.classList.contains('text-right')
+      expect((cells[i] as HTMLElement).classList.contains('text-right')).toBe(right)
+      if (right) expect(cells[i]).toHaveClass('font-mono', 'tabular-nums')
+      return right
+    })
+    expect(numeric.map((h) => h.textContent)).toEqual(NUMERIC)
+  })
+
+  it('keeps the header and a row to one line, letting only a long title wrap', () => {
+    render(table([web]))
+    for (const cell of [
+      ...screen.getAllByRole('columnheader'),
+      ...within(row('acme/web')).getAllByRole('cell'),
+    ])
+      expect(cell).toHaveClass('whitespace-nowrap')
+    // The name is as wide as its text up to a cap, and wraps past it; the badge never shrinks.
+    const name = screen.getByRole('button', { name: 'acme/web' })
+    expect(name).toHaveClass('w-max', 'max-w-64', 'shrink-0', 'whitespace-normal', 'wrap-anywhere')
+  })
+
+  it('steps the Name column the same at every level', () => {
+    render(table([web]))
+    fireEvent.click(screen.getByRole('button', { name: 'Expand repo acme/web' }))
+    const name = within(row('acme/web')).getAllByRole('cell')[0]
+    expect(name).toHaveClass('pl-4')
+    // The library's indent starts at 0.75rem; mr-1 adds the 0.25rem that takes it to pl-4.
+    const nested = within(row('#1 Fix')).getAllByRole('cell')[0] as HTMLElement
+    expect(nested.style.paddingLeft).toBe('calc(0.75rem + 1 * 1.5rem)')
+    expect(nested).toHaveClass('[&[style]]:before:mr-1')
+    expect(screen.getByRole('columnheader', { name: 'Name' })).toHaveClass('pl-4')
+  })
+
+  it('marks the selected row, and only it, for the row-wide tint', () => {
+    const marked = () =>
+      screen
+        .getAllByRole('row')
+        .filter((r) => r.querySelector('[data-state=selected]'))
+        .map((r) => within(r).getAllByRole('cell')[0]?.textContent)
+    const { container, rerender } = render(table([web, api]))
+    expect(marked()).toEqual([])
+    rerender(table([web, api], { selected: [['repo', 'acme/api']] }))
+    expect(marked()).toEqual([expect.stringContaining('acme/api')])
+    // Every cell takes the tint, the pinned Name one included, which is opaque.
+    const tint = '[&_tr:has([data-state=selected])>td]:bg-surface-raised'
+    expect([...container.querySelectorAll('div')].some((d) => d.classList.contains(tint))).toBe(
+      true,
+    )
   })
 })
 
@@ -215,7 +304,7 @@ describe('breakdown columns', () => {
     render(table([busy], { root: tree, measure: 'hours' }))
     const r = within(row('acme/web'))
     expect(r.getByRole('img', { name: /^By day/ })).toHaveAccessibleName(
-      `By day: ${d5} 1h, ${d6} 0h, ${d7} 1h`,
+      `By day: ${d5} 1h, ${d6} 0m, ${d7} 1h`,
     )
     expect(r.getByRole('img', { name: /^By role/ })).toHaveAccessibleName(
       'By role: implementer 2h (100%)',

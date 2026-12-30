@@ -8,21 +8,24 @@
 //! ([`Store::open_reader`]), which WAL lets query the last commit while a
 //! write is open. Nothing here runs on the host's UI thread:
 //! [`Engine::start`] only opens the store, starts the sources and spawns
-//! the thread.
+//! the thread, which also does what an upgrade or an exit mid catch-up left
+//! the store owing (#228).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cloud::{self, Roster, Source};
 use crate::discovery::{Graph, Link, Scanner};
 use crate::github::{self, Fetched, Target};
+use crate::health::{Cause, Health, Part, WriteError};
+use crate::history::History;
 use crate::hooks::{Hook, HookOptions, HookReceiver};
 use crate::registry::{PollOptions, RegistryEvent, RegistryPoller, Runner};
 use crate::store::Store;
@@ -48,13 +51,20 @@ const HOLD_CAP: Duration = Duration::from_secs(2);
 /// with each failure in a row, up to [`INSERT_RETRY_MAX`] (#192).
 const INSERT_RETRY: Duration = Duration::from_secs(1);
 const INSERT_RETRY_MAX: Duration = Duration::from_secs(30);
+/// The most writes kept while the store takes none; past it the oldest hook
+/// goes, else the oldest write.
+const OWED_MAX: usize = 10_000;
+
+/// How many polls of the registry in a row fail before it is said: a single
+/// one is over within a second, and a notice for it would only flash.
+const FAILED_POLLS: u32 = 2;
 
 /// How long a batch's insert may keep failing before the batch is dropped,
 /// so one the store never takes cannot stall ingest for good (#192).
 const INSERT_GIVE_UP: Duration = Duration::from_secs(300);
 
-/// How long one slice of the catch-up's rollups runs before the loop takes
-/// what else came in ([`Ingest::settle`], #227).
+/// How long one slice of settling runs before the loop takes what else came
+/// in ([`Ingest::settle`], #227).
 const SETTLE_SLICE: Duration = Duration::from_millis(100);
 
 /// Longest the thread sleeps with nothing pending.
@@ -81,6 +91,34 @@ pub struct Config {
     /// `every` (opt-in). `None` fetches nothing, and drops at start the
     /// rows an earlier run stored, as does a different source.
     pub cloud: Option<cloud::Options>,
+    /// `Some` bounds the history read to sessions with a transcript modified
+    /// at or after this instant; `None`, the default, reads every transcript
+    /// under `root`. For a host that needs only the live views and
+    /// `spend_today`: set it to today's local midnight or earlier.
+    ///
+    /// A session is read whole or not at all, so one written since has its
+    /// full cost however old its start. Also read, however old, are a session
+    /// the registry lists as not finished and the earlier `/clear` links of
+    /// any session read (a link whose first 256 KiB never name its process
+    /// is not traced back). One left out is read once it is written to or
+    /// listed. The first scan, and so the engine going live, waits for a
+    /// first registry poll that succeeds, 15 s at most: a host whose polls
+    /// all fail goes live after that.
+    ///
+    /// `spend_today` and each live session's own state and requests are then
+    /// those of an unbounded engine, but for what passes between a live
+    /// session and one left out. A session launched or first messaged by one
+    /// left out is drawn as a root, or under the next session that fits, and
+    /// can be named differently; so is one that reuses the name of a left-out
+    /// session. A tab counts what is nested under it, so its state and
+    /// needs-you count can differ with that. A resume of one left out is charged for the
+    /// requests it replays, for good: the original lacks them if it is read
+    /// later, as when it is listed only after the start or after that wait.
+    /// The Audit views show only what was read.
+    ///
+    /// The bound is fixed for the engine's life. It removes nothing: what an
+    /// earlier run stored stays, and a later run without it reads the rest.
+    pub history_since: Option<SystemTime>,
     /// How the transcript tailer reads: batch and chunk sizes and the rescan
     /// interval.
     pub tail: TailOptions,
@@ -97,7 +135,7 @@ pub struct Config {
 impl Config {
     /// The config dir at `root` and the store at `db`, with the registry,
     /// GitHub, hooks and cloud off, the default poll and tail options, and the
-    /// [`DEBOUNCE`] and [`REDISCOVER_AFTER`] gaps.
+    /// [`DEBOUNCE`] and [`REDISCOVER_AFTER`] gaps, reading all history.
     pub fn new(root: PathBuf, db: PathBuf) -> Self {
         Self {
             root,
@@ -107,6 +145,7 @@ impl Config {
             poll: PollOptions::default(),
             hooks: None,
             cloud: None,
+            history_since: None,
             tail: TailOptions::default(),
             debounce: DEBOUNCE,
             rediscover_after: REDISCOVER_AFTER,
@@ -117,9 +156,13 @@ impl Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
-    /// The initial scan, or the rollups it left, are still running.
+    /// The initial scan is still running, or what it or an earlier run left
+    /// to do: after an upgrade that is a re-read of every stored event, a
+    /// rebuild of the agent model and a rollup of every session (#228).
+    /// Until it ends the views read each session's last rollup.
     Indexing,
-    /// Caught up and rolled up; changes arrive as they happen. The first
+    /// Caught up, and rolled up but for what failed ([`Progress::health`]
+    /// says that); changes arrive as they happen. The first
     /// discovery pass starts here, so its dispatch and teammate edges come
     /// with a later change.
     Live,
@@ -131,12 +174,14 @@ pub enum Status {
 pub struct Progress {
     live: AtomicBool,
     bytes_read: AtomicU64,
+    health: Mutex<Health>,
 }
 
 impl Progress {
-    /// [`Status::Live`] once the initial scan has caught up and its rollups
-    /// ran, which can be before the first discovery pass's edges are stored;
-    /// else [`Status::Indexing`]. It never goes back to indexing in this
+    /// [`Status::Live`] once the initial scan has caught up and every rollup
+    /// owed ran, or failed (that is logged and in [`Self::health`], and it is
+    /// tried again on its own), which can be before the first discovery pass's edges are
+    /// stored; else [`Status::Indexing`]. It never goes back to indexing in this
     /// run.
     pub fn status(&self) -> Status {
         if self.live.load(Ordering::Acquire) {
@@ -150,7 +195,28 @@ impl Progress {
     pub fn bytes_read(&self) -> u64 {
         self.bytes_read.load(Ordering::Relaxed)
     }
+
+    /// What the engine can't read or write right now. A change to it is
+    /// notified as one to the store is.
+    pub fn health(&self) -> Health {
+        self.health
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
+
+/// The hook receiver could not listen; the store and the rest were fine.
+#[derive(Debug)]
+pub struct HooksFailed(io::Error);
+
+impl std::fmt::Display for HooksFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for HooksFailed {}
 
 /// A running engine. Dropping it stops it as [`Engine::stop`] does, which
 /// leaves a discovery pass still reading to end on its own.
@@ -194,30 +260,47 @@ impl Engine {
     /// Opens the store at `config.db` (creating it), starts the tailer from
     /// its committed offsets, the registry poller and the opted-in hook
     /// receiver, and spawns the thread that writes what they deliver.
-    /// `on_change` runs on that thread after the store changed, at most
-    /// once per `config.debounce`.
+    /// It returns with the store migrated, so a [`Store::open_reader`]
+    /// connection works from here on, but it does not wait for the re-read
+    /// and rollups an upgrade, a new zone or an exit mid catch-up left owed
+    /// (#228): the thread does them once caught up, in slices, with registry
+    /// polls and hooks stored between them, and [`Progress::status`] reads
+    /// [`Status::Indexing`] until then. If they fail, that is logged and in
+    /// [`Progress::health`], not returned here. The rebuild a new agent-model version owes goes with
+    /// them, as one slice (#244). What it does wait for is the migrations.
+    /// `on_change` runs on the engine thread after the store changed, at
+    /// most once per `config.debounce`.
+    /// The error of a hook port that cannot be listened on holds
+    /// [`HooksFailed`]: a start without `config.hooks` gets past it.
     pub fn start(config: Config, on_change: impl FnMut() + Send + 'static) -> io::Result<Self> {
         let root = std::path::absolute(&config.root)?;
-        let mut store = Store::open(&config.db).map_err(io::Error::other)?;
+        let mut store = Store::open_pending(&config.db).map_err(io::Error::other)?;
         let cloud_source = config.cloud.as_ref().map(|c| c.source.clone());
         store
             .cloud_retain(cloud_source.as_ref().map(Source::to_string).as_deref())
             .map_err(io::Error::other)?;
         let offsets = store.offsets().map_err(io::Error::other)?;
-        let (tailer, batches) = Tailer::start(&root, offsets, config.tail)?;
+        let history = config.history_since.map(|t| Arc::new(History::new(t)));
+        let (tailer, batches) = Tailer::start_within(&root, offsets, config.tail, history.clone())?;
+        let (receiver, hooks) = match config.hooks {
+            Some(options) => {
+                let (receiver, hooks) = HookReceiver::start(options)
+                    .map_err(|e| io::Error::new(e.kind(), HooksFailed(e)))?;
+                (Some(receiver), hooks)
+            }
+            None => (None, never()),
+        };
         let (poller, registry) = match config.registry {
             Some(runner) => {
                 let (poller, events) = RegistryPoller::start(runner, config.poll)?;
                 (Some(poller), events)
             }
-            None => (None, never()),
-        };
-        let (receiver, hooks) = match config.hooks {
-            Some(options) => {
-                let (receiver, hooks) = HookReceiver::start(options)?;
-                (Some(receiver), hooks)
+            None => {
+                if let Some(history) = &history {
+                    history.registry_answered();
+                }
+                (None, never())
             }
-            None => (None, never()),
         };
         let (fetcher, fetched) = match config.github {
             Some(runner) => {
@@ -233,17 +316,20 @@ impl Engine {
             }
             None => (None, never()),
         };
+        // Last of what can fail, but for the thread: see `Store::merge_wal`.
+        store.merge_wal().map_err(io::Error::other)?;
         let (request, refresh) = unbounded();
         let hook_addr = receiver.as_ref().map(HookReceiver::local_addr);
         let progress = Arc::new(Progress::default());
         let (stop, stop_rx) = bounded(0);
         let ingest = Ingest {
             root,
+            history,
             store,
             progress: progress.clone(),
             notify: Throttle::new(config.debounce),
             hold_cap: HOLD_CAP,
-            settling: false,
+            settling: Settling::Idle,
             slice: SETTLE_SLICE,
             unstored: None,
             discovery: Discovery::new(config.rediscover_after),
@@ -252,6 +338,13 @@ impl Engine {
             pending: false,
             waiters: Vec::new(),
             registry_error: None,
+            failed_polls: 0,
+            owed: VecDeque::new(),
+            blocked: None,
+            overflowed: false,
+            again: None,
+            writes: BTreeMap::new(),
+            listed: false,
             cloud_source,
             cloud_error: None,
             on_change,
@@ -308,27 +401,23 @@ impl Engine {
     }
 }
 
-/// The log line, if any, for one registry poll's events. A failed poll used
-/// to be dropped unlogged, which hid why live sessions went missing
+/// The log line, if any, for one registry event. A failed poll used to be
+/// dropped unlogged, which hid why live sessions went missing
 /// (edge-deck#16). `last` remembers the error already logged, so a failure
-/// that persists logs once, and the next poll that reports anything other
-/// than an error (a quiet poll sends no events) logs the recovery once.
-fn registry_error_line(last: &mut Option<String>, events: &[RegistryEvent]) -> Option<String> {
-    let error = events.iter().find_map(|e| match e {
-        RegistryEvent::Error { message, .. } => Some(message),
-        _ => None,
-    });
-    match (error, last.as_ref()) {
-        (Some(message), Some(seen)) if message == seen => None,
-        (Some(message), _) => {
+/// that persists logs once, and the next event of a good poll logs the
+/// recovery once.
+fn registry_error_line(last: &mut Option<String>, event: &RegistryEvent) -> Option<String> {
+    match (event, last.as_ref()) {
+        (RegistryEvent::Error { message, .. }, Some(seen)) if message == seen => None,
+        (RegistryEvent::Error { message, .. }, _) => {
             *last = Some(message.clone());
             Some(format!("strate: registry poll failed: {message}"))
         }
-        (None, Some(_)) if !events.is_empty() => {
+        (_, Some(_)) => {
             *last = None;
             Some("strate: registry poll recovered".to_string())
         }
-        (None, _) => None,
+        (_, None) => None,
     }
 }
 
@@ -576,11 +665,12 @@ impl Discovery {
     }
 }
 
-/// A batch whose insert failed, kept to try again: the tailer has moved
-/// past it, so it is not delivered again in this run (#192).
+/// A batch not stored yet, as its insert failed or older writes are owed:
+/// the tailer has moved past it, so it is not delivered again in this run
+/// (#192).
 struct Unstored {
     batch: Batch,
-    /// When its insert first failed.
+    /// Since when its insert fails with the store taking other writes.
     since: Instant,
     /// The wait after its last failure.
     after: Duration,
@@ -588,22 +678,72 @@ struct Unstored {
     at: Instant,
 }
 
+/// How far the catch-up's rollups, and the work an earlier run left owed,
+/// are ([`Ingest::settle`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settling {
+    /// Not begun, or done.
+    Idle,
+    /// Under way: the loop runs a slice each time round. Meanwhile it takes
+    /// no batch from the tailer, so none adds to them.
+    Running,
+    /// A slice failed with work left: the next roll-up goes on with it.
+    Failed,
+}
+
+/// A write the store refused as a whole ([`crate::health::Cause::blocks`]).
+enum Write {
+    Registry(Vec<RegistryEvent>),
+    Hook(Hook),
+    GitHub(Vec<Fetched>, i64),
+    Cloud(Result<Roster, String>, i64),
+    Links(Graph),
+}
+
+impl Write {
+    fn part(&self) -> Part {
+        match self {
+            Self::Registry(_) => Part::Registry,
+            Self::Hook(_) => Part::Hooks,
+            Self::GitHub(..) => Part::GitHub,
+            Self::Cloud(..) => Part::Cloud,
+            Self::Links(_) => Part::Links,
+        }
+    }
+
+    /// Whether it holds all that the older `owed` does: a graph or a roster
+    /// is whole, but a failed read of the roster says only that it failed.
+    fn supersedes(&self, owed: &Self) -> bool {
+        match (self, owed) {
+            (Self::Links(_), Self::Links(_)) => true,
+            (Self::Cloud(new, _), Self::Cloud(old, _)) => new.is_ok() || old.is_err(),
+            _ => false,
+        }
+    }
+}
+
+/// When what the store refused is tried again.
+struct Again {
+    after: Duration,
+    at: Instant,
+}
+
 struct Ingest<F> {
     root: PathBuf,
+    /// `Config::history_since`, shared with the tailer.
+    history: Option<Arc<History>>,
     store: Store,
     progress: Arc<Progress>,
     notify: Throttle,
     /// [`HOLD_CAP`]; shorter in tests.
     hold_cap: Duration,
-    /// Caught up, with the catch-up's rollups under way ([`Self::settle`]).
-    /// Meanwhile the loop takes no batch from the tailer, so none adds to
-    /// them.
-    settling: bool,
+    settling: Settling,
     /// [`SETTLE_SLICE`]; shorter in tests.
     slice: Duration,
-    /// The batch whose insert failed, if any. While it is kept the loop
-    /// takes no batch from the tailer, which waits, so it costs one batch of
-    /// memory and every file's batches are stored in order.
+    /// The batch to try again, if any. While it is kept the loop takes no
+    /// batch from the tailer, which waits, so it costs one batch of memory
+    /// and every file's batches are stored in order. It is stored after all
+    /// that is `owed`.
     unstored: Option<Unstored>,
     discovery: Discovery,
     /// Feeds the GitHub fetch thread; `None` with GitHub off or after the
@@ -619,6 +759,22 @@ struct Ingest<F> {
     /// The last registry poll error logged, so a failure that persists logs
     /// once, and the poll that recovers logs once (edge-deck#16).
     registry_error: Option<String>,
+    /// How many polls in a row failed, the last one included.
+    failed_polls: u32,
+    /// The writes the store refused, in order; a later one waits behind them,
+    /// and so does a batch: a record that answers a refused request must not
+    /// be stored before it, or the request would stand for good.
+    owed: VecDeque<Write>,
+    /// Why the store refused the first of `owed`; `None` with none owed.
+    blocked: Option<WriteError>,
+    /// Some of `owed` were dropped ([`OWED_MAX`]) since it last was empty.
+    overflowed: bool,
+    /// Set while a write is owed or the last roll-up failed.
+    again: Option<Again>,
+    /// What could not be stored, without what is owed ([`Self::publish`]).
+    writes: BTreeMap<Part, WriteError>,
+    /// This run stored a whole poll.
+    listed: bool,
     /// The cloud roster's source; `None` with cloud off.
     cloud_source: Option<Source>,
     /// The last cloud read error logged, as `registry_error`.
@@ -643,16 +799,14 @@ impl<F: FnMut()> Ingest<F> {
                 .notify
                 .held
                 .map(|since| (since + self.hold_cap).saturating_duration_since(now));
-            let retry = self
-                .unstored
-                .as_ref()
-                .map(|u| u.at.saturating_duration_since(now));
-            let settling = self.settling;
+            let settling = self.settling == Settling::Running;
             let wait = [
                 self.notify.wait(now),
                 self.discovery.wait(now),
                 cap,
-                retry,
+                self.insert_wait(now),
+                self.again_wait(now),
+                self.store.trim_wait(now),
                 settling.then_some(Duration::ZERO),
             ]
             .into_iter()
@@ -676,7 +830,14 @@ impl<F: FnMut()> Ingest<F> {
                         let events: Vec<_> = std::iter::once(event).chain(registry.try_iter()).collect();
                         self.registry(&events);
                     }
-                    Err(_) => registry = never(),
+                    Err(_) => {
+                        registry = never();
+                        self.registry_error = Some("strate's poll of it stopped".into());
+                        self.failed_polls = FAILED_POLLS; // No second one comes.
+                        if let Some(history) = &self.history {
+                            history.registry_answered();
+                        }
+                    }
                 },
                 recv(hooks) -> hook => match hook {
                     Ok(hook) => self.hook(&hook),
@@ -708,9 +869,7 @@ impl<F: FnMut()> Ingest<F> {
                 .bytes_read
                 .store(sources.tailer.bytes_read(), Ordering::Relaxed);
             let now = Instant::now();
-            if self.unstored.as_ref().is_some_and(|u| now >= u.at) {
-                self.retry_insert(now, !batches.is_empty());
-            }
+            self.retry(now, !batches.is_empty());
             if settling {
                 self.settle();
             }
@@ -718,9 +877,11 @@ impl<F: FnMut()> Ingest<F> {
                 self.discover(now);
             }
             self.lift_hold(Instant::now());
+            self.publish();
             if self.notify.take(Instant::now()) {
                 (self.on_change)();
             }
+            self.store.trim_wal(Instant::now());
         }
         sources.stop();
     }
@@ -735,51 +896,95 @@ impl<F: FnMut()> Ingest<F> {
     /// commits before its rollup runs, in a transaction of its own: the
     /// tailer has moved past it, so a rollup that fails, even one that ends
     /// its transaction, must not take the batch with it (#185). A batch
-    /// whose insert fails is kept and tried again ([`Self::retry_insert`],
-    /// #192); a hold it leaves still ends at the cap.
+    /// whose insert fails, or that finds writes still owed, is kept and
+    /// tried again ([`Self::retry`], #192); a hold it leaves still ends at
+    /// the cap.
     fn batch(&mut self, batch: &Batch, more: bool) {
         if batch.events.contains(&TailEvent::CaughtUp) {
-            self.settling = true;
             self.settle();
             return;
         }
         if self.progress.live.load(Ordering::Acquire) {
             self.discovery.saw(&batch.path);
         }
+        if !self.drain() {
+            self.keep(batch);
+            return;
+        }
         if let Err(e) = self.store.ingest_deferred(batch) {
             eprintln!(
                 "strate: ingest of {} failed, retrying: {e}",
                 batch.path.display()
             );
-            let now = Instant::now();
-            self.unstored = Some(Unstored {
-                batch: batch.clone(),
-                since: now,
-                after: INSERT_RETRY,
-                at: now + INSERT_RETRY,
-            });
+            self.refused(Part::Transcripts, &e);
+            self.keep(batch);
             return;
         }
         self.stored(more);
     }
 
-    /// Rolls up one slice of what the catch-up left stale. A large config
-    /// dir leaves seconds of it, so registry polls and hooks land between
-    /// the slices (#227). With no due session left, or on a failure, which
-    /// holds the signal, the engine is live and the first discovery is due.
-    fn settle(&mut self) {
+    /// Keeps `batch` for [`Self::retry`].
+    fn keep(&mut self, batch: &Batch) {
+        let now = Instant::now();
+        self.unstored = Some(Unstored {
+            batch: batch.clone(),
+            since: now,
+            after: INSERT_RETRY,
+            at: now + INSERT_RETRY,
+        });
+    }
+
+    /// Does one slice of what the store owes: the re-read of an older
+    /// build's store (#228) or the rebuild of its model (#244), then what
+    /// the catch-up or an earlier run left stale. That is seconds of work on
+    /// a large config dir, so registry polls and hooks land between the
+    /// slices (#227). With none left, or on a failure of the whole slice,
+    /// which holds the signal, the engine is live and the first discovery is
+    /// due. A session or a step that fails alone counts as done here, and is
+    /// tried again on its own ([`Store::roll_up_for`]). Returns whether none
+    /// is left.
+    fn settle(&mut self) -> bool {
         self.notify.mark();
         match self.store.roll_up_for(self.slice) {
-            Ok(true) => return,
-            Ok(false) => {}
+            Ok(true) => {
+                self.settling = Settling::Running;
+                self.writes.remove(&Part::Costs); // A slice is stored.
+                return false;
+            }
+            Ok(false) => {
+                self.settling = Settling::Idle;
+                self.writes.remove(&Part::Costs);
+                self.notify.held = None;
+            }
             Err(e) => {
                 eprintln!("strate: rollup failed: {e}");
+                self.settling = Settling::Failed;
+                self.costs_refused(&e);
                 self.hold();
             }
         }
-        self.settling = false;
-        self.progress.live.store(true, Ordering::Release);
-        self.discovery.due = true;
+        if !self.progress.live.swap(true, Ordering::AcqRel) {
+            self.discovery.due = true;
+        }
+        self.settling == Settling::Idle
+    }
+
+    /// Tries what is due at `now` again: the owed writes, then the batch
+    /// behind them.
+    fn retry(&mut self, now: Instant, more: bool) {
+        if self.again_wait(now) == Some(Duration::ZERO) {
+            self.try_again(now);
+        }
+        if self.insert_wait(now) == Some(Duration::ZERO) {
+            self.retry_insert(now, more);
+        }
+    }
+
+    /// How long until the kept batch is due; `None` with none, or while it
+    /// waits for the owed writes ([`Self::try_again`] makes it due).
+    fn insert_wait(&self, now: Instant) -> Option<Duration> {
+        let unstored = self.unstored.as_ref().filter(|_| self.owed.is_empty());
+        unstored.map(|u| u.at.saturating_duration_since(now))
     }
 
     /// Tries the kept batch's insert again at `now`. A failure backs it off
@@ -799,10 +1004,15 @@ impl<F: FnMut()> Ingest<F> {
                 eprintln!("strate: ingest of {path} recovered");
                 self.stored(more);
             }
-            Err(e) if now >= unstored.since + INSERT_GIVE_UP => {
+            Err(e) if !Cause::of(&e).blocks() && now >= unstored.since + INSERT_GIVE_UP => {
                 eprintln!("strate: ingest of {path} gave up, dropping a batch: {e}");
+                self.refused(Part::Transcripts, &e);
             }
-            Err(_) => {
+            Err(e) => {
+                if Cause::of(&e).blocks() {
+                    unstored.since = now; // Not the batch's own failure.
+                }
+                self.refused(Part::Transcripts, &e);
                 unstored.after = (unstored.after * 2).min(INSERT_RETRY_MAX);
                 unstored.at = now + unstored.after;
                 self.unstored = Some(unstored);
@@ -814,6 +1024,7 @@ impl<F: FnMut()> Ingest<F> {
     /// change and, once live, rolls up or holds the signal ([`Self::batch`]).
     fn stored(&mut self, more: bool) {
         self.notify.mark();
+        self.writes.remove(&Part::Transcripts);
         let live = self.progress.live.load(Ordering::Acquire);
         if live && more {
             self.hold();
@@ -856,35 +1067,250 @@ impl<F: FnMut()> Ingest<F> {
     /// Recomputes every session a deferred batch left stale; whether that
     /// ran. A session whose own rollup fails stays stale without failing
     /// it, and is skipped until its own records arrive or its backoff runs
-    /// out ([`Store::roll_up`], #173).
+    /// out ([`Store::roll_up`], #173). With settling unfinished it goes on
+    /// with that instead, a slice at a time, and so with an upgrade's step
+    /// failing, which a slice tries again when it is due (#244).
     fn roll_up(&mut self) -> bool {
-        self.store
-            .roll_up()
-            .inspect_err(|e| eprintln!("strate: rollup failed: {e}"))
-            .is_ok()
+        if self.settling != Settling::Idle || self.store.step_behind().is_some() {
+            return self.settle();
+        }
+        match self.store.roll_up() {
+            Ok(_) => {
+                self.writes.remove(&Part::Costs);
+                true
+            }
+            Err(e) => {
+                eprintln!("strate: rollup failed: {e}");
+                self.costs_refused(&e);
+                false
+            }
+        }
+    }
+
+    /// `part` could not be stored, until its next good write; a change to
+    /// the registry until a restart, whose first poll lists all again.
+    fn refused(&mut self, part: Part, e: &rusqlite::Error) {
+        self.writes.insert(part, e.into());
+    }
+
+    /// The roll-up as a whole failed: tried again on the clock, so its
+    /// trouble ends without waiting for a batch.
+    fn costs_refused(&mut self, e: &rusqlite::Error) {
+        self.refused(Part::Costs, e);
+        self.wait_again();
+    }
+
+    fn wait_again(&mut self) {
+        self.again.get_or_insert_with(|| Again {
+            after: INSERT_RETRY,
+            at: Instant::now() + INSERT_RETRY,
+        });
+    }
+
+    /// How long until the owed writes, or a failing session's rollup or
+    /// upgrade step, are due.
+    fn again_wait(&self, now: Instant) -> Option<Duration> {
+        let at = match &self.again {
+            Some(again) => Some(again.at),
+            None if self.settling == Settling::Running => None,
+            None => self.store.next_retry(),
+        };
+        at.map(|at| at.saturating_duration_since(now))
+    }
+
+    /// Stores what is owed, in order, up to the first the store refuses,
+    /// which stays first; whether none is left.
+    fn drain(&mut self) -> bool {
+        while let Some(write) = self.owed.pop_front() {
+            if let Some(refused) = self.store_now(write) {
+                self.owed.push_front(refused);
+                return false;
+            }
+        }
+        self.blocked = None;
+        self.overflowed = false;
+        true
+    }
+
+    /// Stores what is owed, then, once live, rolls up what is stale and makes the batch
+    /// that waited due. What is still refused waits twice as long.
+    fn try_again(&mut self, now: Instant) {
+        let before = self.again.take();
+        let waited = !self.owed.is_empty();
+        if self.drain() {
+            // Before the engine is live, settling does it in slices.
+            if self.progress.live.load(Ordering::Acquire) {
+                self.roll_up();
+            }
+            if let Some(unstored) = self.unstored.as_mut().filter(|_| waited) {
+                unstored.at = now;
+                unstored.since = now; // It waited for the store, not for itself.
+            }
+            if !self.writes.contains_key(&Part::Costs) {
+                self.again = None;
+                return;
+            }
+        }
+        let after = before.map_or(INSERT_RETRY, |b| (b.after * 2).min(INSERT_RETRY_MAX));
+        self.again = Some(Again {
+            after,
+            at: Instant::now() + after,
+        });
+    }
+
+    /// Stores `write`, or keeps it behind what the store refused before it.
+    fn write(&mut self, write: Write) {
+        let refused = if self.owed.is_empty() {
+            self.store_now(write)
+        } else {
+            Some(write)
+        };
+        let Some(write) = refused else {
+            return;
+        };
+        self.owed.retain(|owed| !write.supersedes(owed));
+        self.owed.push_back(write);
+        if self.owed.len() > OWED_MAX {
+            self.drop_owed();
+        }
+        self.wait_again();
+    }
+
+    /// Drops the oldest hook owed, else the oldest write: the registry's
+    /// hold only what changed, so without one the live sessions would be
+    /// wrong until a restart.
+    fn drop_owed(&mut self) {
+        let hook = self.owed.iter().position(|w| w.part() == Part::Hooks);
+        let lost = self.owed.remove(hook.unwrap_or(0));
+        if let (Some(Write::Registry(_)), Some(why)) = (lost, &self.blocked) {
+            let cause = Cause::Other; // Not tried again.
+            let message = why.message.clone();
+            self.writes
+                .insert(Part::Registry, WriteError { cause, message });
+        }
+        if !std::mem::replace(&mut self.overflowed, true) {
+            eprintln!("strate: over {OWED_MAX} writes wait for the store, dropping the oldest");
+        }
+    }
+
+    /// Stores `write` now; gives it back when the store takes no write. One
+    /// refused for what is in it is logged and dropped.
+    fn store_now(&mut self, write: Write) -> Option<Write> {
+        let part = write.part();
+        let stored = match &write {
+            Write::Registry(events) => self.store.apply_registry(events),
+            Write::Hook(hook) => self.store.apply_hook(hook),
+            Write::GitHub(fetched, at) => github::store_fetched(&mut self.store, fetched, *at),
+            Write::Cloud(read, at) => match &self.cloud_source {
+                Some(source) => cloud::store_fetched(&mut self.store, source, read, *at),
+                None => Ok(()),
+            },
+            Write::Links(graph) => self.store.ingest_graph(graph),
+        };
+        match stored {
+            Ok(()) => {
+                self.listed |= matches!(&write, Write::Registry(events)
+                    if events.iter().any(|e| matches!(e, RegistryEvent::Polled { .. })));
+                // The poll sends a change once: a lost one stands till a restart.
+                if part != Part::Registry {
+                    self.writes.remove(&part);
+                }
+                self.notify.mark();
+                None
+            }
+            Err(e) => {
+                let blocks = Cause::of(&e).blocks();
+                if !blocks || self.blocked.is_none() {
+                    eprintln!("strate: storing {part:?} failed: {e}");
+                }
+                if blocks {
+                    self.blocked = Some((&e).into());
+                    return Some(write);
+                }
+                self.refused(part, &e);
+                None
+            }
+        }
+    }
+
+    /// Tells the host what stands, signalling a change to it. What waits
+    /// behind a refused write waits for that one's cause.
+    fn publish(&mut self) {
+        let mut writes = self.writes.clone();
+        if let Some(why) = &self.blocked {
+            let waiting: BTreeSet<_> = self.owed.iter().map(Write::part).collect();
+            let batch = self.unstored.as_ref().map(|_| Part::Transcripts);
+            let waiting = waiting.into_iter().chain(batch);
+            writes.extend(waiting.map(|part| (part, why.clone())));
+        }
+        let said = self.failed_polls >= FAILED_POLLS;
+        let health = Health {
+            registry_error: self.registry_error.clone().filter(|_| said),
+            listed: self.listed,
+            writes,
+            costs_behind: self.store.costs_behind(),
+            step_behind: self.store.step_behind(),
+        };
+        let mut told = self
+            .progress
+            .health
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *told != health {
+            *told = health;
+            self.notify.mark();
+        }
     }
 
     fn registry(&mut self, events: &[RegistryEvent]) {
-        if let Some(line) = registry_error_line(&mut self.registry_error, events) {
-            eprintln!("{line}");
+        for event in events {
+            self.failed_polls = match event {
+                RegistryEvent::Error { .. } => self.failed_polls.saturating_add(1),
+                _ => 0,
+            };
+            if let Some(line) = registry_error_line(&mut self.registry_error, event) {
+                eprintln!("{line}");
+            }
         }
+        self.keep_listed(events);
         let changes = events
             .iter()
             .any(|e| !matches!(e, RegistryEvent::Error { .. }));
         if !changes {
             return;
         }
-        match self.store.apply_registry(events) {
-            Ok(()) => self.notify.mark(),
-            Err(e) => eprintln!("strate: registry update failed: {e}"),
+        self.write(Write::Registry(events.to_vec()));
+    }
+
+    /// Has the history bound keep each session these events list as not
+    /// finished: the tailer's next rescan reads one it had left out, and
+    /// discovery supplies what its transcripts don't say. Ends the tailer's
+    /// wait once these hold a good poll's end (`Polled`), so at the first:
+    /// not at the baseline, which takes a second. A failed poll listed
+    /// nothing, so the wait goes on to the next.
+    fn keep_listed(&mut self, events: &[RegistryEvent]) {
+        let Some(history) = &self.history else {
+            return;
+        };
+        for event in events {
+            match event {
+                RegistryEvent::Appeared { entry, .. } | RegistryEvent::Changed { entry, .. }
+                    if !entry.finished() =>
+                {
+                    if let Some(session_id) = &entry.session_id {
+                        // Going live makes the first pass due.
+                        let live = self.progress.live.load(Ordering::Acquire);
+                        self.discovery.due |= history.list(session_id) && live;
+                    }
+                }
+                RegistryEvent::Polled { .. } => history.registry_answered(),
+                _ => {}
+            }
         }
     }
 
     fn hook(&mut self, hook: &Hook) {
-        match self.store.apply_hook(hook) {
-            Ok(()) => self.notify.mark(),
-            Err(e) => eprintln!("strate: hook update failed: {e}"),
-        }
+        self.write(Write::Hook(hook.clone()));
     }
 
     /// Hands the fetch thread the repos of the stored windows, unless
@@ -923,10 +1349,7 @@ impl<F: FnMut()> Ingest<F> {
     /// then runs the one requested meanwhile, or tells the waiters.
     fn fetched(&mut self, fetched: &[Fetched]) {
         self.fetching = false;
-        match github::store_fetched(&mut self.store, fetched, now_ms()) {
-            Ok(()) => self.notify.mark(),
-            Err(e) => eprintln!("strate: storing GitHub failed: {e}"),
-        }
+        self.write(Write::GitHub(fetched.to_vec(), now_ms()));
         if std::mem::take(&mut self.pending) {
             self.refresh();
         } else {
@@ -940,12 +1363,8 @@ impl<F: FnMut()> Ingest<F> {
         if let Some(line) = cloud_error_line(&mut self.cloud_error, read) {
             eprintln!("{line}");
         }
-        let Some(source) = &self.cloud_source else {
-            return;
-        };
-        match cloud::store_fetched(&mut self.store, source, read, now_ms()) {
-            Ok(()) => self.notify.mark(),
-            Err(e) => eprintln!("strate: storing the cloud roster failed: {e}"),
+        if self.cloud_source.is_some() {
+            self.write(Write::Cloud(read.clone(), now_ms()));
         }
     }
 
@@ -975,12 +1394,13 @@ impl<F: FnMut()> Ingest<F> {
         self.discovery.last = Some(now);
         let mut scanner = std::mem::take(&mut self.discovery.scanner);
         let root = self.root.clone();
+        let history = self.history.clone();
         let (done, scanning) = bounded(1);
         self.discovery.scanning = Some(scanning);
         let started = thread::Builder::new()
             .name("strate-discover".into())
             .spawn(move || {
-                let graph = scanner.discover(&root);
+                let graph = scanner.discover_within(&root, history.as_deref());
                 let _engine_stopped = done.send((scanner, graph));
             });
         // Its end of the channel went with it: `discovered` hears that next.
@@ -1014,10 +1434,7 @@ impl<F: FnMut()> Ingest<F> {
         if graph.sessions.is_empty() && graph.subagents.is_empty() && graph.teams.is_empty() {
             return; // Nothing to store, so no change to signal.
         }
-        match self.store.ingest_graph(&graph) {
-            Ok(()) => self.notify.mark(),
-            Err(e) => eprintln!("strate: storing discovery failed: {e}"),
-        }
+        self.write(Write::Links(graph));
     }
 }
 
@@ -1035,23 +1452,21 @@ mod tests {
     fn a_failed_registry_poll_logs_once_until_it_recovers() {
         let mut last = None;
         assert_eq!(
-            registry_error_line(&mut last, &[registry_error("exit 1")]).as_deref(),
+            registry_error_line(&mut last, &registry_error("exit 1")).as_deref(),
             Some("strate: registry poll failed: exit 1")
         );
         // The same failure again stays quiet.
         assert_eq!(
-            registry_error_line(&mut last, &[registry_error("exit 1")]),
+            registry_error_line(&mut last, &registry_error("exit 1")),
             None
         );
         // A different failure is news.
         assert_eq!(
-            registry_error_line(&mut last, &[registry_error("bad json")]).as_deref(),
+            registry_error_line(&mut last, &registry_error("bad json")).as_deref(),
             Some("strate: registry poll failed: bad json")
         );
-        // A quiet poll says nothing either way.
-        assert_eq!(registry_error_line(&mut last, &[]), None);
-        // A poll with real events after a failure logs the recovery once.
-        let back = [RegistryEvent::Baseline { keys: Vec::new() }];
+        // The end of a good poll after a failure logs the recovery once.
+        let back = RegistryEvent::Polled { vouched_ms: None };
         assert_eq!(
             registry_error_line(&mut last, &back).as_deref(),
             Some("strate: registry poll recovered")
@@ -1059,6 +1474,8 @@ mod tests {
         assert_eq!(registry_error_line(&mut last, &back), None);
     }
     use super::*;
+    use crate::health::{Listing, Step};
+    use crate::hooks::HookEvent;
     use std::sync::atomic::AtomicBool;
 
     #[test]
@@ -1170,12 +1587,13 @@ mod tests {
         on_change: F,
     ) -> Ingest<F> {
         Ingest {
-            store: Store::open(dir.join("strate.db")).expect("store"),
+            store: Store::open_pending(dir.join("strate.db")).expect("store"),
             root: dir,
+            history: None,
             progress: Arc::default(),
             notify: Throttle::new(Duration::ZERO),
             hold_cap: HOLD_CAP,
-            settling: false,
+            settling: Settling::Idle,
             slice: SETTLE_SLICE,
             unstored: None,
             discovery: Discovery::new(Duration::ZERO),
@@ -1184,6 +1602,13 @@ mod tests {
             pending: false,
             waiters: Vec::new(),
             registry_error: None,
+            failed_polls: 0,
+            owed: VecDeque::new(),
+            blocked: None,
+            overflowed: false,
+            again: None,
+            writes: BTreeMap::new(),
+            listed: false,
             cloud_source: None,
             cloud_error: None,
             on_change,
@@ -1209,6 +1634,16 @@ mod tests {
             }],
             checkpoint: None,
         }
+    }
+
+    /// A registry poll listing one live session.
+    fn appeared() -> RegistryEvent {
+        let entry = crate::registry::parse_snapshot(
+            br#"[{"pid":1,"cwd":"/w","kind":"interactive","startedAt":1,"status":"busy"}]"#,
+        )
+        .expect("entry")
+        .remove(0);
+        RegistryEvent::Appeared { entry, at_ms: 1 }
     }
 
     fn caught_up(root: &Path) -> Batch {
@@ -1299,13 +1734,7 @@ mod tests {
             let listed = count("SELECT count(*) FROM registry");
             if stale > 0 && rolled > 0 && !polled {
                 polled = true;
-                let entry = crate::registry::parse_snapshot(
-                    br#"[{"pid":1,"cwd":"/w","kind":"interactive","startedAt":1,"status":"busy"}]"#,
-                )
-                .expect("entry")
-                .remove(0);
-                poll.send(RegistryEvent::Appeared { entry, at_ms: 1 })
-                    .expect("polled");
+                poll.send(appeared()).expect("polled");
             }
             let _ = seen.send((stale, listed, status.status()));
         };
@@ -1339,6 +1768,139 @@ mod tests {
             "live with a rollup stale: {observed:?}"
         );
         std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// An older build's store is re-read a slice at a time too: a registry
+    /// poll is stored before every event is, and the engine reads live only
+    /// once all are and no session is stale (#228).
+    #[test]
+    fn a_registry_poll_lands_before_an_older_store_is_all_re_read() {
+        let dir = temp("re-read");
+        let mut store = Store::open(dir.join("strate.db")).expect("store");
+        for n in 0..5 {
+            store
+                .ingest(&session_batch(&dir, &format!("s{n}"), 0, "00:00"))
+                .expect("stored");
+        }
+        drop(store);
+        rusqlite::Connection::open(dir.join("strate.db"))
+            .expect("db")
+            .execute_batch(
+                "UPDATE meta SET value = '0' WHERE key = 'rollup';
+                 UPDATE events SET prompt = NULL;",
+            )
+            .expect("outdated");
+        let reader = Store::open_reader(dir.join("strate.db")).expect("reader");
+        let count =
+            move |sql: &str| -> i64 { reader.query_row(sql, [], |r| r.get(0)).expect("count") };
+        let (poll, registry) = unbounded();
+        let (seen, signals) = unbounded();
+        let progress = Arc::new(Progress::default());
+        let status = progress.clone();
+        let mut polled = false;
+        let on_change = move || {
+            let unread = count("SELECT count(*) FROM events WHERE prompt IS NULL");
+            let stale = count("SELECT count(*) FROM meta WHERE key GLOB 'rollup_stale:*'");
+            let listed = count("SELECT count(*) FROM registry");
+            if !polled {
+                polled = true;
+                poll.send(appeared()).expect("polled");
+            }
+            let _ = seen.send((unread, stale, listed, status.status()));
+        };
+        let mut ingest = ingest_in(dir.clone(), None, on_change);
+        ingest.progress = progress;
+        ingest.slice = Duration::ZERO;
+        let (feed, batches) = unbounded();
+        feed.send(caught_up(&dir)).expect("queued");
+        let (stop, worker) = run_loop_with(ingest, &dir, batches, registry);
+        let mut observed: Vec<(i64, i64, i64, Status)> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while observed.last().is_none_or(|&(.., s)| s != Status::Live) {
+            assert!(Instant::now() < deadline, "never live: {observed:?}");
+            let signal = signals.recv_timeout(Duration::from_secs(10));
+            observed.push(signal.expect("goes live"));
+        }
+        drop(stop);
+        worker.join().expect("loop");
+        assert!(
+            observed
+                .iter()
+                .any(|&(unread, _, listed, _)| unread > 0 && listed == 1),
+            "the poll waited for the re-read: {observed:?}"
+        );
+        assert!(
+            observed
+                .iter()
+                .all(|&(unread, stale, _, s)| s == Status::Indexing || unread + stale == 0),
+            "live with work owed: {observed:?}"
+        );
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// Settling that failed goes on in slices too: the failure's hold ends
+    /// with one slice, not with all that is left at once (#228).
+    #[test]
+    fn a_failed_settling_goes_on_a_slice_at_a_time() {
+        let mut ingest = ingest("settle-resumes", None);
+        ingest.slice = Duration::ZERO;
+        let root = ingest.root.clone();
+        for sid in ["s1", "s2", "s3"] {
+            ingest.batch(&session_batch(&root, sid, 0, "00:00"), false);
+        }
+        fail_s1_rollups(&root);
+        ingest.batch(&caught_up(&root), false);
+        assert_eq!(ingest.progress.status(), Status::Live, "live past it");
+        heal_s1_rollups(&root);
+        let reader = Store::open_reader(root.join("strate.db")).expect("reader");
+        let rolled = || -> i64 {
+            reader
+                .query_row(
+                    "SELECT count(*) FROM sessions WHERE run_ms IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("rolled")
+        };
+        assert_eq!(rolled(), 0);
+        ingest.lift_hold(Instant::now() + HOLD_CAP);
+        assert_eq!(rolled(), 1, "one slice");
+        assert!(ingest.notify.take(Instant::now()), "the signal goes");
+    }
+
+    /// Settling that failed holds the signal until the last slice is done,
+    /// then lets it go without waiting for the cap; a live batch's rollup
+    /// that leaves work owed releases nothing. The first discovery is due
+    /// once, not again when that settling ends (#244).
+    #[test]
+    fn a_failed_settling_holds_the_signal_until_its_last_slice_and_discovers_once() {
+        let mut ingest = ingest("settle-holds", None);
+        ingest.slice = Duration::ZERO;
+        ingest.store.set_retry_after(Duration::ZERO);
+        let root = ingest.root.clone();
+        for sid in ["s1", "s2", "s3"] {
+            ingest.batch(&session_batch(&root, sid, 0, "00:00"), false);
+        }
+        fail_s1_rollups(&root);
+        assert!(!ingest.discovery.due, "not before it settles");
+        ingest.batch(&caught_up(&root), false);
+        assert_eq!(ingest.settling, Settling::Failed);
+        assert!(ingest.discovery.due, "live: the first pass is due");
+        ingest.discovery.due = false; // As the pass starting leaves it.
+        heal_s1_rollups(&root);
+
+        let now = Instant::now();
+        ingest.batch(&s1_batch(&root, 10, "00:30"), false);
+        assert_eq!(ingest.settling, Settling::Running, "s2 and s3 are left");
+        assert!(!ingest.notify.take(now), "held with two stale");
+        assert!(!ingest.settle(), "s3 is left");
+        assert!(!ingest.notify.take(now), "held with one stale");
+        assert!(ingest.settle(), "none is left");
+        assert!(
+            ingest.notify.take(now),
+            "the signal goes, no cap waited for"
+        );
+        assert!(!ingest.discovery.due, "no second first pass");
     }
 
     /// Runs `ingest`'s real loop on its own thread over `batches`, with no
@@ -2171,5 +2733,730 @@ mod tests {
             discovery.wait(t0 + Duration::from_millis(500)),
             Some(Duration::from_millis(1500))
         );
+    }
+
+    /// 2026-10-03T10:00:00Z in unix ms, when [`s1_batch`]'s records start.
+    const TEN: i64 = 1_791_021_600_000;
+
+    /// s1 asking for permission to use `tool`, at `received_ms`.
+    fn asks(tool: &str, received_ms: i64) -> Hook {
+        Hook {
+            received_ms,
+            event: HookEvent::PermissionRequest {
+                session_id: "s1".into(),
+                agent_id: None,
+                tool_name: Some(tool.into()),
+            },
+        }
+    }
+
+    /// The tool each open wait names.
+    fn waits(root: &Path) -> Vec<Option<String>> {
+        let db = Store::open_reader(root.join("strate.db")).expect("reader");
+        let waits = crate::store::views::needs_you(&db).expect("waits");
+        waits.into_iter().map(|w| w.waiting_for).collect()
+    }
+
+    fn failing(ingest: &mut Ingest<impl FnMut()>) -> bool {
+        ingest.publish();
+        ingest.progress.health().registry_error.is_some()
+    }
+
+    /// Polls that came while the store was busy are read together: the last
+    /// one says how the registry is (#273).
+    #[test]
+    fn the_last_of_several_polls_says_whether_the_registry_is_read() {
+        let mut ingest = ingest("last-poll", None);
+        let good = || RegistryEvent::Polled { vouched_ms: None };
+        let bad = || registry_error("exit 1");
+        ingest.registry(&[bad(), bad(), good()]);
+        assert!(!failing(&mut ingest), "good at last");
+        ingest.registry(&[good(), bad(), bad()]);
+        assert!(failing(&mut ingest), "bad at last");
+        ingest.registry(&[good()]);
+        assert!(!failing(&mut ingest), "good again");
+    }
+
+    /// A request the store refused is stored before the record that answers
+    /// it, so it does not stand as a wait for good (#273).
+    #[test]
+    fn a_refused_request_is_stored_before_the_batch_that_answers_it() {
+        let mut ingest = ingest("order-batch", None);
+        let root = ingest.root.clone();
+        ingest.batch(&caught_up(&root), false);
+        ingest.store.pragma("query_only", 1);
+        ingest.hook(&asks("Lorem", TEN - 1_000));
+        ingest.store.pragma("query_only", 0);
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+        assert_eq!(s1_uuids(&root.join("strate.db")), ["s1-u0"], "at once");
+        ingest.retry(Instant::now() + INSERT_RETRY_MAX, false);
+        assert_eq!(waits(&root), []);
+        assert!(ingest.owed.is_empty() && ingest.again.is_none());
+    }
+
+    /// A batch that comes while writes are owed waits behind them, and is
+    /// stored with them at the first good try, after them.
+    #[test]
+    fn a_batch_waits_behind_the_writes_owed() {
+        let mut ingest = ingest("order-retry", None);
+        let root = ingest.root.clone();
+        let db = root.join("strate.db");
+        ingest.batch(&caught_up(&root), false);
+        ingest.store.pragma("query_only", 1);
+        ingest.hook(&asks("Lorem", TEN - 1_000));
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+        assert!(ingest.unstored.is_some() && ingest.owed.len() == 1);
+        // Long enough to give up on a batch that fails on its own.
+        let later = Instant::now() + INSERT_GIVE_UP * 2;
+        ingest.retry(later, false);
+        assert!(ingest.unstored.is_some() && ingest.owed.len() == 1);
+
+        ingest.store.pragma("query_only", 0);
+        fail_inserts_of(&root, "s1-u0");
+        ingest.retry(later + INSERT_RETRY_MAX, false);
+        assert!(ingest.owed.is_empty(), "the request is stored");
+        assert_eq!(waits(&root), [Some("Lorem".into())]);
+        assert!(
+            ingest.unstored.is_some(),
+            "its own failing counts from here"
+        );
+        heal_inserts(&root);
+        ingest.retry(later + INSERT_RETRY_MAX * 2, false);
+        assert_eq!(s1_uuids(&db), ["s1-u0"]);
+        assert_eq!(waits(&root), []);
+    }
+
+    /// A store that takes only some of what is owed stores up to the first
+    /// it refuses; that and all after it keep their order.
+    #[test]
+    fn a_partly_refused_try_keeps_the_rest_in_order() {
+        let mut ingest = ingest("order-partly", None);
+        let root = ingest.root.clone();
+        let db = root.join("strate.db");
+        ingest.batch(&caught_up(&root), false);
+        ingest.store.pragma("query_only", 1);
+        ingest.registry(&[appeared(), RegistryEvent::Polled { vouched_ms: None }]);
+        ingest.hook(&asks(&"Lorem ".repeat(200_000), TEN - 3_000));
+        ingest.write(Write::Links(Graph::default()));
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+
+        ingest.store.pragma("query_only", 0);
+        let pages: i64 = Store::open_reader(&db)
+            .and_then(|db| db.query_row("PRAGMA page_count", [], |r| r.get(0)))
+            .expect("pages");
+        ingest.store.pragma("max_page_count", pages + 20);
+        let now = Instant::now() + INSERT_RETRY_MAX;
+        ingest.retry(now, false);
+        ingest.publish();
+        let health = ingest.progress.health();
+        assert!(health.listed, "the poll before it is stored");
+        assert_eq!(health.writes[&Part::Hooks].cause, Cause::Full);
+        let owed: Vec<_> = ingest.owed.iter().map(Write::part).collect();
+        assert_eq!(owed, [Part::Hooks, Part::Links]);
+        assert!(s1_uuids(&db).is_empty(), "the batch waits");
+
+        ingest.store.pragma("max_page_count", pages + 10_000);
+        ingest.retry(now + INSERT_RETRY_MAX, false);
+        assert!(ingest.owed.is_empty());
+        assert_eq!(s1_uuids(&db), ["s1-u0"]);
+        assert_eq!(waits(&root), []);
+    }
+
+    /// The tool each owed write names, in order; `None` for one that is no
+    /// permission request.
+    fn owed_tools(ingest: &Ingest<impl FnMut()>) -> Vec<Option<&str>> {
+        fn tool(write: &Write) -> Option<&str> {
+            match write {
+                Write::Hook(hook) => match &hook.event {
+                    HookEvent::PermissionRequest { tool_name, .. } => tool_name.as_deref(),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        ingest.owed.iter().map(tool).collect()
+    }
+
+    /// Past the most that is kept the oldest hook goes, as a registry write
+    /// holds only what changed: one lost would leave the live sessions wrong
+    /// until a restart.
+    #[test]
+    fn a_full_queue_drops_its_oldest_hook_and_keeps_the_registrys_changes() {
+        let mut ingest = ingest("overflow-hooks", None);
+        ingest.store.pragma("query_only", 1);
+        ingest.registry(&[appeared()]);
+        for n in 1..OWED_MAX {
+            ingest.hook(&asks(&n.to_string(), TEN));
+        }
+        assert!(!ingest.overflowed);
+        ingest.hook(&asks("Lorem", TEN));
+        assert!(ingest.overflowed);
+        ingest.registry(&[appeared()]);
+        let owed = owed_tools(&ingest);
+        assert_eq!(owed.len(), OWED_MAX);
+        assert_eq!(owed[..2], [None, Some("3")], "1 and 2 went");
+        assert_eq!(owed[OWED_MAX - 2..], [Some("Lorem"), None]);
+    }
+
+    /// With no hook to drop the oldest write goes, and one that went is no
+    /// longer said to wait.
+    #[test]
+    fn a_full_queue_without_a_hook_drops_its_oldest_write() {
+        let mut ingest = ingest("overflow-registry", None);
+        ingest.store.pragma("query_only", 1);
+        ingest.hook(&asks("Lorem", TEN));
+        ingest.registry(&[appeared(), registry_error("lorem")]);
+        for _ in 1..OWED_MAX {
+            ingest.registry(&[appeared()]);
+        }
+        let first_events = |ingest: &Ingest<_>| match ingest.owed.front() {
+            Some(Write::Registry(events)) => events.len(),
+            _ => 0,
+        };
+        assert_eq!(first_events(&ingest), 2, "the hook went");
+        ingest.registry(&[appeared()]);
+        assert_eq!(ingest.owed.len(), OWED_MAX);
+        assert_eq!(first_events(&ingest), 1, "then the oldest");
+        ingest.publish();
+        let writes = ingest.progress.health().writes;
+        assert_eq!(writes.into_keys().collect::<Vec<_>>(), [Part::Registry]);
+
+        ingest.store.pragma("query_only", 0);
+        ingest.try_again(Instant::now());
+        ingest.publish();
+        let writes = ingest.progress.health().writes;
+        assert!(
+            writes.values().all(|e| !e.cause.blocks()),
+            "none waits: {writes:?}"
+        );
+        assert!(!ingest.overflowed, "the next outage says so again");
+    }
+
+    /// A failed read of the roster says only that it failed: it leaves a
+    /// roster that waits to be stored.
+    #[test]
+    fn an_owed_roster_is_replaced_by_a_newer_one_only() {
+        let mut ingest = ingest("owed-roster", None);
+        ingest.cloud_source = Some("lorem/ledger#7".parse().expect("source"));
+        let read = |comment_id| {
+            Ok(Roster {
+                comment_id,
+                written_at: "2026-12-03T10:00:00Z".into(),
+                written_at_ms: 0,
+                sessions: vec![],
+            })
+        };
+        let owed = |ingest: &Ingest<_>| -> Vec<Result<i64, String>> {
+            let read = |write: &Write| match write {
+                Write::Cloud(read, _) => read.as_ref().map(|r| r.comment_id).map_err(Clone::clone),
+                _ => Err("no roster".into()),
+            };
+            ingest.owed.iter().map(read).collect()
+        };
+        ingest.store.pragma("query_only", 1);
+        ingest.cloud(&Err("a".into()));
+        ingest.cloud(&read(1));
+        assert_eq!(owed(&ingest), [Ok(1)], "a roster replaces a failure");
+        ingest.cloud(&Err("b".into()));
+        ingest.cloud(&Err("c".into()));
+        assert_eq!(owed(&ingest), [Ok(1), Err("c".into())]);
+        ingest.cloud(&read(2));
+        assert_eq!(owed(&ingest), [Ok(2)], "and both");
+    }
+
+    /// The listing is not known while a change to it waits, also behind
+    /// another kind of write.
+    #[test]
+    fn a_listing_that_waits_to_be_stored_is_not_read() {
+        let mut ingest = ingest("owed-listing", None);
+        let listing = |ingest: &mut Ingest<_>| {
+            ingest.publish();
+            ingest.progress.health().listing()
+        };
+        ingest.registry(&[appeared(), RegistryEvent::Polled { vouched_ms: None }]);
+        assert_eq!(listing(&mut ingest), Listing::Read);
+        ingest.store.pragma("query_only", 1);
+        ingest.hook(&asks("Lorem", TEN));
+        assert_eq!(listing(&mut ingest), Listing::Read, "no change waits");
+        ingest.registry(&[appeared()]);
+        assert_eq!(listing(&mut ingest), Listing::Failing);
+        ingest.store.pragma("query_only", 0);
+        ingest.try_again(Instant::now());
+        assert_eq!(listing(&mut ingest), Listing::Read);
+    }
+
+    /// One failed poll, as when `claude` updates itself, is not said: the
+    /// notice would come and go within a second.
+    #[test]
+    fn a_registry_failure_is_said_at_the_second_failed_poll_in_a_row() {
+        let mut ingest = ingest("second-poll", None);
+        let good = RegistryEvent::Polled { vouched_ms: None };
+        ingest.registry(&[appeared(), good.clone()]);
+        for _ in 0..2 {
+            ingest.registry(&[registry_error("exit 1")]);
+            assert!(!failing(&mut ingest), "one");
+            assert_eq!(ingest.progress.health().listing(), Listing::Read);
+            ingest.registry(std::slice::from_ref(&good));
+        }
+        ingest.registry(&[registry_error("exit 1")]);
+        ingest.registry(&[registry_error("bad json")]);
+        ingest.publish();
+        let health = ingest.progress.health();
+        assert_eq!(health.registry_error.as_deref(), Some("bad json"));
+        assert_eq!(health.listing(), Listing::Failing);
+        ingest.registry(&[good]);
+        assert!(!failing(&mut ingest), "good again");
+    }
+
+    /// Runs the real loop over one stored session and hands `check` its
+    /// progress and home.
+    fn with_live_s1(name: &'static str, prepare: impl Fn(&Path), check: impl Fn(&Progress, &Path)) {
+        let mut ingest = ingest(name, None);
+        ingest.store.set_retry_after(Duration::from_millis(50));
+        let root = ingest.root.clone();
+        ingest.batch(&caught_up(&root), false);
+        prepare(&root);
+        let progress = ingest.progress.clone();
+        let (feed, batches) = unbounded();
+        feed.send(s1_batch(&root, 0, "00:00")).expect("queued");
+        let (stop, worker) = run_loop(ingest, &root, batches);
+        check(&progress, &root);
+        drop(stop);
+        worker.join().expect("loop");
+    }
+
+    #[track_caller]
+    fn until(progress: &Progress, what: &str, holds: impl Fn(&Health) -> bool) {
+        let started = Instant::now();
+        while !holds(&progress.health()) {
+            let waited = started.elapsed();
+            assert!(waited < Duration::from_secs(20), "never: {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// One session's failed cost update is said, and ends by itself: no
+    /// batch wakes the loop for its retry (#273), whether it failed alone
+    /// or took the roll-up with it.
+    #[test]
+    fn a_sessions_failed_cost_update_is_said_until_its_retry_is_good() {
+        for (name, raise) in [("costs-alone", "ABORT"), ("costs-all", "ROLLBACK")] {
+            let fail = |root: &Path| fail_s1_rollups_with(root, raise);
+            with_live_s1(name, fail, |progress, root| {
+                until(progress, "behind", |h| {
+                    h.costs_behind.as_ref().is_some_and(|c| c.sessions == 1)
+                });
+                heal_s1_rollups(root);
+                until(progress, "caught up", |h| *h == Health::default());
+            });
+        }
+    }
+
+    /// Leaves the agent model owed, and its rebuild failing on its own.
+    fn fail_model(root: &Path) {
+        rusqlite::Connection::open(root.join("strate.db"))
+            .expect("db")
+            .execute_batch(
+                "UPDATE meta SET value = '0' WHERE key = 'model';
+                 CREATE TRIGGER fail_model BEFORE INSERT ON meta WHEN NEW.key = 'model'
+                 BEGIN SELECT RAISE(ABORT, 'lorem'); END;",
+            )
+            .expect("trigger");
+    }
+
+    fn heal_model(root: &Path) {
+        rusqlite::Connection::open(root.join("strate.db"))
+            .expect("db")
+            .execute_batch("DROP TRIGGER fail_model")
+            .expect("heal");
+    }
+
+    /// An upgrade's step that keeps failing is said, and stops nothing that
+    /// doesn't need it: the engine is live, its signals go, and each live
+    /// batch has its cost, without a try of the step per batch (#244).
+    #[test]
+    fn a_failing_step_is_said_and_live_batches_go_on_without_it() {
+        let mut ingest = ingest("step-fails", None);
+        ingest.store.set_retry_after(Duration::from_secs(3600));
+        let root = ingest.root.clone();
+        fail_model(&root);
+        ingest.batch(&caught_up(&root), false);
+        assert_eq!(ingest.progress.status(), Status::Live);
+        ingest.publish();
+        let behind = ingest.progress.health().step_behind.expect("said");
+        assert_eq!(behind.step, Step::Model);
+        assert!(behind.error.message.contains("lorem"), "{behind:?}");
+        let now = Instant::now();
+        assert!(ingest.notify.take(now), "no signal waits for it");
+
+        heal_model(&root);
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+        assert!(ingest.notify.take(now), "nor the batch's");
+        let reader = Store::open_reader(root.join("strate.db")).expect("reader");
+        let run_ms = "SELECT run_ms FROM sessions WHERE session_id = 's1'";
+        let run_ms: Option<i64> = reader.query_row(run_ms, [], |r| r.get(0)).expect("s1");
+        assert_eq!(run_ms, Some(0), "s1 is rolled up");
+        ingest.publish();
+        let health = ingest.progress.health();
+        assert!(health.step_behind.is_some(), "its backoff is not over");
+        assert!(health.writes.is_empty(), "{:?}", health.writes);
+        assert!(ingest.again_wait(now).is_some(), "the clock retries it");
+    }
+
+    /// No batch is needed for a failing step to be tried again and done.
+    #[test]
+    fn a_failing_step_is_done_on_the_clock_once_it_can_be() {
+        let mut ingest = ingest("step-clock", None);
+        ingest.store.set_retry_after(Duration::from_millis(50));
+        let root = ingest.root.clone();
+        fail_model(&root);
+        let progress = ingest.progress.clone();
+        let (feed, batches) = unbounded();
+        feed.send(caught_up(&root)).expect("queued");
+        let (stop, worker) = run_loop(ingest, &root, batches);
+        until(&progress, "behind", |h| h.step_behind.is_some());
+        heal_model(&root);
+        until(&progress, "done", |h| *h == Health::default());
+        drop(stop);
+        worker.join().expect("loop");
+    }
+
+    /// A write refused for what is in it is not tried again, and holds up
+    /// none behind it.
+    #[test]
+    fn a_write_that_fails_on_its_own_is_dropped() {
+        let mut ingest = ingest("own-fault", None);
+        let root = ingest.root.clone();
+        let db = || rusqlite::Connection::open(root.join("strate.db")).expect("db");
+        db().execute_batch(
+            "CREATE TRIGGER fail_registry BEFORE INSERT ON registry
+             BEGIN SELECT RAISE(ABORT, 'lorem'); END;",
+        )
+        .expect("trigger");
+        ingest.registry(&[appeared()]);
+        assert!(ingest.owed.is_empty() && ingest.again.is_none());
+
+        ingest.store.pragma("query_only", 1);
+        ingest.registry(&[appeared()]);
+        ingest.hook(&asks("Lorem", TEN));
+        assert_eq!(ingest.owed.len(), 2);
+        ingest.store.pragma("query_only", 0);
+        ingest.try_again(Instant::now());
+        assert!(ingest.owed.is_empty() && ingest.again.is_none());
+        assert_eq!(waits(&root), [Some("Lorem".into())]);
+        assert_eq!(ingest.writes[&Part::Registry].cause, Cause::Other);
+
+        db().execute_batch("DROP TRIGGER fail_registry")
+            .expect("heal");
+        ingest.refused(Part::Hooks, &rusqlite::Error::InvalidQuery);
+        ingest.hook(&asks("Lorem", TEN));
+        assert!(
+            !ingest.writes.contains_key(&Part::Hooks),
+            "until the next good one"
+        );
+    }
+
+    /// The poll sends a change once, so one that is lost leaves the sessions
+    /// wrong whatever is stored after it: it is said until strate restarts.
+    #[test]
+    fn a_lost_registry_change_stays_said() {
+        let good = || RegistryEvent::Polled { vouched_ms: None };
+        let lost = |ingest: &mut Ingest<_>| {
+            ingest.publish();
+            let health = ingest.progress.health();
+            assert_eq!(health.listing(), Listing::Failing);
+            assert_eq!(health.writes[&Part::Registry].cause, Cause::Other);
+        };
+        let mut own = ingest("lost-own", None);
+        let db = rusqlite::Connection::open(own.root.join("strate.db")).expect("db");
+        db.execute_batch(
+            "CREATE TRIGGER fail_registry BEFORE INSERT ON registry
+             BEGIN SELECT RAISE(ABORT, 'lorem'); END;",
+        )
+        .expect("trigger");
+        own.registry(&[appeared(), good()]);
+        own.registry(&[good()]);
+        lost(&mut own);
+
+        let mut full = ingest("lost-full", None);
+        full.store.pragma("query_only", 1);
+        for _ in 0..=OWED_MAX {
+            full.registry(&[good()]);
+        }
+        full.store.pragma("query_only", 0);
+        full.try_again(Instant::now());
+        assert!(full.owed.is_empty());
+        lost(&mut full);
+    }
+
+    /// The roll-up of all that is stale waits for the engine to be live, as
+    /// settling does it in slices (#227).
+    #[test]
+    fn owed_writes_stored_before_the_engine_is_live_roll_up_nothing() {
+        let mut ingest = ingest("owed-early", None);
+        let root = ingest.root.clone();
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+        let reader = Store::open_reader(root.join("strate.db")).expect("reader");
+        let rolled = || -> i64 {
+            let sql = "SELECT count(*) FROM sessions WHERE run_ms IS NOT NULL";
+            reader.query_row(sql, [], |r| r.get(0)).expect("rolled")
+        };
+        for (live, expected) in [(false, 0), (true, 1)] {
+            ingest.progress.live.store(live, Ordering::Release);
+            ingest.store.pragma("query_only", 1);
+            ingest.hook(&asks("Lorem", TEN));
+            ingest.store.pragma("query_only", 0);
+            ingest.try_again(Instant::now());
+            assert!(ingest.owed.is_empty());
+            assert_eq!(rolled(), expected, "live: {live}");
+        }
+    }
+
+    /// Only a whole poll says which sessions are live.
+    #[test]
+    fn sessions_are_listed_once_a_whole_poll_is_stored() {
+        let mut ingest = ingest("whole-poll", None);
+        let listing = |ingest: &mut Ingest<_>| {
+            ingest.publish();
+            ingest.progress.health().listing()
+        };
+        ingest.hook(&asks("Lorem", TEN));
+        assert_eq!(listing(&mut ingest), Listing::Waiting, "a hook");
+        ingest.registry(&[appeared()]);
+        assert_eq!(listing(&mut ingest), Listing::Waiting, "part of a poll");
+        ingest.registry(&[RegistryEvent::Polled { vouched_ms: None }]);
+        assert_eq!(listing(&mut ingest), Listing::Read);
+    }
+
+    /// A roll-up that can't begin is tried again on the clock, and the first
+    /// slice stored says that writes work, with more slices left.
+    #[test]
+    fn a_refused_roll_up_is_tried_again_and_said_until_a_slice_is_stored() {
+        let mut ingest = ingest("slice-stored", None);
+        ingest.slice = Duration::ZERO;
+        let root = ingest.root.clone();
+        for sid in ["s1", "s2", "s3"] {
+            ingest.batch(&session_batch(&root, sid, 0, "00:00"), false);
+        }
+        ingest.store.pragma("query_only", 1);
+        assert!(!ingest.settle());
+        assert_eq!(ingest.writes[&Part::Costs].cause, Cause::ReadOnly);
+        assert!(ingest.again.is_some(), "on the clock");
+        ingest.store.pragma("query_only", 0);
+        assert!(!ingest.settle(), "s2 and s3 are left");
+        assert!(ingest.writes.is_empty(), "a slice is stored");
+        assert!(!ingest.settle(), "s3 is left");
+        ingest.store.pragma("query_only", 1);
+        assert!(!ingest.settle());
+        assert!(ingest.writes.contains_key(&Part::Costs));
+        ingest.store.pragma("query_only", 0);
+        assert!(ingest.settle(), "none is left");
+        assert!(ingest.writes.is_empty(), "the last slice is stored");
+    }
+
+    /// Settling goes through every stale session, so a failing one's own
+    /// retry adds nothing until it is done.
+    #[test]
+    fn a_failing_session_wakes_the_loop_only_once_settled() {
+        let mut ingest = ingest("settling-wait", None);
+        let root = ingest.root.clone();
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+        fail_s1_rollups_with(&root, "ABORT");
+        ingest.store.roll_up().expect("s1 alone fails");
+        ingest.settling = Settling::Running;
+        assert_eq!(ingest.again_wait(Instant::now()), None);
+        ingest.settling = Settling::Idle;
+        assert!(ingest.again_wait(Instant::now()).is_some());
+    }
+
+    /// The costs that are behind are told with the error of a session that
+    /// is still failing, and end with the last one that is stale.
+    #[test]
+    fn costs_behind_tell_only_of_sessions_still_failing() {
+        let mut ingest = ingest("behind-whose", None);
+        let root = ingest.root.clone();
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+        ingest.batch(&session_batch(&root, "s2", 0, "00:00"), false);
+        fail_s1_rollups_with(&root, "ABORT");
+        let db = rusqlite::Connection::open(root.join("strate.db")).expect("db");
+        db.execute_batch(
+            "CREATE TRIGGER fail_s2 BEFORE UPDATE OF run_ms ON sessions
+             WHEN NEW.session_id = 's2' BEGIN SELECT RAISE(ABORT, 'ipsum'); END;",
+        )
+        .expect("trigger");
+        ingest.store.roll_up().expect("each fails alone");
+        assert_eq!(ingest.store.costs_behind().expect("behind").sessions, 2);
+
+        db.execute_batch("DROP TRIGGER fail_s2").expect("heal");
+        ingest.batch(&session_batch(&root, "s2", 10, "00:30"), false);
+        ingest.store.roll_up().expect("s2 is good");
+        let behind = ingest.store.costs_behind().expect("s1 is");
+        assert_eq!(behind.sessions, 1);
+        assert!(behind.error.contains("lorem"), "{behind:?}");
+
+        let unmark = "DELETE FROM meta WHERE key = 'rollup_stale:s1'";
+        assert_eq!(db.execute(unmark, []).expect("no longer stale"), 1);
+        ingest.store.roll_up().expect("nothing to do");
+        assert_eq!(ingest.store.costs_behind(), None);
+    }
+
+    /// The time a batch is refused with every other write is not its own
+    /// failing: it is given up only for what comes after.
+    #[test]
+    fn a_batch_is_not_given_up_for_the_time_the_store_took_no_write() {
+        let mut ingest = ingest("not-its-own", None);
+        let root = ingest.root.clone();
+        ingest.store.pragma("query_only", 1);
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+        let blocked = Instant::now() + INSERT_GIVE_UP * 2;
+        ingest.retry_insert(blocked, false);
+        ingest.store.pragma("query_only", 0);
+        fail_inserts_of(&root, "s1-u0");
+        ingest.retry_insert(blocked + INSERT_RETRY_MAX, false);
+        assert!(ingest.unstored.is_some(), "30 s of its own");
+        ingest.retry_insert(blocked + INSERT_GIVE_UP, false);
+        assert!(ingest.unstored.is_none(), "then it is");
+    }
+
+    #[test]
+    fn the_wait_for_owed_writes_doubles_up_to_its_cap() {
+        let mut ingest = ingest("again-cap", None);
+        ingest.store.pragma("query_only", 1);
+        ingest.registry(&[appeared()]);
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            let again = ingest.again.as_ref().expect("owed");
+            waits.push(again.after.as_secs());
+            ingest.try_again(again.at);
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30]);
+    }
+
+    /// A roll-up that failed as a whole is retried without a batch too.
+    #[test]
+    fn a_failed_roll_up_is_said_until_a_good_one() {
+        let fail = |root: &Path| fail_s1_rollups_with(root, "ROLLBACK");
+        with_live_s1("rollup-said", fail, |progress, root| {
+            until(progress, "failed", |h| h.writes.contains_key(&Part::Costs));
+            heal_s1_rollups(root);
+            until(progress, "good", |h| *h == Health::default());
+        });
+    }
+
+    /// While the store takes no write, each kind is kept in order, the
+    /// latest roster or graph only; the first good try stores them all.
+    #[test]
+    fn a_read_only_store_owes_its_writes_until_it_takes_them() {
+        let mut ingest = ingest("owed", None);
+        let root = ingest.root.clone();
+        ingest.batch(&caught_up(&root), false);
+        ingest.store.pragma("query_only", 1);
+        ingest.registry(&[appeared(), RegistryEvent::Polled { vouched_ms: None }]);
+        for _ in 0..2 {
+            ingest.write(Write::Links(Graph::default()));
+        }
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+        ingest.publish();
+        let writes = ingest.progress.health().writes;
+        for part in [Part::Registry, Part::Transcripts] {
+            assert_eq!(writes[&part].cause, Cause::ReadOnly, "{part:?}");
+        }
+        assert_eq!(ingest.owed.len(), 2, "one graph");
+        assert!(!ingest.progress.health().listed);
+
+        let now = Instant::now();
+        ingest.try_again(now);
+        let again = ingest.again.as_ref().expect("still owed");
+        assert_eq!(again.after, INSERT_RETRY * 2, "backs off");
+        // Not the batch's fault, however long it lasts.
+        ingest.retry_insert(now + INSERT_GIVE_UP * 2, false);
+        assert!(ingest.unstored.is_some(), "never dropped for it");
+
+        ingest.store.pragma("query_only", 0);
+        ingest.try_again(now);
+        assert!(ingest.owed.is_empty() && ingest.again.is_none());
+        let due = ingest.unstored.as_ref().expect("kept").at;
+        assert!(due <= now, "the batch is due with them");
+        ingest.retry_insert(now, false);
+        ingest.publish();
+        let health = ingest.progress.health();
+        assert!(health.writes.is_empty(), "{health:?}");
+        assert!(health.listed);
+        assert!(ingest.notify.take(Instant::now()), "signalled");
+    }
+
+    #[test]
+    fn a_full_store_is_said_as_full() {
+        let mut ingest = ingest("full", None);
+        let root = ingest.root.clone();
+        ingest.store.pragma("max_page_count", 1);
+        let mut from = 0;
+        while ingest.unstored.is_none() {
+            assert!(from < 5_000, "never full");
+            ingest.batch(&s1_batch(&root, from, "00:00"), false);
+            from += 1;
+        }
+        assert_eq!(ingest.writes[&Part::Transcripts].cause, Cause::Full);
+    }
+
+    /// Another build opens the store while this one runs: this one says so,
+    /// stores nothing more and keeps what it had to, for the case that the
+    /// store is its own again.
+    #[test]
+    fn a_store_another_build_took_over_is_said_and_left_alone() {
+        let mut ingest = ingest("taken-over", None);
+        let root = ingest.root.clone();
+        ingest.batch(&caught_up(&root), false);
+        let db = rusqlite::Connection::open(root.join("strate.db")).expect("db");
+        db.execute_batch("UPDATE meta SET value = '99' WHERE key = 'pricing_logic'")
+            .expect("taken over");
+        ingest.registry(&[appeared(), RegistryEvent::Polled { vouched_ms: None }]);
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+        ingest.retry_insert(Instant::now() + INSERT_GIVE_UP * 2, false);
+        ingest.publish();
+        let writes = ingest.progress.health().writes;
+        for part in [Part::Registry, Part::Transcripts] {
+            assert_eq!(writes[&part].cause, Cause::TakenOver, "{part:?}");
+        }
+        assert!(ingest.unstored.is_some(), "never dropped for it");
+        let events = || db.query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0));
+        assert_eq!(events(), Ok(0));
+
+        db.execute_batch("UPDATE meta SET value = '1' WHERE key = 'pricing_logic'")
+            .expect("its own again");
+        ingest.try_again(Instant::now());
+        ingest.retry_insert(Instant::now(), false);
+        ingest.publish();
+        assert!(ingest.progress.health().writes.is_empty());
+        assert_eq!(events(), Ok(1));
+    }
+
+    /// The loop gives the -wal back by itself once the reader that kept it
+    /// is done, with nothing more to store.
+    #[test]
+    fn an_idle_engine_gives_the_wal_back() {
+        let mut ingest = ingest("wal", None);
+        let root = ingest.root.clone();
+        ingest.store.set_wal_limit(0);
+        let size = || std::fs::metadata(root.join("strate.db-wal")).map_or(0, |wal| wal.len());
+        let reader = rusqlite::Connection::open(root.join("strate.db")).expect("reader");
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM events;")
+            .expect("reading");
+        let (batches_tx, batches) = unbounded();
+        let (stop, worker) = run_loop(ingest, &root, batches);
+        // Not caught up, so no discovery wakes the loop.
+        batches_tx.send(s1_batch(&root, 0, "00:00")).expect("sent");
+        // The first try is over by then, and only its next one is to come.
+        thread::sleep(Duration::from_millis(2_500));
+        assert!(size() > 0, "the reader keeps it");
+        reader.execute_batch("COMMIT").expect("done reading");
+        let started = Instant::now();
+        while size() > 0 {
+            assert!(started.elapsed() < Duration::from_secs(20), "never");
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop((stop, batches_tx));
+        worker.join().expect("stopped");
     }
 }

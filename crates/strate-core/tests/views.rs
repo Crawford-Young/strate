@@ -11,7 +11,7 @@ use strate_core::discovery::{AgentRef, Graph, Link, SubagentMeta, SubagentNode, 
 use strate_core::hooks::{Hook, HookEvent};
 use strate_core::registry::{RegistryEvent, parse_snapshot};
 use strate_core::store::Store;
-use strate_core::store::views::{self, AgentState, GraphAgent, GraphEdge, Workstream};
+use strate_core::store::views::{self, AgentState, GraphAgent, GraphEdge, Tab};
 use strate_core::tail::{Batch, TailEvent};
 
 mod common;
@@ -209,7 +209,7 @@ fn fill(store: &mut Store) {
 const ALPHA: &str = "issue_alpha-1";
 const BETA: &str = "issue_beta-2";
 
-fn by_name<'a>(rows: &'a [Workstream], name: &str) -> &'a Workstream {
+fn by_name<'a>(rows: &'a [Tab], name: &str) -> &'a Tab {
     rows.iter()
         .find(|w| w.name == name)
         .unwrap_or_else(|| panic!("no tab {name}: {rows:?}"))
@@ -226,11 +226,11 @@ fn close(a: Option<f64>, b: f64) -> bool {
 
 #[test]
 fn tabs_carry_cost_state_needs_you_and_the_session_to_draw() {
-    let temp = Temp::new("workstreams");
+    let temp = Temp::new("tabs");
     let (mut store, reader) = temp.open();
     fill(&mut store);
 
-    let rows = views::workstreams(&reader).expect("workstreams");
+    let rows = views::tabs(&reader).expect("tabs");
     assert_eq!(rows.len(), 2, "{rows:?}");
     let alpha = by_name(&rows, ALPHA);
     let beta = by_name(&rows, BETA);
@@ -265,12 +265,9 @@ fn tabs_carry_cost_state_needs_you_and_the_session_to_draw() {
     assert_eq!(beta.needs_you, 1);
     assert!(close(beta.cost_usd, cost(10, 0)));
 
-    let costs = views::workstream_costs(&reader).expect("costs");
+    let costs = views::tab_costs(&reader).expect("costs");
     assert_eq!(costs.len(), 2);
-    let alpha_cost = costs
-        .iter()
-        .find(|c| c.workstream == alpha.id)
-        .expect("alpha $");
+    let alpha_cost = costs.iter().find(|c| c.tab == alpha.id).expect("alpha $");
     assert!(close(alpha_cost.cost_usd, alpha_usd));
 }
 
@@ -279,7 +276,7 @@ fn needs_you_rows_name_their_tab() {
     let temp = Temp::new("needs-you");
     let (mut store, reader) = temp.open();
     fill(&mut store);
-    let rows = views::workstreams(&reader).expect("workstreams");
+    let rows = views::tabs(&reader).expect("tabs");
     let (alpha, beta) = (by_name(&rows, ALPHA).id, by_name(&rows, BETA).id);
 
     let needs = views::needs_you(&reader).expect("needs_you");
@@ -291,7 +288,7 @@ fn needs_you_rows_name_their_tab() {
                 n.session_id.as_deref(),
                 n.agent_id.as_deref(),
                 n.waiting_for.as_deref(),
-                n.workstream,
+                n.tab,
             )
         })
         .collect();
@@ -322,7 +319,7 @@ fn the_live_graph_is_the_live_session_only_with_states_and_context() {
     let temp = Temp::new("live-graph");
     let (mut store, reader) = temp.open();
     fill(&mut store);
-    let rows = views::workstreams(&reader).expect("workstreams");
+    let rows = views::tabs(&reader).expect("tabs");
     let alpha = by_name(&rows, ALPHA).id;
 
     let graph = views::live_graph(&reader, alpha)
@@ -372,6 +369,228 @@ fn the_live_graph_is_the_live_session_only_with_states_and_context() {
     );
 }
 
+/// The second read keeps what [`views::live_graph`] leaves to the Audit
+/// (#245): a finished worker reads done under its dispatcher, and the worker
+/// it dispatched stays under it.
+#[test]
+fn the_graph_with_done_keeps_finished_workers_under_their_dispatchers() {
+    let temp = Temp::new("with-done");
+    let (mut store, reader) = temp.open();
+    fill(&mut store);
+    store
+        .ingest(&batch(
+            "s-alpha/subagents/agent-a3.jsonl",
+            &[reply("u7", "2026-10-08T10:00:25.000Z", 2000, 0, &[])],
+        ))
+        .expect("a3");
+    let mut a3 = dispatched("s-alpha", "a3", "toolu_3");
+    a3.link = Link::Dispatch {
+        parent: AgentRef::Subagent {
+            session_id: "s-alpha".into(),
+            agent_id: "a1".into(),
+        },
+        tool_use_id: "toolu_3".into(),
+    };
+    store
+        .ingest_graph(&Graph {
+            subagents: vec![a3],
+            ..Graph::default()
+        })
+        .expect("graph");
+    let rows = views::tabs(&reader).expect("tabs");
+    let alpha = by_name(&rows, ALPHA).id;
+
+    let graph = views::live_graph_with_done(&reader, alpha)
+        .expect("query")
+        .expect("a graph");
+    let drawn: Vec<(Option<&str>, AgentState)> = graph
+        .agents
+        .iter()
+        .map(|a| (a.agent_id.as_deref(), a.state))
+        .collect();
+    // Still the drawn link only: never s-old's a0.
+    assert_eq!(
+        drawn,
+        [
+            (None, AgentState::Working),
+            (Some("a1"), AgentState::Done),
+            (Some("a2"), AgentState::NeedsYou),
+            (Some("a3"), AgentState::Working),
+        ]
+    );
+    let [head, a1, a2, a3]: [i64; 4] = std::array::from_fn(|i| graph.agents[i].id);
+    let edge = |parent, child| GraphEdge {
+        kind: "dispatch".into(),
+        parent,
+        child,
+    };
+    assert_eq!(graph.edges, [edge(head, a1), edge(head, a2), edge(a1, a3)]);
+    assert_eq!(graph.agents[3].parent, Some(a1));
+
+    // The live read is as before: no a1, and a3 moves up past it.
+    let live = views::live_graph(&reader, alpha)
+        .expect("query")
+        .expect("a graph");
+    let ids: Vec<i64> = live.agents.iter().map(|a| a.id).collect();
+    assert_eq!(ids, [head, a2, a3]);
+    assert_eq!(live.edges, [edge(head, a2), edge(head, a3)]);
+
+    assert_eq!(
+        views::live_graph_with_done(&reader, 9999).expect("query"),
+        None
+    );
+}
+
+/// A SubagentStop for a worker with no transcript stored has nothing to
+/// show but its id, so no blank node is drawn for it (#244), until its
+/// transcript is.
+#[test]
+fn a_stop_of_a_worker_not_stored_draws_no_node() {
+    let temp = Temp::new("stop-unknown");
+    let (mut store, reader) = temp.open();
+    fill(&mut store);
+    let rows = views::tabs(&reader).expect("tabs");
+    let alpha = by_name(&rows, ALPHA).id;
+    let drawn = || -> Vec<Option<String>> {
+        let graph = views::live_graph_with_done(&reader, alpha).expect("query");
+        let agents = graph.expect("a graph").agents;
+        agents.into_iter().map(|a| a.agent_id).collect()
+    };
+    let before = drawn();
+    store
+        .apply_hook(&Hook {
+            received_ms: 1_791_453_630_000,
+            event: HookEvent::SubagentStop {
+                session_id: "s-alpha".into(),
+                agent_id: "a9".into(),
+                agent_type: None,
+            },
+        })
+        .expect("stop");
+    assert_eq!(drawn(), before);
+
+    store
+        .ingest(&batch(
+            "s-alpha/subagents/agent-a9.jsonl",
+            &[reply("u9", "2026-10-08T10:00:25.000Z", 2000, 0, &[])],
+        ))
+        .expect("a9");
+    assert_eq!(drawn().last(), Some(&Some("a9".into())), "stored: drawn");
+}
+
+/// The same read past a `/clear` and into a spawned unit (#244): p1 then p2
+/// are one live process, whose p2 spawned the live unit u and whose
+/// finished worker w2 spawned the live unit v. Of the drawn links it keeps
+/// a finished teammate (its lead is p1's orchestrator), one that rests, and
+/// each unit's finished worker; of p1, not drawn, nothing.
+#[test]
+fn the_graph_with_done_keeps_teammates_and_unit_workers_but_no_earlier_links() {
+    let temp = Temp::new("with-done-tree");
+    let (_store, reader) = temp.open();
+    Connection::open(temp.db())
+        .expect("db")
+        .execute_batch(
+            r"INSERT INTO sessions (session_id, process_root, started_at) VALUES
+                  ('p1', 'p1', '2026-10-07T10:00:00.000Z'),
+                  ('p2', 'p1', '2026-10-07T11:00:00.000Z'),
+                  ('u', 'u', '2026-10-07T11:10:00.000Z'),
+                  ('v', 'v', '2026-10-07T11:20:00.000Z');
+              INSERT INTO agents (id, session_id, agent_id, kind, hook_state, hook_at_ms,
+                      finished) VALUES
+                  (1, 'p1', NULL, 'orchestrator', NULL, NULL, NULL),
+                  (2, 'p2', NULL, 'orchestrator', NULL, NULL, NULL),
+                  (3, 'p1', 'w1', 'subagent', NULL, NULL, 1),
+                  (4, 'p2', 'w2', 'subagent', NULL, NULL, 1),
+                  (5, 'p2', 'm1', 'teammate', NULL, NULL, 1),
+                  (6, 'p2', 'm2', 'teammate', 'idle', 1791374400000, NULL),
+                  (7, 'u', NULL, 'orchestrator', NULL, NULL, NULL),
+                  (8, 'u', 'w3', 'subagent', NULL, NULL, 1),
+                  (9, 'v', NULL, 'orchestrator', NULL, NULL, NULL);
+              INSERT INTO edges (kind, parent, child, tool_use_id) VALUES
+                  ('dispatch', 1, 3, 't1'), ('dispatch', 2, 4, 't2'),
+                  ('teammate', 1, 5, NULL), ('teammate', 2, 6, NULL),
+                  ('message', 2, 7, NULL), ('dispatch', 7, 8, 't3'), ('message', 4, 9, NULL);
+              INSERT INTO registry (key, kind, session_id, cwd, started_at_ms, status,
+                      first_seen_ms, last_seen_ms) VALUES
+                  ('pid:1:1', 'interactive', 'p2', '/work/x', 1, 'busy', 1, 1),
+                  ('pid:2:1', 'interactive', 'u', '/work/x', 1, 'busy', 1, 1),
+                  ('pid:3:1', 'interactive', 'v', '/work/x', 1, 'busy', 1, 1);
+              INSERT INTO events (session_id, agent_id, type, timestamp, file, byte_offset, raw)
+              VALUES ('p1', NULL, NULL, NULL, 'p1', 0, '{}'),
+                  ('p2', NULL, NULL, NULL, 'p2', 0, '{}'), ('u', NULL, NULL, NULL, 'u', 0, '{}'),
+                  ('v', NULL, NULL, NULL, 'v', 0, '{}'),
+                  ('p2', 'm2', 'assistant', '2026-10-07T11:05:00.000Z', 'm2', 0, '{}');",
+        )
+        .expect("seed");
+
+    type Drawn = (i64, AgentState, Option<i64>);
+    let drawn = |graph: views::LiveGraph| -> Vec<Drawn> {
+        let agents = graph.agents.iter();
+        agents.map(|a| (a.id, a.state, a.parent)).collect()
+    };
+    let with_done = views::live_graph_with_done(&reader, 1)
+        .expect("query")
+        .expect("a graph");
+    assert_eq!(with_done.session_id, "p2");
+    assert_eq!(
+        drawn(with_done),
+        [
+            (2, AgentState::Working, None),
+            (4, AgentState::Done, Some(2)),
+            (5, AgentState::Done, Some(2)),
+            (6, AgentState::Done, Some(2)),
+            (7, AgentState::Working, Some(2)),
+            (8, AgentState::Done, Some(7)),
+            (9, AgentState::Working, Some(4)),
+        ]
+    );
+    let live = views::live_graph(&reader, 1)
+        .expect("query")
+        .expect("a graph");
+    assert_eq!(
+        drawn(live),
+        [
+            (2, AgentState::Working, None),
+            (7, AgentState::Working, Some(2)),
+            (9, AgentState::Working, Some(2)),
+        ]
+    );
+}
+
+/// A spawned unit's teammate whose lead is the unit's link before a `/clear`
+/// (#244) hangs under the unit's drawn orchestrator, even with no record of
+/// that link stored: not under the tab's, which spawned the unit.
+#[test]
+fn a_units_teammate_of_an_earlier_link_with_no_records_stays_in_the_unit() {
+    let temp = Temp::new("unit-lead-unstored");
+    let (_store, reader) = temp.open();
+    Connection::open(temp.db())
+        .expect("db")
+        .execute_batch(
+            r"INSERT INTO sessions (session_id, process_root, started_at) VALUES
+                  ('p', 'p', '2026-10-07T10:00:00.000Z'),
+                  ('u1', 'u1', NULL),
+                  ('u2', 'u1', '2026-10-07T11:00:00.000Z');
+              INSERT INTO agents (id, session_id, agent_id, kind) VALUES
+                  (1, 'p', NULL, 'orchestrator'), (2, 'u1', NULL, 'orchestrator'),
+                  (3, 'u2', NULL, 'orchestrator'), (4, 'u2', 'm1', 'teammate');
+              INSERT INTO edges (kind, parent, child) VALUES
+                  ('message', 1, 3), ('teammate', 2, 4);
+              INSERT INTO registry (key, kind, session_id, cwd, started_at_ms, status,
+                      first_seen_ms, last_seen_ms) VALUES
+                  ('pid:1:1', 'interactive', 'p', '/work/x', 1, 'busy', 1, 1),
+                  ('pid:2:1', 'interactive', 'u2', '/work/x', 1, 'busy', 1, 1);
+              INSERT INTO events (session_id, file, byte_offset, raw) VALUES
+                  ('p', 'p', 0, '{}'), ('u2', 'u2', 0, '{}');",
+        )
+        .expect("seed");
+    let graph = views::live_graph(&reader, 1)
+        .expect("query")
+        .expect("a graph");
+    let drawn: Vec<(i64, Option<i64>)> = graph.agents.iter().map(|a| (a.id, a.parent)).collect();
+    assert_eq!(drawn, [(1, None), (3, Some(1)), (4, Some(3))]);
+}
+
 #[test]
 fn a_tab_with_no_live_link_draws_its_latest_link_as_done() {
     let temp = Temp::new("ended");
@@ -399,7 +618,7 @@ fn a_tab_with_no_live_link_draws_its_latest_link_as_done() {
         ))
         .expect("a2 moves on");
 
-    let rows = views::workstreams(&reader).expect("workstreams");
+    let rows = views::tabs(&reader).expect("tabs");
     let alpha = by_name(&rows, ALPHA);
     assert!(!alpha.live);
     assert_eq!(alpha.state, AgentState::Done);
@@ -425,7 +644,7 @@ fn stale_and_finished_registry_entries_are_not_live() {
     let temp = Temp::new("not-live");
     let (mut store, reader) = temp.open();
     fill(&mut store);
-    // A new run's first poll lists beta-2 and a finished background run in
+    // A new run's first two polls list beta-2 and a finished background run in
     // alpha's session; alpha-1's process ended while nothing polled.
     let finished = appeared(
         r#"{"id":"bg-9","cwd":"/work/alpha","kind":"background","startedAt":1791000003000,
@@ -438,9 +657,9 @@ fn stale_and_finished_registry_entries_are_not_live() {
                 keys: vec!["id:bg-9".into(), "pid:4102:1791000000000".into()],
             },
         ])
-        .expect("first poll");
+        .expect("first polls");
 
-    let rows = views::workstreams(&reader).expect("workstreams");
+    let rows = views::tabs(&reader).expect("tabs");
     let alpha = by_name(&rows, ALPHA);
     assert!(!alpha.live);
     assert!(by_name(&rows, BETA).live);
@@ -485,7 +704,7 @@ fn a_listed_session_has_its_tab_before_its_transcript_is_ingested() {
         .expect("registry");
 
     let tabs = || {
-        let rows = views::workstreams(&reader).expect("workstreams");
+        let rows = views::tabs(&reader).expect("tabs");
         rows.into_iter()
             .map(|w| (w.session_id.expect("session"), (w.id, w.live, w.state)))
             .collect::<std::collections::BTreeMap<_, _>>()
@@ -504,7 +723,7 @@ fn a_listed_session_has_its_tab_before_its_transcript_is_ingested() {
     assert_eq!(graph.agents[0].name.as_deref(), Some("alpha-1"));
     let waits = views::needs_you(&reader).expect("needs_you");
     assert_eq!(waits.len(), 1);
-    assert_eq!(waits[0].workstream, Some(beta));
+    assert_eq!(waits[0].tab, Some(beta));
 
     store
         .ingest(&batch(
@@ -521,7 +740,7 @@ fn registry_states_map_to_agent_states() {
     let (mut store, reader) = temp.open();
     fill(&mut store);
     let alpha = |reader: &Connection| {
-        let rows = views::workstreams(reader).expect("workstreams");
+        let rows = views::tabs(reader).expect("tabs");
         let id = by_name(&rows, ALPHA).id;
         views::live_graph(reader, id)
             .expect("query")
@@ -595,7 +814,7 @@ fn a_tabs_header_with_its_latest_link_drawn_sums_the_whole_chain() {
     let temp = Temp::new("renamed");
     let (mut store, reader) = temp.open();
     load_workstreams_home(&mut store);
-    let rows = views::workstreams(&reader).expect("workstreams");
+    let rows = views::tabs(&reader).expect("tabs");
     assert_eq!(rows.len(), 4, "{rows:?}");
     for tab in &rows {
         let graph = views::live_graph(&reader, tab.id)
@@ -663,7 +882,7 @@ fn a_background_dispatch_runs_until_its_task_notification_not_its_launch_result(
         )])
         .expect("live");
     let workers = |reader: &Connection| -> Vec<String> {
-        let rows = views::workstreams(reader).expect("workstreams");
+        let rows = views::tabs(reader).expect("tabs");
         let graph = views::live_graph(reader, rows[0].id)
             .expect("query")
             .expect("a graph");

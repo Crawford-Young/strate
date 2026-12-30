@@ -1,9 +1,9 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { NeedsYou, Workstream } from './api'
+import type { NeedsYou, Tab } from './api'
 import { NeedsYouChip } from './NeedsYouChip'
 
-function ws(over: Partial<Workstream> & Pick<Workstream, 'id' | 'name'>): Workstream {
+function makeTab(over: Partial<Tab> & Pick<Tab, 'id' | 'name'>): Tab {
   return {
     fallback: false,
     costUsd: null,
@@ -30,7 +30,7 @@ function wait(over: Partial<NeedsYou>): NeedsYou {
     agentId: null,
     waitingFor: null,
     sinceMs: null,
-    workstream: null,
+    tab: null,
     bgId: null,
     ...over,
   }
@@ -39,17 +39,17 @@ function wait(over: Partial<NeedsYou>): NeedsYou {
 const NOW = Date.parse('2026-10-15T12:00:00Z')
 const minutesAgo = (m: number) => NOW - m * 60_000
 
-const director = ws({ id: 1, name: 'director-strate', live: true })
-const ticket = ws({ id: 2, name: 'ticket-strate-68', live: true })
-const unit = ws({ id: 3, name: 'ticket-strate-67', live: true, director: 1 })
-const blocked = ws({ id: 4, name: 'dog-eat-dog-18' })
+const director = makeTab({ id: 1, name: 'director-strate', live: true })
+const ticket = makeTab({ id: 2, name: 'ticket-strate-68', live: true })
+const unit = makeTab({ id: 3, name: 'ticket-strate-67', live: true, director: 1 })
+const blocked = makeTab({ id: 4, name: 'dog-eat-dog-18' })
 const sessions = [director, ticket, unit, blocked]
 
 const tabbed = wait({
   sessionId: 's-2',
   waitingFor: 'permission: Bash',
   sinceMs: minutesAgo(4),
-  workstream: 2,
+  tab: 2,
 })
 const hook = wait({
   source: 'hook',
@@ -57,15 +57,15 @@ const hook = wait({
   agentId: 'a-9',
   waitingFor: 'permission: Edit',
   sinceMs: minutesAgo(2),
-  workstream: 3,
+  tab: 3,
 })
-const tabless = wait({ sessionId: '7f3a9c1e-0000', sinceMs: minutesAgo(66), workstream: 4 })
+const tabless = wait({ sessionId: '7f3a9c1e-0000', sinceMs: minutesAgo(66), tab: 4 })
 
 // A background job parked on the user: its registry short id, not its session, is what attaches.
 const parked = wait({
   sessionId: 's-parked-0000',
   sinceMs: minutesAgo(30),
-  workstream: 4,
+  tab: 4,
   bgId: 'abcd1234',
 })
 
@@ -127,7 +127,7 @@ describe('the list', () => {
   it('lists every wait longest first, one with no start last', () => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
     vi.setSystemTime(NOW)
-    const unknown = wait({ source: 'hook', sessionId: 's-2', agentId: 'a-1', workstream: 2 })
+    const unknown = wait({ source: 'hook', sessionId: 's-2', agentId: 'a-1', tab: 2 })
     show([unknown, hook, tabbed, tabless])
     open()
     expect(rows().map((r) => r.textContent)).toEqual([
@@ -138,7 +138,7 @@ describe('the list', () => {
     ])
   })
 
-  it('names a wait with no known workstream by its session, or as unknown with none', () => {
+  it('names a wait with no known tab by its session, or as unknown with none', () => {
     show([wait({ sessionId: 'abcdef0123456789' }), wait({ source: 'hook' })])
     open()
     expect(within(row(0)).getByText('session abcdef01')).toBeInTheDocument()
@@ -157,7 +157,7 @@ describe('the list', () => {
         source: 'cloud',
         sessionId: 'session_lorem2',
         waitingFor: 'Lorem repo director',
-        workstream: -1,
+        tab: -1,
       }),
     ])
     open()
@@ -308,7 +308,7 @@ describe('row actions', () => {
   })
 
   it('still goes to the tab of a parked job that has one', () => {
-    show([wait({ ...parked, workstream: 2 })])
+    show([wait({ ...parked, tab: 2 })])
     open()
     expect(within(row(0)).getByText('parked')).toBeInTheDocument()
     expect(

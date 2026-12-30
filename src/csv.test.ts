@@ -180,6 +180,43 @@ describe('toCsv', () => {
     )
   })
 
+  // The last four are full width, which a spreadsheet in an East Asian locale reads as the others.
+  const OPERATORS = ['=', '+', '-', '@', '\uFF1D', '\uFF0B', '\uFF0D', '\uFF20']
+
+  it.each([...OPERATORS, '\t', '\r', '\n'])('guards a name that opens with %j', (first) => {
+    const label = `${first}plain`
+    expect(toCsv(audit([node('issue', '1', {}, [], { label })]))).toContain(`'${label}`)
+  })
+
+  // Escapes, since most of these don't show: tab, line feed, NUL, unit separator, no-break space,
+  // ideographic space, line separator, zero-width space, byte order mark.
+  it.each([
+    ' ',
+    '   ',
+    '\t',
+    '\n',
+    '\u0000',
+    '\u001F',
+    '\u00A0',
+    '\u3000',
+    '\u2028',
+    '\u200B',
+    '\uFEFF',
+    ' \u00A0\t',
+  ])('guards a formula behind the blanks %j, which a spreadsheet trims', (blank) => {
+    for (const operator of OPERATORS) {
+      const label = `${blank}${operator}SUM(A1)`
+      expect(toCsv(audit([node('issue', '1', {}, [], { label })]))).toContain(`'${label}`)
+    }
+  })
+
+  it.each([' plain', '\u00A0plain', '  a = b', 'a-b', ' '])(
+    'leaves the ordinary name %j as it is',
+    (label) => {
+      expect(toCsv(audit([node('issue', '1', {}, [], { label })]))).toContain(`issue,${label},`)
+    },
+  )
+
   it('is only a header, with one path column, for an empty rollup', () => {
     const rows = lines(toCsv(audit([])))
     expect(rows).toHaveLength(1)

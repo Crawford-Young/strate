@@ -17,13 +17,13 @@
 //! cloud agent has none ([`GraphAgent::cost_usd`] and the context fields
 //! are `None`, never 0).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 use super::model::{ChargeSource, Lane};
-use super::views::{AgentState, GraphAgent, GraphEdge, LiveGraph, NeedsYou, Workstream};
+use super::views::{AgentState, GraphAgent, GraphEdge, LiveGraph, NeedsYou, Tab};
 use super::{Result, Store};
 use crate::charge::parse_agent_name;
 use crate::cloud::{Roster, STALE_AFTER, Status};
@@ -56,12 +56,70 @@ impl CloudRoster {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudAgent {
-    pub status: Status,
-    /// Its claude.ai/code page; `None` when the roster gives none.
+    /// `None` for a launched session the roster does not list (#113): how it
+    /// is doing is unknown. [`GraphAgent::state`] is then a neutral
+    /// [`AgentState::Idle`], which a host must not show as idle.
+    pub status: Option<Status>,
+    /// Its claude.ai/code page; `None` when neither the roster nor its
+    /// launch gives one.
     pub url: Option<String>,
     pub tags: Vec<String>,
-    /// When the roster last saw it change, as written.
-    pub updated_at: String,
+    /// When the roster last saw it change, as written; `None` as `status`.
+    pub updated_at: Option<String>,
+}
+
+/// What is known of one cloud session, from the roster or its launch.
+pub(super) struct Session {
+    pub session_id: String,
+    pub title: String,
+    pub model: Option<String>,
+    pub state: AgentState,
+    pub cloud: CloudAgent,
+}
+
+impl Session {
+    /// It as agent `id` under `parent`.
+    pub fn node(self, id: i64, parent: Option<i64>) -> GraphAgent {
+        let parsed = parse_agent_name(&self.title);
+        let charge = parsed.as_ref().map(|p| p.charge.clone());
+        GraphAgent {
+            id,
+            agent_id: None,
+            kind: "orchestrator".into(),
+            name: Some(self.title),
+            agent_type: None,
+            description: None,
+            model: self.model,
+            state: self.state,
+            cost_usd: None,
+            context_tokens: None,
+            context_pct: None,
+            parent,
+            session_id: self.session_id,
+            role: parsed.as_ref().and_then(|p| p.role.clone()),
+            lane: Lane::Cloud,
+            charge_key: parsed.map(|p| p.key),
+            charge_source: if charge.is_some() {
+                ChargeSource::Name
+            } else {
+                ChargeSource::Unlinked
+            },
+            charge,
+            links: Vec::new(),
+            cwd: None,
+            git_branch: None,
+            cloud: Some(self.cloud),
+        }
+    }
+}
+
+/// Every session the roster lists, by its session id.
+pub(super) fn listed(conn: &Connection) -> Result<HashMap<String, Session>> {
+    let rows = Forest::read(conn)?.rows;
+    Ok(rows
+        .iter()
+        .map(|row| (row.session_id.clone(), row.session()))
+        .collect())
 }
 
 impl Store {
@@ -125,13 +183,14 @@ impl Store {
     /// Records a failed read of `source` at `now_ms`, keeping the last good
     /// roster.
     pub fn cloud_record_error(&mut self, source: &str, error: &str, now_ms: i64) -> Result<()> {
-        self.conn.execute(
+        let tx = self.transaction()?;
+        tx.tx.execute(
             "INSERT INTO cloud_roster (id, source, checked_at_ms, error) VALUES (1, ?1, ?2, ?3)
              ON CONFLICT (id) DO UPDATE SET source = excluded.source,
                  checked_at_ms = excluded.checked_at_ms, error = excluded.error",
             params![source, now_ms, error],
         )?;
-        Ok(())
+        tx.commit()
     }
 
     /// Keeps the stored roster only when it was read from `source`: with
@@ -184,6 +243,23 @@ struct Row {
     updated_at: String,
     updated_at_ms: Option<i64>,
     url: Option<String>,
+}
+
+impl Row {
+    fn session(&self) -> Session {
+        Session {
+            session_id: self.session_id.clone(),
+            title: self.title.clone(),
+            model: self.model.clone(),
+            state: state(self.status),
+            cloud: CloudAgent {
+                status: Some(self.status),
+                url: self.url.clone(),
+                tags: self.tags.clone(),
+                updated_at: Some(self.updated_at.clone()),
+            },
+        }
+    }
 }
 
 /// One tab's tree: its root and every session under it, root first, then
@@ -327,7 +403,7 @@ fn utc(ms: i64) -> String {
 
 /// Every cloud tab, in roster order of its root. A tab's start is when
 /// strate first stored its root: a rewrite of the roster never moves it.
-pub(super) fn tabs(conn: &Connection) -> Result<Vec<Workstream>> {
+pub(super) fn tabs(conn: &Connection) -> Result<Vec<Tab>> {
     let forest = Forest::read(conn)?;
     Ok(forest
         .trees
@@ -336,7 +412,7 @@ pub(super) fn tabs(conn: &Connection) -> Result<Vec<Workstream>> {
             let root = &forest.rows[tree.members[0]];
             let rows = tree.members.iter().map(|&i| &forest.rows[i]);
             let needs_you = rows.clone().filter(|r| r.status == Status::Blocked).count() as i64;
-            Workstream {
+            Tab {
                 id: -root.id,
                 name: root.title.clone(),
                 fallback: false,
@@ -380,41 +456,7 @@ pub(super) fn graph(conn: &Connection, id: i64) -> Result<Option<LiveGraph>> {
                 child: -row.id,
             });
         }
-        let parsed = parse_agent_name(&row.title);
-        let charge = parsed.as_ref().map(|p| p.charge.clone());
-        agents.push(GraphAgent {
-            id: -row.id,
-            agent_id: None,
-            kind: "orchestrator".into(),
-            name: Some(row.title.clone()),
-            agent_type: None,
-            description: None,
-            model: row.model.clone(),
-            state: state(row.status),
-            cost_usd: None,
-            context_tokens: None,
-            context_pct: None,
-            parent,
-            session_id: row.session_id.clone(),
-            role: parsed.as_ref().and_then(|p| p.role.clone()),
-            lane: Lane::Cloud,
-            charge_key: parsed.map(|p| p.key),
-            charge_source: if charge.is_some() {
-                ChargeSource::Name
-            } else {
-                ChargeSource::Unlinked
-            },
-            charge,
-            links: Vec::new(),
-            cwd: None,
-            git_branch: None,
-            cloud: Some(CloudAgent {
-                status: row.status,
-                url: row.url.clone(),
-                tags: row.tags.clone(),
-                updated_at: row.updated_at.clone(),
-            }),
-        });
+        agents.push(row.session().node(-row.id, parent));
     }
     let root = &forest.rows[tree.members[0]];
     Ok(Some(LiveGraph {
@@ -448,7 +490,7 @@ pub(super) fn waits(conn: &Connection) -> Result<Vec<NeedsYou>> {
             agent_id: None,
             waiting_for: Some(r.title.clone()),
             since_ms: r.updated_at_ms,
-            workstream: Some(-forest.rows[forest.root_of(at)].id),
+            tab: Some(-forest.rows[forest.root_of(at)].id),
             bg_id: None,
         })
         .collect())

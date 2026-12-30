@@ -82,6 +82,7 @@ fn config_new_has_the_host_defaults() {
     assert!(config.registry.is_none());
     assert!(config.github.is_none());
     assert!(config.hooks.is_none());
+    assert!(config.history_since.is_none(), "all history is read");
     assert_eq!(config.poll.every, Duration::from_secs(1));
     assert_eq!(DEBOUNCE, Duration::from_millis(250));
     assert_eq!(REDISCOVER_AFTER, Duration::from_secs(2));
@@ -123,7 +124,7 @@ fn host_set_poll_interval_drives_the_registry_into_the_store() {
     engine.stop();
 }
 
-/// One synthetic session transcript line pair, enough to make a workstream.
+/// One synthetic session transcript line pair, enough to make a tab.
 const SESSION: &str = concat!(
     r#"{"type":"user","uuid":"u1","timestamp":"2026-10-08T10:00:00.000Z","#,
     r#""cwd":"/work/alpha","message":{"role":"user","content":"Lorem ipsum."}}"#,
@@ -140,13 +141,13 @@ fn on_change_fires_after_a_change() {
     let mut config = Config::new(root.path(), db.clone());
     config.debounce = Duration::from_millis(25);
     // The caught-up signal also calls `on_change`, so count only the calls
-    // that find the transcript's workstream already in the store.
+    // that find the transcript's tab already in the store.
     let after_change = Arc::new(AtomicUsize::new(0));
     let seen = after_change.clone();
     let reader_db = db.clone();
     let engine = Engine::start(config, move || {
         let reader = Store::open_reader(&reader_db).unwrap();
-        if !views::workstreams(&reader).unwrap().is_empty() {
+        if !views::tabs(&reader).unwrap().is_empty() {
             seen.fetch_add(1, Ordering::SeqCst);
         }
     })
@@ -172,8 +173,8 @@ const ROSTER_PAGE: &[u8] = br#"[{"id":1,"updated_at":"2026-12-03T10:00:30Z","aut
 
 fn cloud_tabs(db: &std::path::Path) -> usize {
     let conn = Store::open_reader(db).expect("reader");
-    strate_core::store::views::workstreams(&conn)
-        .expect("workstreams")
+    strate_core::store::views::tabs(&conn)
+        .expect("tabs")
         .iter()
         .filter(|w| w.cloud)
         .count()

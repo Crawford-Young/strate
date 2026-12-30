@@ -500,7 +500,9 @@ fn place(gh: &Gh, charge: Option<&Charge>, links: &[PrLink]) -> Place {
     let Some(c) = charge else {
         return Place::Unlinked;
     };
-    let numbered = c.repo.clone().zip(c.number.map(|n| n as i64));
+    // Saturates: a corrupt number above i64::MAX stays huge, never negative.
+    let number = c.number.map(|n| i64::try_from(n).unwrap_or(i64::MAX));
+    let numbered = c.repo.clone().zip(number);
     match (c.kind, numbered) {
         (ChargeKind::Topic, _) => c.topic.clone().map_or(Place::Unlinked, Place::Topic),
         (ChargeKind::Repo, _) => c.repo.clone().map_or(Place::Unlinked, Place::Repo),
@@ -731,6 +733,33 @@ mod tests {
             "{session}"
         );
         drop(conn);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// A corrupt name's number past `i64::MAX` stays huge, matching no cached
+    /// issue or PR, never negative (#216).
+    #[test]
+    fn a_charge_number_past_i64_max_saturates_instead_of_wrapping_negative() {
+        let dir = test_dir("audit-huge-number");
+        let db = dir.join("strate.db");
+        drop(Store::open(&db).expect("open"));
+        let gh = Gh::load(&Store::open_reader(&db).expect("reader")).expect("gh");
+        let numbered = |kind| {
+            let charge = Charge {
+                kind,
+                repo: Some("demo".into()),
+                number: Some(u64::MAX),
+                topic: None,
+            };
+            match place(&gh, Some(&charge), &[]) {
+                Place::Epic { number, .. } | Place::Pr { number, .. } => number,
+                Place::Issue { issue, .. } => issue,
+                _ => panic!("{kind:?} keeps its number"),
+            }
+        };
+        for kind in [ChargeKind::Epic, ChargeKind::Issue, ChargeKind::Pr] {
+            assert_eq!(numbered(kind), i64::MAX, "{kind:?}");
+        }
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 

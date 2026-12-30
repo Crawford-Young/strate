@@ -14,8 +14,7 @@ use strate_core::hooks::{Hook, HookEvent};
 use strate_core::registry::{RegistryEntry, RegistryEvent, parse_snapshot};
 use strate_core::store::Store;
 use strate_core::store::views::{
-    self, AgentState, AuditFilter, AuditNode, GraphAgent, GraphEdge, LiveGraph, Metrics,
-    Workstream, audit,
+    self, AgentState, AuditFilter, AuditNode, GraphAgent, GraphEdge, LiveGraph, Metrics, Tab, audit,
 };
 
 /// director-chain's first link.
@@ -177,7 +176,7 @@ fn orchestrator(db: &Connection, session: &str) -> i64 {
 }
 
 /// The tab of the chain whose first link is `first`.
-fn tab<'a>(db: &Connection, rows: &'a [Workstream], first: &str) -> &'a Workstream {
+fn tab<'a>(db: &Connection, rows: &'a [Tab], first: &str) -> &'a Tab {
     let id = orchestrator(db, first);
     rows.iter()
         .find(|w| w.id == id)
@@ -216,7 +215,7 @@ fn edge(kind: &str, parent: i64, child: i64) -> GraphEdge {
 fn a_clear_chain_is_one_tab_drawing_its_latest_link() {
     let t = Temp::new("tabs");
     let (_store, db) = build(&t);
-    let rows = views::workstreams(&db).expect("workstreams");
+    let rows = views::tabs(&db).expect("tabs");
     // Three processes, three tabs, whatever their links were renamed to.
     let mut shown: Vec<(&str, &str, bool, &str)> = rows
         .iter()
@@ -279,7 +278,7 @@ fn the_spawners_canvas_draws_its_live_units_latest_link_and_no_finished_subagent
 fn the_header_and_the_tab_sum_every_link_of_the_chain() {
     let t = Temp::new("header");
     let (_store, db) = build(&t);
-    let rows = views::workstreams(&db).expect("workstreams");
+    let rows = views::tabs(&db).expect("tabs");
     let header = |first| {
         let g = graph(&db, first);
         let usd = g.session_cost_usd.expect("priced");
@@ -303,7 +302,7 @@ fn the_header_and_the_tab_sum_every_link_of_the_chain() {
     let (usd, run) = header(U1);
     assert!(close(4.0 * OPUS + 2.0 * SONNET, usd), "{usd}");
     assert_eq!(run, Some(168 * S));
-    let costs = views::workstream_costs(&db).expect("costs");
+    let costs = views::tab_costs(&db).expect("costs");
     assert_eq!(costs.len(), 3, "{costs:?}");
 }
 
@@ -317,7 +316,7 @@ fn a_unit_tab_nests_whichever_link_of_its_chain_was_spawned() {
             listed(4202, U2, "ticket-chain-repo-7"),
         ])
         .expect("live");
-    let rows = views::workstreams(&db).expect("workstreams");
+    let rows = views::tabs(&db).expect("tabs");
     let unit = tab(&db, &rows, U1);
     // U2 is drawn; U1, its earlier link, was the one messaged, by L2.
     assert_eq!(unit.session_id.as_deref(), Some(U2));
@@ -386,7 +385,7 @@ fn a_unit_chain_spawned_at_every_link_draws_once_by_its_live_latest_link() {
     background(&t, "y", "running");
     let g = views::live_graph(&db, 1).expect("query").expect("graph");
     assert_eq!(placed(&g), [(1, None), (3, Some(1))]);
-    let rows = views::workstreams(&db).expect("workstreams");
+    let rows = views::tabs(&db).expect("tabs");
     let unit = rows.iter().find(|w| w.id == 5).expect("pu's tab, y's id");
     assert_eq!((unit.session_id.as_deref(), unit.live), (Some("u2"), true));
 }
@@ -421,7 +420,7 @@ fn a_unit_tab_nests_under_a_live_spawner_of_any_of_its_links() {
     let t = Temp::new("two-spawners");
     let db = synthetic(&t, TWO_SPAWNERS);
     let director = |db: &Connection| {
-        let rows = views::workstreams(db).expect("workstreams");
+        let rows = views::tabs(db).expect("tabs");
         rows.iter().find(|w| w.id == 3).expect("pk's tab").director
     };
     // k1's spawner is not live; k2's is.
@@ -467,7 +466,7 @@ fn head(g: &LiveGraph) -> (Option<&str>, AgentState) {
 fn a_registry_row_is_its_processs_latest_link() {
     let t = Temp::new("registry-latest");
     let db = synthetic(&t, RENAMED_PROCESS);
-    let rows = views::workstreams(&db).expect("workstreams");
+    let rows = views::tabs(&db).expect("tabs");
     let shown: Vec<_> = rows
         .iter()
         .map(|w| (w.id, w.session_id.as_deref(), w.live, w.needs_you, w.state))
@@ -478,7 +477,7 @@ fn a_registry_row_is_its_processs_latest_link() {
     let needs: Vec<(Option<String>, Option<i64>)> = views::needs_you(&db)
         .expect("needs you")
         .into_iter()
-        .map(|n| (n.session_id, n.workstream))
+        .map(|n| (n.session_id, n.tab))
         .collect();
     assert_eq!(needs, [(Some("g".to_string()), Some(1))]);
     // Either link's orchestrator id reads as the tab.
@@ -496,7 +495,7 @@ fn a_registry_row_is_its_processs_latest_link() {
             [],
         )
         .expect("busy");
-    let rows = views::workstreams(&db).expect("workstreams");
+    let rows = views::tabs(&db).expect("tabs");
     assert_eq!(rows[0].state, AgentState::Working);
     let g = views::live_graph(&db, 1).expect("query").expect("graph");
     assert_eq!(head(&g), (Some("ticket-x-18"), AgentState::Working));
@@ -515,7 +514,7 @@ fn a_blocked_background_session_has_no_live_tab_but_needs_you() {
             [],
         )
         .expect("blocked");
-    let rows = views::workstreams(&db).expect("workstreams");
+    let rows = views::tabs(&db).expect("tabs");
     let shown: Vec<_> = rows
         .iter()
         .map(|w| (w.id, w.session_id.as_deref(), w.live, w.needs_you, w.state))
@@ -525,7 +524,7 @@ fn a_blocked_background_session_has_no_live_tab_but_needs_you() {
     let needs: Vec<(String, Option<String>, Option<i64>)> = views::needs_you(&db)
         .expect("needs you")
         .into_iter()
-        .map(|n| (n.source, n.session_id, n.workstream))
+        .map(|n| (n.source, n.session_id, n.tab))
         .collect();
     assert_eq!(
         needs,
@@ -577,7 +576,7 @@ fn a_hook_wait_is_listed_only_on_its_processs_latest_link() {
         .apply_hook(&asks(U2, Some(J[7]), 7000))
         .expect("J8 asks");
     assert_eq!(hook_waits(&db), [(Some(U2.into()), Some(J[7].into()))]);
-    let rows = views::workstreams(&db).expect("workstreams");
+    let rows = views::tabs(&db).expect("tabs");
     assert_eq!(tab(&db, &rows, U1).needs_you, 1);
     // The spawner's canvas draws U2's waiting subagent, not U1's done one.
     let g = graph(&db, L1);

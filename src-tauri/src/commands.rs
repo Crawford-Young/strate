@@ -7,23 +7,29 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::Connection;
 use strate_core::engine::{Progress, Refresher, Status};
+use strate_core::health::Listing;
 use strate_core::store::Store;
 use strate_core::store::views::{
-    self, Audit, AuditFilter, LiveGraph, NeedsYou, NodeKind, Performance, TimelineDay,
-    TranscriptPage, Workstream, WorkstreamCost,
+    self, Audit, AuditFilter, LiveGraph, NeedsYou, NodeKind, Performance, SearchResult, Tab,
+    TabCost, TimelineDay, TranscriptPage,
 };
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 /// Emitted (no payload, at most four a second) after the store changed.
 pub const STORE_CHANGED: &str = "store-changed";
 
-/// The commands' read-only connection.
-pub struct Reader(Mutex<Connection>);
+/// The commands' read-only connection, `None` when strate did not start.
+pub struct Reader(Mutex<Option<Connection>>);
 
 impl Reader {
     pub fn open(db: &Path) -> rusqlite::Result<Self> {
-        Store::open_reader(db).map(|conn| Self(Mutex::new(conn)))
+        Store::open_reader(db).map(|conn| Self(Mutex::new(Some(conn))))
+    }
+
+    /// Every read is an error: a notice says why strate did not start.
+    pub fn closed() -> Self {
+        Self(Mutex::new(None))
     }
 
     /// Runs `view` on the connection; a SQLite error comes back as its
@@ -33,26 +39,36 @@ impl Reader {
         view: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T, String> {
         let conn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        view(&conn).map_err(|e| e.to_string())
+        let conn = conn.as_ref().ok_or("strate did not start")?;
+        view(conn).map_err(|e| e.to_string())
     }
 }
 
-/// `indexing` until the initial scan is stored, then `live`.
+/// `indexing` until the initial scan is stored and what it, an upgrade or an
+/// earlier run left owed (a re-read, the agent model, rollups) is done or has
+/// failed, then `live` ([`Status`]). What failed is a notice (`trouble.rs`).
 #[tauri::command(async)]
 pub fn status(progress: State<'_, Arc<Progress>>) -> Status {
     progress.status()
 }
 
+/// Whether the live sessions are what `claude agents` lists: no tab means
+/// no live session only once it is `read` (#273).
+#[tauri::command(async)]
+pub fn listing(progress: State<'_, Arc<Progress>>) -> Listing {
+    progress.health().listing()
+}
+
 /// Every tab (a `/clear` chain) with its $, state, needs-you count and
 /// drawn session.
 #[tauri::command(async)]
-pub fn workstreams(reader: State<'_, Reader>) -> Result<Vec<Workstream>, String> {
-    reader.read(views::workstreams)
+pub fn tabs(reader: State<'_, Reader>) -> Result<Vec<Tab>, String> {
+    reader.read(views::tabs)
 }
 
 #[tauri::command(async)]
-pub fn workstream_costs(reader: State<'_, Reader>) -> Result<Vec<WorkstreamCost>, String> {
-    reader.read(views::workstream_costs)
+pub fn tab_costs(reader: State<'_, Reader>) -> Result<Vec<TabCost>, String> {
+    reader.read(views::tab_costs)
 }
 
 #[tauri::command(async)]
@@ -60,11 +76,23 @@ pub fn needs_you(reader: State<'_, Reader>) -> Result<Vec<NeedsYou>, String> {
     reader.read(views::needs_you)
 }
 
-/// The running tree beneath tab `workstream`: its drawn link's agents,
+/// The running tree beneath `tab`: its drawn link's agents,
 /// never earlier links', plus every live chain beneath it at any depth.
 #[tauri::command(async)]
-pub fn live_graph(reader: State<'_, Reader>, workstream: i64) -> Result<Option<LiveGraph>, String> {
-    reader.read(|conn| views::live_graph(conn, workstream))
+pub fn live_graph(reader: State<'_, Reader>, tab: i64) -> Result<Option<LiveGraph>, String> {
+    reader.read(|conn| views::live_graph(conn, tab))
+}
+
+/// The agents and `/clear` chains matching all of `query`'s words (names,
+/// registry names, tasks, `YYYY-MM-DD` days and `..` ranges), newest
+/// first, at most `limit`; none for a blank query.
+#[tauri::command(async)]
+pub fn search(
+    reader: State<'_, Reader>,
+    query: String,
+    limit: usize,
+) -> Result<Vec<SearchResult>, String> {
+    reader.read(|conn| views::search(conn, &query, limit))
 }
 
 /// What agent row `agent`'s own records gained after event `cursor` (all of
@@ -136,8 +164,11 @@ fn performance(reader: &Reader, filter: &AuditFilter) -> Result<Performance, Str
 /// one more after it, and no GitHub failure is an error here (it is stored
 /// per repo). The wait runs off the UI thread (`async`).
 #[tauri::command(async)]
-pub fn audit_refresh(refresher: State<'_, Refresher>) {
-    refresher.refresh();
+pub fn audit_refresh(app: AppHandle) {
+    // Nothing to ask when strate did not start.
+    if let Some(refresher) = app.try_state::<Refresher>() {
+        refresher.refresh();
+    }
 }
 
 /// The Audit CSV export: asks where to save it in a native save dialog
@@ -177,8 +208,14 @@ mod tests {
         drop(Store::open(&db).expect("store"));
 
         let reader = Reader::open(&db).expect("reader");
-        assert_eq!(reader.read(views::workstreams), Ok(vec![]));
+        assert_eq!(reader.read(views::tabs), Ok(vec![]));
+        let closed = Reader::closed().read(views::tabs);
+        assert_eq!(closed, Err("strate did not start".into()));
         assert_eq!(reader.read(|conn| views::live_graph(conn, 1)), Ok(None));
+        assert_eq!(
+            reader.read(|conn| views::search(conn, "lorem", 50)),
+            Ok(vec![])
+        );
         let err = reader
             .read(|conn| conn.execute("DELETE FROM events", []))
             .expect_err("read-only");

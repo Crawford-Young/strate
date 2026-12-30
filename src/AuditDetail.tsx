@@ -2,9 +2,10 @@
 // It reads only while mounted, and not while Audit is hidden.
 import { Alert, AlertDescription, DayTimeline } from '@crawfordyoung/ui'
 import { X } from 'lucide-react'
-import { useId } from 'react'
+import { useId, useRef } from 'react'
 import type { AuditFilter, AuditPath } from './api'
 import { shortDay } from './audit'
+import { useEscape } from './hooks'
 import { IconButton } from './IconButton'
 import { LoadingState } from './States'
 import { useTimeline } from './useTimeline'
@@ -25,14 +26,18 @@ interface AuditDetailProps {
   active: boolean
   /** Moves when Audit rereads (on show, after a refresh). */
   version: number
-  onClose: () => void
+  /** Told whether focus should move to the row the detail showed. */
+  onClose: (moveFocus: boolean) => void
 }
 
 export function AuditDetail({ filter, path, label, active, version, onClose }: AuditDetailProps) {
   const { days, error } = useTimeline(filter, path, active, version)
   const headingId = useId()
+  const ref = useRef<HTMLElement>(null)
+  useEscape(active, ref, onClose)
   return (
     <aside
+      ref={ref}
       aria-label="Row detail"
       className="flex h-full flex-col border-t border-border bg-surface"
     >
@@ -43,7 +48,7 @@ export function AuditDetail({ filter, path, label, active, version, onClose }: A
         <p className="flex-1 truncate text-xs text-muted-foreground">
           Active, waiting and subagent time (non-idle) per day.
         </p>
-        <IconButton label="Close row detail" icon={X} onClick={onClose} />
+        <IconButton label="Close row detail" icon={X} onClick={() => onClose(true)} />
       </header>
       {/* A stop of its own, so the keyboard can scroll the timeline; the heading names it. */}
       <div

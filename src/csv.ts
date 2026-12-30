@@ -14,9 +14,14 @@ function field(cell: Cell): string {
 
 /**
  * A name from the store or GitHub. Spreadsheets run a cell that opens with `=`, `+`, `-`, `@`,
- * tab or CR as a formula, and an issue title is anyone's text, so those get a leading `'`.
+ * tab, CR or LF as a formula, some of them after trimming what comes before it: spaces of any
+ * script (`\s`), control characters (`Cc`) and invisible format ones (`Cf`). An East Asian locale
+ * reads the full-width operators (U+FF1D, FF0B, FF0D, FF20) the same way. An issue title is
+ * anyone's text, so those get a leading `'`.
  */
-const textField = (text: string) => field(/^[=+\-@\t\r]/.test(text) ? `'${text}` : text)
+const FORMULA = /^(?:[\t\r\n]|[\s\p{Cc}\p{Cf}]*[=+\-@\uFF1D\uFF0B\uFF0D\uFF20])/u
+
+const textField = (text: string) => field(FORMULA.test(text) ? `'${text}` : text)
 
 interface Flat {
   node: AuditNode

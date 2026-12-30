@@ -1,5 +1,5 @@
-import { useEffect, useEffectEvent, useRef, useState } from 'react'
-import { onStoreChanged } from './api'
+import { useEffect, useEffectEvent, useRef, useState, type RefObject } from 'react'
+import { onStoreChanged, status, type Status } from './api'
 
 /**
  * Bumps on every `store-changed` event; the shell refetches on it, never on a timer.
@@ -23,6 +23,67 @@ export function useStoreVersion(paused = false): number {
   const [held, setHeld] = useState(version)
   if (!paused && held !== version) setHeld(version)
   return paused ? held : version
+}
+
+/** The engine's answer to `status`, or why it could not be read; null until either. */
+export type EngineStatus = Status | { error: string } | null
+
+/**
+ * The engine's status, asked while `active`, again on each store change (a failed read too), and
+ * no more once live, which it stays for the rest of the run.
+ */
+export function useEngineStatus(active: boolean): EngineStatus {
+  const [answer, setAnswer] = useState<EngineStatus>(null)
+  const watching = active && answer !== 'live'
+  useEffect(() => {
+    if (!watching) return
+    let mounted = true
+    const settle = (next: EngineStatus) => {
+      if (mounted) setAnswer((was) => (was === 'live' ? was : next))
+    }
+    const ask = () => void status().then(settle, (e: unknown) => settle({ error: String(e) }))
+    const listening = onStoreChanged(ask)
+    // Asked once listening, so the change that ends indexing can't slip in between.
+    void listening.then(ask)
+    return () => {
+      mounted = false
+      void listening.then((stop) => stop())
+    }
+  }, [watching])
+  return answer
+}
+
+/** The Escs a tooltip took that still count, by event. */
+const passed = new WeakSet<Event>()
+
+/** Lets `useEscape` act on an Esc a tooltip takes: hiding a hint is not what the key was for. */
+export const passEscape = (e: Event) => void passed.add(e)
+
+/**
+ * Closes `panel` on Esc while `active`, unless something on top took the key first: an open
+ * dialog, menu, popover or hovered tooltip handles it on the way down and prevents its default,
+ * so this listens last, on the window. A held key counts once, so it can't close two things.
+ *
+ * `close` is told whether to move focus to what the panel showed. That is for focus the panel would
+ * take with it, or focus that is nowhere; anywhere else, focus and the scroll position stay put.
+ */
+export function useEscape(
+  active: boolean,
+  panel: RefObject<HTMLElement | null>,
+  close: (moveFocus: boolean) => void,
+) {
+  const escape = useEffectEvent(() => {
+    const from = document.activeElement
+    close(from === document.body || (panel.current as HTMLElement).contains(from))
+  })
+  useEffect(() => {
+    if (!active) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.repeat && (!e.defaultPrevented || passed.has(e))) escape()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [active])
 }
 
 type Loaded<T> = { target: string; value: T } | { target: string; error: string }
