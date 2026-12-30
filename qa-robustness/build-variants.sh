@@ -1,0 +1,2 @@
+set -e
+for v in old bump; do cd /tmp/claude-0/s/804301548370/scratchpad/wt-$v; bun install --frozen-lockfile >/dev/null 2>&1; CARGO_TARGET_DIR=/tmp/claude-0/s/804301548370/scratchpad/target-var bun run tauri build --no-bundle >/tmp/claude-0/s/804301548370/scratchpad/build-$v.log 2>&1; cp /tmp/claude-0/s/804301548370/scratchpad/target-var/release/strate /tmp/claude-0/s/804301548370/scratchpad/strate-$v; echo built $v; done

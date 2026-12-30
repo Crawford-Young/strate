@@ -1,0 +1,2 @@
+# usage: . wait.sh; wait_live DB ROOT
+wait_live() { for i in $(seq 1 100); do r=$(python3 /home/user/strate/qa-robustness/fp.py $1 $2 2>/dev/null); if python3 -c 'import json,sys; d=json.loads(sys.argv[1]); sys.exit(0 if d["events"]==d["good_lines_on_disk"] and d["stale"]==0 and d["null_cost_sessions"]==0 else 1)' "$r" 2>/dev/null; then sleep 6; return 0; fi; sleep 3; done; echo "NOT LIVE: $r"; return 1; }
