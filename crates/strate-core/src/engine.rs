@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::cloud::{self, Roster, Source};
 use crate::discovery::{Graph, Link, Scanner};
 use crate::github::{self, Fetched, Target};
-use crate::health::{Cause, Health, Part, WriteError};
+use crate::health::{Cause, Health, HooksBusy, Part, WriteError};
 use crate::history::History;
 use crate::hooks::{Hook, HookOptions, HookReceiver};
 use crate::registry::{PollOptions, RegistryEvent, RegistryPoller, Runner};
@@ -70,6 +70,9 @@ const SETTLE_SLICE: Duration = Duration::from_millis(100);
 /// Longest the thread sleeps with nothing pending.
 const IDLE: Duration = Duration::from_secs(3600);
 
+/// How long between two tries for a hook port that was taken.
+const HOOK_RETRY: Duration = Duration::from_secs(3);
+
 /// What [`Engine::start`] runs. [`Config::new`] gives the host defaults; a
 /// host then sets what it needs, e.g. `registry` and `poll.every`.
 pub struct Config {
@@ -85,7 +88,8 @@ pub struct Config {
     /// How often, and with what buffering, the registry is polled. Used
     /// only when `registry` is `Some`.
     pub poll: PollOptions,
-    /// `Some` starts the hook receiver (opt-in).
+    /// `Some` starts the hook receiver (opt-in). A port that is taken is
+    /// tried again while the engine runs ([`Health::hooks_busy`]).
     pub hooks: Option<HookOptions>,
     /// `Some` reads the cloud roster from its source at start and every
     /// `every` (opt-in). `None` fetches nothing, and drops at start the
@@ -175,6 +179,7 @@ pub struct Progress {
     live: AtomicBool,
     bytes_read: AtomicU64,
     health: Mutex<Health>,
+    hook_addr: Mutex<Option<SocketAddr>>,
 }
 
 impl Progress {
@@ -204,6 +209,20 @@ impl Progress {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+
+    fn hook_addr(&self) -> Option<SocketAddr> {
+        *self
+            .hook_addr
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_hook_addr(&self, addr: Option<SocketAddr>) {
+        *self
+            .hook_addr
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = addr;
+    }
 }
 
 /// The hook receiver could not listen; the store and the rest were fine.
@@ -225,7 +244,6 @@ pub struct Engine {
     worker: Option<JoinHandle<()>>,
     progress: Arc<Progress>,
     refresher: Refresher,
-    hook_addr: Option<SocketAddr>,
 }
 
 /// Asks the engine to refresh the GitHub cache. Cheap to clone and safe to
@@ -270,8 +288,13 @@ impl Engine {
     /// them, as one slice (#244). What it does wait for is the migrations.
     /// `on_change` runs on the engine thread after the store changed, at
     /// most once per `config.debounce`.
-    /// The error of a hook port that cannot be listened on holds
-    /// [`HooksFailed`]: a start without `config.hooks` gets past it.
+    /// A hook port that is taken does not fail the start: it runs without
+    /// hooks and tries the port again every few seconds (`HOOK_RETRY`, 3 s).
+    /// The error of a port that cannot be listened on for another reason
+    /// holds [`HooksFailed`]: a start without `config.hooks` gets past it.
+    ///
+    /// Once another build takes the store over, the receiver stops and stays
+    /// stopped, which frees the port for that build.
     pub fn start(config: Config, on_change: impl FnMut() + Send + 'static) -> io::Result<Self> {
         let root = std::path::absolute(&config.root)?;
         let mut store = Store::open_pending(&config.db).map_err(io::Error::other)?;
@@ -282,12 +305,24 @@ impl Engine {
         let offsets = store.offsets().map_err(io::Error::other)?;
         let history = config.history_since.map(|t| Arc::new(History::new(t)));
         let (tailer, batches) = Tailer::start_within(&root, offsets, config.tail, history.clone())?;
+        let mut rebind = None;
+        let mut hooks_busy = None;
         let (receiver, hooks) = match config.hooks {
-            Some(options) => {
-                let (receiver, hooks) = HookReceiver::start(options)
-                    .map_err(|e| io::Error::new(e.kind(), HooksFailed(e)))?;
-                (Some(receiver), hooks)
-            }
+            Some(options) => match HookReceiver::start(options.clone()) {
+                Ok((receiver, hooks)) => (Some(receiver), hooks),
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                    hooks_busy = Some(HooksBusy {
+                        port: options.port,
+                        error: e.to_string(),
+                    });
+                    rebind = Some(Rebind {
+                        options,
+                        at: Instant::now() + HOOK_RETRY,
+                    });
+                    (None, never())
+                }
+                Err(e) => return Err(io::Error::new(e.kind(), HooksFailed(e))),
+            },
             None => (None, never()),
         };
         let (poller, registry) = match config.registry {
@@ -319,8 +354,14 @@ impl Engine {
         // Last of what can fail, but for the thread: see `Store::merge_wal`.
         store.merge_wal().map_err(io::Error::other)?;
         let (request, refresh) = unbounded();
-        let hook_addr = receiver.as_ref().map(HookReceiver::local_addr);
         let progress = Arc::new(Progress::default());
+        progress.set_hook_addr(receiver.as_ref().map(HookReceiver::local_addr));
+        // Before the thread runs, so a host's first read has it.
+        progress
+            .health
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .hooks_busy = hooks_busy.clone();
         let (stop, stop_rx) = bounded(0);
         let ingest = Ingest {
             root,
@@ -347,12 +388,14 @@ impl Engine {
             listed: false,
             cloud_source,
             cloud_error: None,
+            hooks_busy,
             on_change,
         };
         let sources = Sources {
             tailer,
             poller,
             receiver,
+            rebind,
             batches,
             registry,
             hooks,
@@ -370,7 +413,6 @@ impl Engine {
             worker: Some(worker),
             progress,
             refresher: Refresher(request),
-            hook_addr,
         })
     }
 
@@ -386,9 +428,9 @@ impl Engine {
         self.refresher.clone()
     }
 
-    /// Where the hook receiver listens; `None` when it is off.
+    /// Where the hook receiver listens now; `None` while it is off.
     pub fn hook_addr(&self) -> Option<SocketAddr> {
-        self.hook_addr
+        self.progress.hook_addr()
     }
 
     /// Stops the poller, the hook receiver and the tailer, then the engine
@@ -434,6 +476,8 @@ struct Sources {
     tailer: Tailer,
     poller: Option<RegistryPoller>,
     receiver: Option<HookReceiver>,
+    /// Set while the hook port is taken and to be tried again.
+    rebind: Option<Rebind>,
     batches: Receiver<Batch>,
     registry: Receiver<RegistryEvent>,
     hooks: Receiver<Hook>,
@@ -444,6 +488,12 @@ struct Sources {
     /// Held while the engine runs; dropping it wakes the cloud thread to end.
     _cloud_alive: Option<Sender<()>>,
     stop: Receiver<()>,
+}
+
+/// The next try for a hook port that was taken.
+struct Rebind {
+    options: HookOptions,
+    at: Instant,
 }
 
 /// The fetch thread's ends: jobs in, fetched repos out.
@@ -779,11 +829,13 @@ struct Ingest<F> {
     cloud_source: Option<Source>,
     /// The last cloud read error logged, as `registry_error`.
     cloud_error: Option<String>,
+    /// Why hooks asked for are off for now.
+    hooks_busy: Option<HooksBusy>,
     on_change: F,
 }
 
 impl<F: FnMut()> Ingest<F> {
-    fn run(mut self, sources: Sources) {
+    fn run(mut self, mut sources: Sources) {
         let (mut batches, mut registry, mut hooks, mut refresh, mut fetched, mut cloud) = (
             sources.batches.clone(),
             sources.registry.clone(),
@@ -807,6 +859,10 @@ impl<F: FnMut()> Ingest<F> {
                 self.insert_wait(now),
                 self.again_wait(now),
                 self.store.trim_wait(now),
+                sources
+                    .rebind
+                    .as_ref()
+                    .map(|r| r.at.saturating_duration_since(now)),
                 settling.then_some(Duration::ZERO),
             ]
             .into_iter()
@@ -877,6 +933,11 @@ impl<F: FnMut()> Ingest<F> {
                 self.discover(now);
             }
             self.lift_hold(Instant::now());
+            if self.taken_over() {
+                self.stop_hooks(&mut sources);
+            } else if let Some(receiving) = self.rebind(&mut sources, Instant::now()) {
+                hooks = receiving;
+            }
             self.publish();
             if self.notify.take(Instant::now()) {
                 (self.on_change)();
@@ -884,6 +945,46 @@ impl<F: FnMut()> Ingest<F> {
             self.store.trim_wal(Instant::now());
         }
         sources.stop();
+    }
+
+    /// Whether a write was refused as another build has the store now.
+    fn taken_over(&self) -> bool {
+        let refused = self.blocked.iter().chain(self.writes.values());
+        refused.into_iter().any(|e| e.cause == Cause::TakenOver)
+    }
+
+    /// Stops the receiver and tries for its port no more: the newer build
+    /// wants it, and this one would answer `204` and drop the events. What
+    /// the channel holds stays receivable.
+    fn stop_hooks(&mut self, sources: &mut Sources) {
+        sources.rebind = None;
+        self.hooks_busy = None;
+        if let Some(receiver) = sources.receiver.take() {
+            self.progress.set_hook_addr(None);
+            receiver.stop();
+        }
+    }
+
+    /// Tries the taken hook port again when due at `now`; the new receiver's
+    /// events once it is had.
+    fn rebind(&mut self, sources: &mut Sources, now: Instant) -> Option<Receiver<Hook>> {
+        let rebind = sources.rebind.as_mut().filter(|r| now >= r.at)?;
+        match HookReceiver::start(rebind.options.clone()) {
+            Ok((receiver, hooks)) => {
+                sources.rebind = None;
+                self.hooks_busy = None;
+                self.progress.set_hook_addr(Some(receiver.local_addr()));
+                sources.receiver = Some(receiver);
+                Some(hooks)
+            }
+            Err(e) => {
+                if let Some(busy) = &mut self.hooks_busy {
+                    busy.error = e.to_string();
+                }
+                rebind.at = now + HOOK_RETRY;
+                None
+            }
+        }
     }
 
     /// Stores one batch. While indexing, and inside a live burst (`more`
@@ -1250,6 +1351,7 @@ impl<F: FnMut()> Ingest<F> {
             writes,
             costs_behind: self.store.costs_behind(),
             step_behind: self.store.step_behind(),
+            hooks_busy: self.hooks_busy.clone(),
         };
         let mut told = self
             .progress
@@ -1611,6 +1713,7 @@ mod tests {
             listed: false,
             cloud_source: None,
             cloud_error: None,
+            hooks_busy: None,
             on_change,
         }
     }
@@ -1928,6 +2031,7 @@ mod tests {
             tailer,
             poller: None,
             receiver: None,
+            rebind: None,
             batches,
             registry,
             hooks: never(),
