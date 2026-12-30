@@ -73,36 +73,31 @@ fn registry(error: &str) -> Notice {
 }
 
 fn write(part: Part, error: &WriteError, db: Option<&Path>) -> Notice {
-    let remedy = match error.cause {
-        Cause::ReadOnly => "The file or its folder is read-only. Allow writing to it.",
-        Cause::Full => "The disk is full. Free some space.",
-        Cause::Locked => "Another program has it locked. Close that program.",
-        Cause::Io => "Check the disk and the folder's permissions.",
-        Cause::Other => "If this stays, start strate again.",
-    };
     // Refused for its own reason, a write is given up, but the costs, which
     // are worked out from what is stored.
-    let (title, trying) = if error.cause.blocks() {
-        (
-            "strate can't write its database, so what you see is out of date.",
-            " strate keeps trying.",
-        )
-    } else if part == Part::Costs {
-        (
-            "strate can't update its costs, so the ones you see may be out of date.",
-            " strate keeps trying.",
-        )
+    let retried = part == Part::Costs;
+    let todo = match error.cause {
+        Cause::ReadOnly => {
+            "The file or its folder is read-only. Allow writing to it. strate keeps trying."
+        }
+        Cause::Full => "The disk is full. Free some space. strate keeps trying.",
+        Cause::Locked => "Another program has it locked. Close that program. strate keeps trying.",
+        Cause::Io => "Check the disk and the folder's permissions. strate keeps trying.",
+        Cause::Other if retried => "strate keeps trying; if this stays, start strate again.",
+        Cause::Other => "If this stays, start strate again.",
+    };
+    let title = if error.cause.blocks() {
+        "strate can't write its database, so what you see is out of date."
+    } else if retried {
+        "strate can't update its costs, so the ones you see may be out of date."
     } else {
-        (
-            "strate couldn't store some changes, so part of what you see may be out of date.",
-            "",
-        )
+        "strate couldn't store some changes, so part of what you see may be out of date."
     };
     Notice {
         id: "write",
         title: title.into(),
         place: db.map(|db| format!("The database: {}", db.display())),
-        detail: format!("{remedy}{trying} SQLite says: {}.", short(&error.message)),
+        detail: format!("{todo} SQLite says: {}.", short(&error.message)),
     }
 }
 
@@ -111,12 +106,12 @@ fn step(behind: &StepBehind) -> Notice {
         Step::Reread => (
             "strate can't finish updating the costs an older version stored.",
             "Older sessions can show old costs, and a tab and its agents different ones. New \
-             sessions are not affected.",
+             sessions still get costs.",
         ),
         Step::Model => (
-            "strate can't work out some agents' names, issues and links again.",
+            "strate can't rebuild some agents' names, issues and links.",
             "They are as an older version stored them, so some can be wrong or missing. Costs are \
-             not affected, except how they are split by issue.",
+             not affected, except how the Audit splits them by issue, role, repo and topic.",
         ),
     };
     Notice {
@@ -278,9 +273,14 @@ mod tests {
                 Step::Reread,
                 "costs",
                 "Older sessions",
-                "New sessions are not",
+                "New sessions still get costs",
             ),
-            (Step::Model, "names", "older version", "Costs are not"),
+            (
+                Step::Model,
+                "names",
+                "older version",
+                "by issue, role, repo and topic",
+            ),
         ] {
             let notice = only(&step_behind(step, Cause::Other));
             assert_eq!(notice.id, "step");
@@ -310,7 +310,8 @@ mod tests {
         let notice = only(&writes(&[(Part::Costs, Cause::Other, "lorem ipsum")]));
         assert_eq!(notice.id, "write");
         assert!(notice.title.contains("costs"), "{notice:?}");
-        assert!(notice.detail.contains("keeps trying"), "{notice:?}");
+        let trying = "strate keeps trying; if this stays, start strate again.";
+        assert!(notice.detail.starts_with(trying), "{notice:?}");
     }
 
     #[test]

@@ -236,7 +236,8 @@ impl Store {
     /// stays stale, and the others still commit (#146). It is skipped from
     /// then on until its own stored events move or its backoff runs out: 1 s
     /// after the first failure, doubling with each failure in a row, at
-    /// most 5 min (#173). Fails only when the transaction itself does.
+    /// most 5 min (#173), or 30 s while the store takes no write at all.
+    /// Fails only when the transaction itself does.
     pub fn roll_up(&mut self) -> Result<usize> {
         let tx = self.transaction()?;
         let n = tx.roll_up()?;
@@ -440,6 +441,7 @@ impl Ingest<'_> {
         now: Instant,
         run: impl FnOnce(&Connection) -> Result<bool>,
     ) -> Result<Option<bool>> {
+        let started = Instant::now();
         let mut steps = self.steps.borrow_mut();
         let key = step_key(step);
         if !steps.due(key, now) {
@@ -452,7 +454,8 @@ impl Ingest<'_> {
                 Some(did)
             }
             Err(e) => {
-                if steps.failed(key, now, (&e).into()) {
+                // From here, not `now`: a step can take longer than its wait.
+                if steps.failed(key, now + started.elapsed(), (&e).into()) {
                     eprintln!("strate: {key} failed, retrying: {e}");
                 }
                 // As in `account::rollup`: the savepoint can be gone.
@@ -1045,21 +1048,57 @@ mod tests {
             assert_eq!(s1.store.settle(SLICE, t0), Ok(false), "{raise}");
             assert_eq!((s1.one(STALE), s1.one(OLD_ROLES)), (0, 1), "{raise}");
             assert_eq!(step_behind(&s1), Some((Step::Model, "lorem".into())));
-            assert_eq!(s1.store.next_retry(), Some(t0 + FIRST));
+            let t1 = s1.store.next_retry().expect("backed off");
+            assert!((t0 + FIRST..t0 + 2 * FIRST).contains(&t1));
 
-            let t1 = t0 + FIRST;
             let again = s1.store.settle(SLICE, t1);
             assert_eq!(again.is_err(), raise == "ROLLBACK", "tried again");
-            assert_eq!(s1.store.next_retry(), Some(t1 + 2 * FIRST), "doubled");
+            let t2 = s1.store.next_retry().expect("backed off");
+            assert!((t1 + 2 * FIRST..t1 + 3 * FIRST).contains(&t2), "doubled");
             heal_step(&s1);
             assert_eq!(s1.store.settle(SLICE, t1), Ok(false));
             assert_eq!(s1.one(OLD_ROLES), 1, "not before its backoff ran out");
-            let t2 = t1 + 2 * FIRST;
             assert_eq!(s1.store.settle(SLICE, t2), Ok(true), "rebuilt");
             assert_eq!((s1.one(OLD_ROLES), step_behind(&s1)), (0, None));
             assert_eq!(s1.store.settle(SLICE, t2), Ok(false), "once");
             assert_eq!(s1.store.next_retry(), None);
         }
+    }
+
+    /// A slow step that fails is backed off from its failure, not its start,
+    /// or one longer than its wait would run again at once.
+    #[test]
+    fn a_slow_step_backs_off_from_when_it_failed() {
+        const TOOK: Duration = Duration::from_millis(30);
+        let mut s1 = S1::new("step-slow");
+        s1.store.set_retry_after(FIRST);
+        let t0 = Instant::now();
+        let tx = s1.store.transaction().expect("begun");
+        let did = tx.step(Step::Model, t0, |_| {
+            std::thread::sleep(TOOK);
+            Err(rusqlite::Error::InvalidQuery)
+        });
+        assert_eq!(did, Ok(None));
+        tx.commit().expect("committed");
+        assert!(s1.store.next_retry() >= Some(t0 + TOOK + FIRST));
+    }
+
+    /// The end of a re-read that fails undoes none of the events read before
+    /// it, whatever the budget.
+    #[test]
+    fn a_re_read_whose_end_fails_keeps_what_it_read() {
+        let mut s1 = S1::outdated("re-read-end-fails");
+        s1.sql(
+            "CREATE TRIGGER fail_step BEFORE INSERT ON meta
+             WHEN NEW.key = 'rollup' AND NEW.value NOT LIKE '%@%'
+             BEGIN SELECT RAISE(ABORT, 'lorem'); END;",
+        );
+        s1.reopen_pending();
+        s1.store.set_retry_after(FIRST);
+        let t0 = Instant::now();
+        while s1.store.settle(SLICE, t0).expect("goes on") {}
+        assert_eq!(step_behind(&s1), Some((Step::Reread, "lorem".into())));
+        assert_eq!((s1.one(UNREAD), s1.one(STALE)), (0, 0));
     }
 
     /// A re-read that can't go on holds up only the sessions it has not
@@ -1099,12 +1138,13 @@ mod tests {
         assert_eq!(runs, [99, 0, 0]);
         assert_eq!((s1.one(STALE), s1.one(UNREAD)), (1, 2));
         assert_eq!(step_behind(&s1), Some((Step::Reread, "lorem".into())));
-        assert_eq!(s1.store.next_retry(), Some(t0 + FIRST));
+        let t1 = s1.store.next_retry().expect("backed off");
+        assert!((t0 + FIRST..t0 + 2 * FIRST).contains(&t1));
 
         heal_step(&s1);
         assert_eq!(s1.store.settle(SLICE, t0), Ok(false));
         assert_eq!(s1.one(UNREAD), 2, "not before its backoff ran out");
-        while s1.store.settle(SLICE, t0 + FIRST).expect("goes on") {}
+        while s1.store.settle(SLICE, t1).expect("goes on") {}
         assert_eq!((s1.one(STALE), s1.one(UNREAD)), (0, 0));
         assert_eq!((run(&s1, "s1"), step_behind(&s1)), (0, None));
         assert_eq!(
@@ -1143,10 +1183,9 @@ mod tests {
     }
 
     /// What a re-read does after its last event, the edges and the version
-    /// that closes it, waits for the next slice once the budget is spent
-    /// (#244). Its stale marks do not: they are there from its start (#143).
+    /// that closes it, waits for the next slice (#244). Its stale marks do not: they are there from its start (#143).
     #[test]
-    fn the_end_of_a_re_read_starts_no_later_than_its_budget() {
+    fn the_end_of_a_re_read_is_a_slice_of_its_own() {
         const OPEN: &str = "SELECT count(*) FROM meta WHERE key = 'rollup' AND value LIKE '%@%'";
         let mut s1 = S1::outdated("re-read-end");
         s1.reopen_pending();

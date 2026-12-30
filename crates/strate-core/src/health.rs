@@ -17,8 +17,10 @@ pub struct Health {
     pub listed: bool,
     /// What could not be stored, and why. What the store refuses as a whole
     /// ([`Cause::blocks`]) is kept and stored once it can be, but for the
-    /// oldest of very many; the rest is lost, and said until the next good
-    /// write of its part, or for the registry until a restart.
+    /// oldest of very many. [`Part::Costs`] is worked out from what is
+    /// stored, so it is tried again whatever refused it. The rest is lost,
+    /// and said until the next good write of its part, or for the registry
+    /// until a restart.
     pub writes: BTreeMap<Part, WriteError>,
     /// The sessions whose own cost update failed: each keeps its last
     /// figures, which can differ from its agents'.

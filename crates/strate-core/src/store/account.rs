@@ -344,12 +344,18 @@ pub(super) fn rollup<'a>(
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 /// The longest wait between retries of a failing rollup.
 const RETRY_CAP: Duration = Duration::from_secs(300);
+/// The longest while the store takes no write at all ([`Cause::blocks`]), as
+/// for the engine's owed writes: its notice stands until one is tried.
+///
+/// [`Cause::blocks`]: crate::health::Cause::blocks
+const BLOCKED_CAP: Duration = Duration::from_secs(30);
 
 /// When a session whose rollup failed is recomputed again (#173). It stays
 /// marked stale, but a roll-up skips it until its stored events move (a
 /// batch of its own, or one sharing a request with it: [`Self::touch`]),
 /// or its backoff runs out: [`RETRY_FIRST`] after the first failure,
-/// doubling with each failure in a row, at most [`RETRY_CAP`]. So a failing
+/// doubling with each failure in a row, at most [`RETRY_CAP`], or
+/// [`BLOCKED_CAP`] while the store takes no write at all. So a failing
 /// session still being written to is retried with each of its own batches,
 /// since new events can change the result; the backoff only spares the
 /// batches of other sessions. The engine wakes for the first backoff to run
@@ -441,8 +447,14 @@ impl Retries {
             }
         });
         if !starts {
-            retry.after = (retry.after * 2).min(RETRY_CAP);
+            retry.after *= 2;
         }
+        let cap = if error.cause.blocks() {
+            BLOCKED_CAP
+        } else {
+            RETRY_CAP
+        };
+        retry.after = retry.after.min(cap);
         retry.at = Some(now + retry.after);
         retry.error = error;
         retry.failed = now;
@@ -591,8 +603,8 @@ const REREAD_PAGE: i64 = 100;
 /// always one, and writes down where it stopped. Returns whether one was
 /// owed. It goes from the newest event to the oldest, so it never reaches
 /// one stored since it began, which has this build's fields. After the
-/// oldest, in a call of its own if `budget` is spent by then, it rebuilds
-/// what reads those fields: the message edges, or nothing if another version
+/// oldest, in a call of its own, so that failing there undoes no event's
+/// re-read, it rebuilds what reads those fields: the message edges, or nothing if another version
 /// built the model, which is then rebuilt whole in a step of its own
 /// ([`model::refresh`], #244). It leaves every session stale.
 pub(super) fn reread(conn: &Connection, budget: Duration) -> Result<bool> {
@@ -611,7 +623,7 @@ pub(super) fn reread(conn: &Connection, budget: Duration) -> Result<bool> {
             .query_map([from, REREAD_PAGE], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_>>()?;
         if rows.is_empty() {
-            if any && started.elapsed() >= budget {
+            if any {
                 set_reread_from(conn, from)?;
                 return Ok(true);
             }
@@ -1290,6 +1302,27 @@ mod tests {
         let last = t - RETRY_CAP;
         assert!(!retries.due("s1", last + RETRY_CAP - MS));
         assert!(retries.due("s1", last + RETRY_CAP), "capped");
+    }
+
+    /// A write refused as the whole store takes none, such as on a full disk,
+    /// is tried again within 30 s, so its notice soon goes once it can be.
+    #[test]
+    fn a_failure_of_the_whole_store_backs_off_for_30_s_at_most() {
+        const BLOCKED: Duration = Duration::from_secs(30);
+        let mut t = Instant::now();
+        let mut retries = Retries::default();
+        let full = WriteError {
+            cause: Cause::Full,
+            ..lorem()
+        };
+        for error in [lorem(), full] {
+            for _ in 0..12 {
+                t += RETRY_CAP;
+                retries.failed("s1", t, error.clone());
+            }
+        }
+        assert!(!retries.due("s1", t + BLOCKED - MS));
+        assert!(retries.due("s1", t + BLOCKED));
     }
 
     /// A failing session whose stored events moved is due at the next
