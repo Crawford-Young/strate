@@ -806,6 +806,7 @@ impl<F: FnMut()> Ingest<F> {
                 cap,
                 self.insert_wait(now),
                 self.again_wait(now),
+                self.store.trim_wait(now),
                 settling.then_some(Duration::ZERO),
             ]
             .into_iter()
@@ -880,6 +881,7 @@ impl<F: FnMut()> Ingest<F> {
             if self.notify.take(Instant::now()) {
                 (self.on_change)();
             }
+            self.store.trim_wal(Instant::now());
         }
         sources.stop();
     }
@@ -3395,5 +3397,65 @@ mod tests {
             from += 1;
         }
         assert_eq!(ingest.writes[&Part::Transcripts].cause, Cause::Full);
+    }
+
+    /// Another build opens the store while this one runs: this one says so,
+    /// stores nothing more and keeps what it had to, for the case that the
+    /// store is its own again.
+    #[test]
+    fn a_store_another_build_took_over_is_said_and_left_alone() {
+        let mut ingest = ingest("taken-over", None);
+        let root = ingest.root.clone();
+        ingest.batch(&caught_up(&root), false);
+        let db = rusqlite::Connection::open(root.join("strate.db")).expect("db");
+        db.execute_batch("UPDATE meta SET value = '99' WHERE key = 'pricing_logic'")
+            .expect("taken over");
+        ingest.registry(&[appeared(), RegistryEvent::Polled { vouched_ms: None }]);
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+        ingest.retry_insert(Instant::now() + INSERT_GIVE_UP * 2, false);
+        ingest.publish();
+        let writes = ingest.progress.health().writes;
+        for part in [Part::Registry, Part::Transcripts] {
+            assert_eq!(writes[&part].cause, Cause::TakenOver, "{part:?}");
+        }
+        assert!(ingest.unstored.is_some(), "never dropped for it");
+        let events = || db.query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0));
+        assert_eq!(events(), Ok(0));
+
+        db.execute_batch("UPDATE meta SET value = '1' WHERE key = 'pricing_logic'")
+            .expect("its own again");
+        ingest.try_again(Instant::now());
+        ingest.retry_insert(Instant::now(), false);
+        ingest.publish();
+        assert!(ingest.progress.health().writes.is_empty());
+        assert_eq!(events(), Ok(1));
+    }
+
+    /// The loop gives the -wal back by itself once the reader that kept it
+    /// is done, with nothing more to store.
+    #[test]
+    fn an_idle_engine_gives_the_wal_back() {
+        let mut ingest = ingest("wal", None);
+        let root = ingest.root.clone();
+        ingest.store.set_wal_limit(0);
+        let size = || std::fs::metadata(root.join("strate.db-wal")).map_or(0, |wal| wal.len());
+        let reader = rusqlite::Connection::open(root.join("strate.db")).expect("reader");
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM events;")
+            .expect("reading");
+        let (batches_tx, batches) = unbounded();
+        let (stop, worker) = run_loop(ingest, &root, batches);
+        batches_tx.send(caught_up(&root)).expect("sent");
+        batches_tx.send(s1_batch(&root, 0, "00:00")).expect("sent");
+        thread::sleep(Duration::from_secs(1));
+        assert!(size() > 0, "the reader keeps it");
+        reader.execute_batch("COMMIT").expect("done reading");
+        let started = Instant::now();
+        while size() > 0 {
+            assert!(started.elapsed() < Duration::from_secs(20), "never");
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop((stop, batches_tx));
+        worker.join().expect("stopped");
     }
 }
