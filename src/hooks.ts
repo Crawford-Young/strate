@@ -1,5 +1,5 @@
 import { useEffect, useEffectEvent, useRef, useState, type RefObject } from 'react'
-import { onStoreChanged } from './api'
+import { onStoreChanged, status, type Status } from './api'
 
 /**
  * Bumps on every `store-changed` event; the shell refetches on it, never on a timer.
@@ -23,6 +23,31 @@ export function useStoreVersion(paused = false): number {
   const [held, setHeld] = useState(version)
   if (!paused && held !== version) setHeld(version)
   return paused ? held : version
+}
+
+/**
+ * Whether the engine says it is indexing. It is asked while `active`, again on each store change,
+ * and no more once live, which it stays for the rest of the run.
+ */
+export function useIndexing(active: boolean): boolean {
+  const [answer, setAnswer] = useState<Status | null>(null)
+  const watching = active && answer !== 'live'
+  useEffect(() => {
+    if (!watching) return
+    let mounted = true
+    const ask = () =>
+      void status().then((next) => {
+        if (mounted) setAnswer((was) => (was === 'live' ? was : next))
+      })
+    const listening = onStoreChanged(ask)
+    // Asked once listening, so the change that ends indexing can't slip in between.
+    void listening.then(ask)
+    return () => {
+      mounted = false
+      void listening.then((stop) => stop())
+    }
+  }, [watching])
+  return answer === 'indexing'
 }
 
 /** The Escs a tooltip took that still count, by event. */

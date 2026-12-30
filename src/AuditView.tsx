@@ -3,8 +3,9 @@
 // the tree's top rows, the tree table with its breakdown columns (#54) and, docked below, the
 // selected row's timeline; Performance holds the performance sections (#51). One read serves the
 // chart and the tree. It stays mounted while hidden, like LiveShell, reads nothing then, and
-// takes focus each time it is shown. It reads when shown, when a control changes and after
-// Refresh GitHub, never on a store change or a timer.
+// takes focus each time it is shown. It reads when shown, when a control changes, after
+// Refresh GitHub and when indexing ends, never on any other store change or on a timer. While the
+// engine is indexing it says so: in place of an empty rollup, else over totals still changing.
 import {
   Alert,
   AlertDescription,
@@ -45,6 +46,7 @@ import { AuditTable } from './AuditTable'
 import { toCsv } from './csv'
 import { COVERED_RING } from './focus'
 import { money } from './format'
+import { useIndexing } from './hooks'
 import { KpiTiles, PerformanceView } from './PerformanceView'
 import { LoadingState } from './States'
 import { useAudit } from './useAudit'
@@ -74,12 +76,24 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
   useEffect(() => {
     if (!hidden) (headingRef.current as HTMLHeadingElement).focus()
   }, [hidden])
-  // Moving it rereads what is shown: each time Audit is shown, and after a GitHub refresh.
+  // Moving it rereads what is shown: each time Audit is shown, after a GitHub refresh and when
+  // indexing ends.
   const [version, setVersion] = useState(0)
   const [wasHidden, setWasHidden] = useState(hidden)
   if (hidden !== wasHidden) {
     setWasHidden(hidden)
     if (!hidden) setVersion((v) => v + 1)
+  }
+  const indexing = useIndexing(!hidden)
+  const [wasIndexing, setWasIndexing] = useState(indexing)
+  // The `version` of the reread that indexing's end started, until it lands.
+  const [lastRead, setLastRead] = useState<number | null>(null)
+  if (indexing !== wasIndexing) {
+    setWasIndexing(indexing)
+    if (!indexing) {
+      setVersion(version + 1)
+      setLastRead(version + 1)
+    }
   }
   const [github, setGithub] = useState({ busy: false, error: null as string | null })
   // auditRefresh resolves once the fetch is stored, so the reread after it sees the new rows.
@@ -114,6 +128,9 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
       : lastDays(PRESET_DAYS[controls.range], new Date())
   const filter: AuditFilter = { ...days, repos: controls.repos }
   const main = useAudit(filter, !hidden, version)
+  if (lastRead === version && !main.pending) setLastRead(null)
+  // Indexing, or the reread its end started is still due: the totals are not final.
+  const unsettled = indexing || (lastRead === version && main.pending)
   // What is on screen may not be this filter's: still being read, or its read failed.
   const outdated = main.pending || main.error !== null
   const perf = usePerformance(filter, !hidden, version)
@@ -226,83 +243,94 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
               </Alert>
             )}
             {main.audit === null ? (
-              main.error === null && <LoadingState message="Loading audit…" />
+              main.error === null && (
+                <LoadingState message={unsettled ? 'Indexing…' : 'Loading audit…'} />
+              )
             ) : (
               <>
+                {unsettled && main.audit.root.children.length > 0 && (
+                  <Alert role="status" variant="warning">
+                    <AlertDescription>Indexing… These totals are still changing.</AlertDescription>
+                  </Alert>
+                )}
                 {main.audit.githubErrors.length > 0 && (
                   <GithubBanner errors={main.audit.githubErrors} />
                 )}
-                <Tabs value={tab} onValueChange={(t) => setTab(t as Tab)}>
-                  <TabsList>
-                    <TabsTrigger value="spend" className={TAB_RING}>
-                      Spend
-                    </TabsTrigger>
-                    <TabsTrigger value="performance" className={TAB_RING}>
-                      Performance
-                    </TabsTrigger>
-                  </TabsList>
-                  {/* Both stay mounted, so a table keeps its expanded rows and its sort. */}
-                  <TabsContent
-                    value="spend"
-                    forceMount
-                    hidden={tab !== 'spend'}
-                    className="space-y-3"
-                  >
-                    {perf.performance && (
-                      <div aria-busy={perfBehind} className="space-y-3 aria-busy:opacity-70">
-                        <KpiTiles
-                          headline={main.audit.headline}
-                          outcome={perf.performance.outcome}
-                        />
-                      </div>
-                    )}
-                    {chart && (
-                      <section aria-label="Per day" className="space-y-2">
-                        <h2 className="text-xs font-medium text-muted-foreground">
-                          {controls.measure === 'usd' ? '$' : 'Agent-hours'} per day, stacked by
-                          repo
-                        </h2>
-                        <StackedBarChart
-                          data={chart.data}
-                          series={chart.series}
-                          xKey="day"
-                          xLabel="Day"
-                          xFormat={shortDay}
-                          format={controls.measure === 'usd' ? money : hoursLabel}
+                {unsettled && main.audit.root.children.length === 0 ? (
+                  <LoadingState message="Indexing…" />
+                ) : (
+                  <Tabs value={tab} onValueChange={(t) => setTab(t as Tab)}>
+                    <TabsList>
+                      <TabsTrigger value="spend" className={TAB_RING}>
+                        Spend
+                      </TabsTrigger>
+                      <TabsTrigger value="performance" className={TAB_RING}>
+                        Performance
+                      </TabsTrigger>
+                    </TabsList>
+                    {/* Both stay mounted, so a table keeps its expanded rows and its sort. */}
+                    <TabsContent
+                      value="spend"
+                      forceMount
+                      hidden={tab !== 'spend'}
+                      className="space-y-3"
+                    >
+                      {perf.performance && (
+                        <div aria-busy={perfBehind} className="space-y-3 aria-busy:opacity-70">
+                          <KpiTiles
+                            headline={main.audit.headline}
+                            outcome={perf.performance.outcome}
+                          />
+                        </div>
+                      )}
+                      {chart && (
+                        <section aria-label="Per day" className="space-y-2">
+                          <h2 className="text-xs font-medium text-muted-foreground">
+                            {controls.measure === 'usd' ? '$' : 'Agent-hours'} per day, stacked by
+                            repo
+                          </h2>
+                          <StackedBarChart
+                            data={chart.data}
+                            series={chart.series}
+                            xKey="day"
+                            xLabel="Day"
+                            xFormat={shortDay}
+                            format={controls.measure === 'usd' ? money : hoursLabel}
+                          />
+                        </section>
+                      )}
+                      <section
+                        ref={breakdownRef}
+                        aria-label="Breakdown"
+                        tabIndex={-1}
+                        className={`relative outline-none ${COVERED_RING}`}
+                      >
+                        <AuditTable
+                          root={main.audit.root}
+                          days={range}
+                          measure={controls.measure}
+                          selected={shown?.path ?? null}
+                          onSelect={select}
+                          disabled={outdated}
                         />
                       </section>
-                    )}
-                    <section
-                      ref={breakdownRef}
-                      aria-label="Breakdown"
-                      tabIndex={-1}
-                      className={`relative outline-none ${COVERED_RING}`}
+                    </TabsContent>
+                    <TabsContent
+                      value="performance"
+                      forceMount
+                      hidden={tab !== 'performance'}
+                      aria-busy={perfBehind}
+                      className="space-y-4 aria-busy:opacity-70"
                     >
-                      <AuditTable
-                        root={main.audit.root}
-                        days={range}
-                        measure={controls.measure}
-                        selected={shown?.path ?? null}
-                        onSelect={select}
-                        disabled={outdated}
-                      />
-                    </section>
-                  </TabsContent>
-                  <TabsContent
-                    value="performance"
-                    forceMount
-                    hidden={tab !== 'performance'}
-                    aria-busy={perfBehind}
-                    className="space-y-4 aria-busy:opacity-70"
-                  >
-                    {perf.performance && (
-                      <PerformanceView
-                        headline={main.audit.headline}
-                        performance={perf.performance}
-                      />
-                    )}
-                  </TabsContent>
-                </Tabs>
+                      {perf.performance && (
+                        <PerformanceView
+                          headline={main.audit.headline}
+                          performance={perf.performance}
+                        />
+                      )}
+                    </TabsContent>
+                  </Tabs>
+                )}
               </>
             )}
           </main>
