@@ -183,13 +183,14 @@ impl Store {
     /// Records a failed read of `source` at `now_ms`, keeping the last good
     /// roster.
     pub fn cloud_record_error(&mut self, source: &str, error: &str, now_ms: i64) -> Result<()> {
-        self.conn.execute(
+        let tx = self.transaction()?;
+        tx.tx.execute(
             "INSERT INTO cloud_roster (id, source, checked_at_ms, error) VALUES (1, ?1, ?2, ?3)
              ON CONFLICT (id) DO UPDATE SET source = excluded.source,
                  checked_at_ms = excluded.checked_at_ms, error = excluded.error",
             params![source, now_ms, error],
         )?;
-        Ok(())
+        tx.commit()
     }
 
     /// Keeps the stored roster only when it was read from `source`: with

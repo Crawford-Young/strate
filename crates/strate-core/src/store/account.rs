@@ -16,7 +16,7 @@ use jiff::tz::TimeZone;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use super::{Result, model, transcript};
+use super::{Result, migrate, model, transcript};
 use crate::cost::{self, SYNTHETIC, Usage, truthy};
 use crate::health::{CostsBehind, WriteError};
 use crate::time::{self, Cat, IDLE_GAP_MS, Record, Split, Timed};
@@ -511,7 +511,7 @@ pub(super) fn zone(conn: &Connection) -> Result<TimeZone> {
         .unwrap_or(TimeZone::UTC))
 }
 
-fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
+pub(super) fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
     conn.prepare_cached("SELECT value FROM meta WHERE key = ?1")?
         .query_row([key], |r| r.get(0))
         .optional()
@@ -538,6 +538,79 @@ pub(super) fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> 
 /// (v26, #179).
 const ROLLUP_VERSION: &str = "6";
 
+/// A store another build has taken over: it says `message` as
+/// [`Cause::TakenOver`](crate::health::Cause::TakenOver).
+fn taken_over(message: &str) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(crate::health::TAKEN_OVER),
+        Some(message.to_owned()),
+    )
+}
+
+/// The version in a stored `rollup`, `pricing_logic` or `model`.
+fn number(stored: &str) -> Option<u64> {
+    let version = stored
+        .split_once('@')
+        .map_or(stored, |(version, _)| version);
+    version.parse().ok()
+}
+
+/// Refuses a store whose stored accounting is newer than this build's: a
+/// later rollup, pricing-logic or model version, or a price list or window
+/// table checked on a later day (every edit of either moves its
+/// `verified`). This build would put its own, older figures over them.
+pub(super) fn refuse_newer(conn: &Connection) -> Result<()> {
+    let verified = |table: &str| -> Option<String> {
+        let table: Value = serde_json::from_str(table).ok()?;
+        Some(table.get("verified")?.as_str()?.to_owned())
+    };
+    let mut newer = false;
+    for (key, own) in [
+        ("rollup", ROLLUP_VERSION),
+        ("pricing_logic", cost::PRICING_LOGIC_VERSION),
+        ("model", model::MODEL_VERSION),
+    ] {
+        newer |= meta(conn, key)?.and_then(|v| number(&v)) > number(own);
+    }
+    for (key, own) in [
+        ("prices", cost::PRICES_JSON),
+        ("windows", cost::WINDOWS_JSON),
+    ] {
+        // The day of the same table is its own: no need to read either.
+        newer |= meta(conn, key)?.is_some_and(|v| v != own && verified(&v) > verified(own));
+    }
+    if newer {
+        return Err(taken_over(
+            "A newer version of strate has updated this database, so only that version or a \
+             later one can open it",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a write to a store that is no longer as [`owe`] left it: at this
+/// build's schema, prices, windows and rollup version, and a model no newer
+/// than its own. Another build has
+/// opened it since, so what this one would write is priced or shaped for a
+/// store that is gone, and stays wrong for good. For the start of every
+/// write transaction, which the other build's own then waits out.
+pub(super) fn still_ours(conn: &Connection) -> Result<()> {
+    let refused = || taken_over("Another version of strate has taken over this database");
+    let schema: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    // First: another schema may not have the rest where this one looks.
+    if schema != migrate::MIGRATIONS.len() as i64 {
+        return Err(refused());
+    }
+    let rollup = meta(conn, "rollup")?;
+    let ours = rollup.as_deref().and_then(number) == number(ROLLUP_VERSION)
+        && meta(conn, "pricing_logic")?.as_deref() == Some(cost::PRICING_LOGIC_VERSION)
+        && meta(conn, "prices")?.as_deref() == Some(cost::PRICES_JSON)
+        && meta(conn, "windows")?.as_deref() == Some(cost::WINDOWS_JSON)
+        // An older one's is rebuilt in a step of its own, so it can stand.
+        && meta(conn, "model")?.and_then(|v| number(&v)) <= number(model::MODEL_VERSION);
+    if ours { Ok(()) } else { Err(refused()) }
+}
+
 /// Writes down what the store owes when it was last accounted by a build
 /// with another price list, [`cost::PRICING_LOGIC_VERSION`] or
 /// [`ROLLUP_VERSION`] (or by none), in another zone than `zone` (an IANA
@@ -546,8 +619,10 @@ const ROLLUP_VERSION: &str = "6";
 /// marks, the others the stale marks alone. A re-read marks every session
 /// from its start, since each slice moves stored $ under the rollups
 /// (#143). It does none of that work. The marks and meta commit together,
-/// so a stop at any point leaves the rest owed (#228).
+/// so a stop at any point leaves the rest owed (#228). A store a newer
+/// build has written is refused ([`refuse_newer`]).
 pub(super) fn owe(conn: &Connection, zone: &str) -> Result<()> {
+    refuse_newer(conn)?;
     let differs =
         |key, want: &str| -> Result<bool> { Ok(meta(conn, key)?.as_deref() != Some(want)) };
     let repriced = differs("prices", cost::PRICES_JSON)?
