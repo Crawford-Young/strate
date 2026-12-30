@@ -1061,9 +1061,9 @@ impl AgentRow {
             .input
             .saturating_add(t.cache_read)
             .saturating_add(t.cache_write);
-        self.cache_hit_pct = (input > 0).then(|| t.cache_read as f64 * 100.0 / input as f64);
+        self.cache_hit_pct = (input > 0).then_some(t.cache_read as f64 * 100.0 / input as f64);
         self.usd_per_dispatch =
-            (self.dispatches > 0).then(|| self.cost_usd / self.dispatches as f64);
+            (self.dispatches > 0).then_some(self.cost_usd / self.dispatches as f64);
         self
     }
 }
