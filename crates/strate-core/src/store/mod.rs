@@ -703,7 +703,10 @@ mod tests {
         });
         assert_eq!(size(), 0, "given back while it is read");
         assert!(largest < LIMIT * 4, "{largest} bytes");
-        assert!(longest < Duration::from_secs(1), "{longest:?}");
+        // Short of the store's own lock timeout, which a trim that waited on
+        // these readers for good would sit out. Not tighter: the time takes in
+        // flushing to disk, seconds on a busy machine.
+        assert!(longest < BUSY, "{longest:?}");
     }
 
     /// One reader that never ends: a trim gives up soon and waits before
