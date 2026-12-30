@@ -29,6 +29,16 @@ pub struct Health {
     /// What this build owes the records of an older one and keeps failing at
     /// (#244). Tried again on its own; what doesn't need it goes on.
     pub step_behind: Option<StepBehind>,
+    /// Hooks were asked for, but their port is taken: they are off until the
+    /// engine's next try for it finds it free.
+    pub hooks_busy: Option<HooksBusy>,
+}
+
+/// The hook port that could not be listened on, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HooksBusy {
+    pub port: u16,
+    pub error: String,
 }
 
 impl Health {

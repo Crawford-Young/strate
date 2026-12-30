@@ -4,16 +4,18 @@
 
 use std::path::Path;
 
-use strate_core::health::{Cause, CostsBehind, Health, Part, Step, StepBehind, WriteError};
+use strate_core::health::{
+    Cause, CostsBehind, Health, HooksBusy, Part, Step, StepBehind, WriteError,
+};
 
-use crate::config::NO_CLAUDE;
+use crate::config::{HOOK_PORT, NO_CLAUDE};
 use crate::notices::Notice;
 
 /// The most of an error's text a notice shows.
 const ERROR_CHARS: usize = 160;
 
-/// At most one notice each for the `claude agents` listing, the database, an
-/// upgrade's step and the costs. `standing` is what startup said, `db` where the store is.
+/// At most one notice each for the hooks, the `claude agents` listing, the
+/// database, an upgrade's step and the costs. `standing` is what startup said, `db` where the store is.
 pub fn notices(health: &Health, standing: &[Notice], db: Option<&Path>) -> Vec<Notice> {
     let refused = refused(health);
     let told = standing.iter().any(|n| n.id == "read-only");
@@ -24,11 +26,12 @@ pub fn notices(health: &Health, standing: &[Notice], db: Option<&Path>) -> Vec<N
     });
     let step = health.step_behind.as_ref();
     let step = step.filter(|step| !step.error.cause.blocks());
+    let hooks = health.hooks_busy.as_ref().map(hooks);
     let registry = health.registry_error.as_deref().map(registry);
     let write = write.map(|(part, error)| self::write(part, error, db));
     let step = step.map(self::step);
     let costs = costs.map(self::costs);
-    [registry, write, step, costs]
+    [hooks, registry, write, step, costs]
         .into_iter()
         .flatten()
         .collect()
@@ -42,6 +45,21 @@ fn refused(health: &Health) -> Option<(Part, &WriteError)> {
     let mut all = writes.clone().chain(step);
     all.find(|(_, e)| e.cause.blocks())
         .or(writes.clone().next())
+}
+
+fn hooks(busy: &HooksBusy) -> Notice {
+    Notice {
+        id: "hooks",
+        title: "Hooks are off.".into(),
+        place: None,
+        detail: format!(
+            "strate could not listen on 127.0.0.1:{}: {}. If another program or an older strate \
+             window has the port, close it: strate keeps trying. Or set {HOOK_PORT} to another \
+             one, then start strate again.",
+            busy.port,
+            short(&busy.error)
+        ),
+    }
 }
 
 fn registry(error: &str) -> Notice {
@@ -168,7 +186,7 @@ fn short(error: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use strate_core::health::Part;
+    use strate_core::health::{HooksBusy, Part};
 
     use super::*;
 
@@ -219,6 +237,27 @@ mod tests {
             ..Health::default()
         };
         assert_eq!(said(&listed), []);
+    }
+
+    #[test]
+    fn a_taken_hook_port_says_hooks_are_off_until_it_is_free() {
+        let notice = only(&Health {
+            hooks_busy: Some(HooksBusy {
+                port: 4761,
+                error: "lorem ipsum".into(),
+            }),
+            ..Health::default()
+        });
+        assert_eq!(notice.id, "hooks");
+        assert_eq!(notice.title, "Hooks are off.");
+        for words in [
+            "127.0.0.1:4761",
+            "lorem ipsum",
+            "STRATE_HOOK_PORT",
+            "keeps trying",
+        ] {
+            assert!(notice.detail.contains(words), "{notice:?}");
+        }
     }
 
     #[test]
