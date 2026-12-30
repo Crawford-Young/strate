@@ -1576,10 +1576,11 @@ mod tests {
              VALUES (1, 'a', 'issue', 'o/demo', 7), (2, 'b', 'issue', 'o/demo', 8);
              -- s7 has its own charge over its title; s9 inherits s8's two
              -- levels up, through s10's dispatch rather than s7's message.
+             -- s7 keeps its own, though s8 spawned it too.
              UPDATE agents SET own_charge = 1, own_charge_source = 'name' WHERE id = 7;
              UPDATE agents SET own_charge = 2, own_charge_source = 'name' WHERE id = 8;
              INSERT INTO edges (kind, parent, child) VALUES
-                 ('dispatch', 8, 10), ('dispatch', 10, 9), ('message', 7, 9);",
+                 ('dispatch', 8, 10), ('dispatch', 10, 9), ('message', 7, 9), ('dispatch', 8, 7);",
         )
         .expect("rows");
 
