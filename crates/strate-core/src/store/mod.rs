@@ -421,6 +421,12 @@ impl Store {
         self.steps = RefCell::new(account::Retries::new(first));
     }
 
+    /// The transcript lines that could not be read, counted since this count
+    /// was first kept: lines passed by before then are not in it.
+    pub(crate) fn dropped_lines(&self) -> Result<i64> {
+        ingest::dropped_lines(&self.conn)
+    }
+
     /// The sessions whose rollup is failing (#273).
     pub(crate) fn costs_behind(&self) -> Option<CostsBehind> {
         self.retries.borrow().behind()

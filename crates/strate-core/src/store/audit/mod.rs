@@ -231,6 +231,9 @@ pub struct Audit {
     pub repos: Vec<String>,
     /// Some cell in the range is in no repo (`""` in the repo filter).
     pub unlinked: bool,
+    /// The requests of the filter's repos with no usable timestamp: they are
+    /// on no day, so no range's figures hold them.
+    pub undated: i64,
 }
 
 /// A repo (slug) whose latest GitHub refresh failed, and why.
@@ -251,5 +254,6 @@ pub fn audit(conn: &Connection, filter: &AuditFilter) -> Result<Audit> {
         github_errors: gh::github_errors(conn)?,
         repos: cells.repos.iter().cloned().collect(),
         unlinked: cells.unlinked,
+        undated: cells.undated,
     })
 }

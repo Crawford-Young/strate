@@ -1,7 +1,7 @@
 //! What the engine says of its own trouble (#273), driven through the real
 //! engine: the registry it can't read and the store it can't write.
 
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -182,5 +182,51 @@ fn a_locked_store_is_said_and_what_came_meanwhile_is_stored_after() {
         progress.health().writes.is_empty()
     });
     wait_for("both", || scratch.live_names() == ["ipsum", "lorem"]);
+    engine.stop();
+}
+
+/// Lines that can't be read are counted: once each, across restarts, and not
+/// the one still being written.
+#[test]
+fn lines_left_out_are_counted_across_restarts() {
+    let scratch = Scratch::new("dropped");
+    let project = scratch.0.join("home").join("projects").join("-w");
+    std::fs::create_dir_all(&project).expect("project");
+    let file = project.join("s1.jsonl");
+    let good = b"{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"lorem\"}}\n";
+    let mut text = good.to_vec();
+    // Garbage, NUL-filled, bad UTF-8, nested too deep, a blank one (not
+    // counted), and one with no newline yet.
+    text.extend_from_slice(b"lorem ipsum\n\0\0\0\0\n{\"a\":\"\xff\"}\n");
+    text.extend_from_slice("[".repeat(200).as_bytes());
+    text.extend_from_slice("]".repeat(200).as_bytes());
+    text.extend_from_slice(b"\n\n{\"type\":");
+    std::fs::write(&file, &text).expect("write");
+    let answer: Answer = Arc::new(Mutex::new(Ok("[]".into())));
+    let dropped = |progress: &Progress| progress.health().dropped_lines;
+    let append = |more: &[u8]| {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .expect("open");
+        f.write_all(more).expect("append");
+    };
+
+    let engine = scratch.start(answering(&answer), || {});
+    let progress = engine.progress();
+    wait_for("the four", || dropped(&progress) == 4);
+    engine.stop();
+
+    let engine = scratch.start(answering(&answer), || {});
+    let progress = engine.progress();
+    wait_for("the same four", || dropped(&progress) == 4);
+    // The unfinished line ends as one that can't be read.
+    append(b"\n");
+    wait_for("the fifth", || dropped(&progress) == 5);
+    // Rewritten shorter: the file's count is what it holds now.
+    let mut rewritten = good.to_vec();
+    rewritten.extend_from_slice(b"dolor\n");
+    std::fs::write(&file, rewritten).expect("rewrite");
+    wait_for("one", || dropped(&progress) == 1);
     engine.stop();
 }

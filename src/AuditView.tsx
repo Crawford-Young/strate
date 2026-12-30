@@ -69,6 +69,11 @@ const START: Controls = {
   measure: 'usd',
 }
 
+const leftOut = (n: number) =>
+  n === 1
+    ? '1 request has no usable time, so no date range’s totals include it.'
+    : `${n} requests have no usable time, so no date range’s totals include them.`
+
 const samePath = (a: AuditPath, b: AuditPath) => JSON.stringify(a) === JSON.stringify(b)
 
 export function AuditView({ hidden, onBack }: AuditViewProps) {
@@ -264,6 +269,11 @@ export function AuditView({ hidden, onBack }: AuditViewProps) {
                 {unsettled && !empty && (
                   <Alert role="status" variant="warning">
                     <AlertDescription>Indexing… These totals are still changing.</AlertDescription>
+                  </Alert>
+                )}
+                {main.audit.undated > 0 && (
+                  <Alert role="status" variant="warning">
+                    <AlertDescription>{leftOut(main.audit.undated)}</AlertDescription>
                   </Alert>
                 )}
                 {main.audit.githubErrors.length > 0 && (

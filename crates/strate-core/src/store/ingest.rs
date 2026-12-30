@@ -53,6 +53,39 @@ fn owner_of(path: &Path) -> Owner {
     }
 }
 
+/// `meta` keys `dropped:<file>`: the lines of a transcript that could not be
+/// read, so are not stored. Counted with the offset that passes them, so each
+/// counts once and the count outlives a restart. A file read again from 0
+/// starts its count over.
+fn count_unread(conn: &Connection, file: &str, unread: i64, reset: bool) -> Result<()> {
+    let key = format!("dropped:{file}");
+    let read_before = conn
+        .prepare_cached("SELECT 1 FROM offsets WHERE path = ?1")?
+        .exists([file])?;
+    if reset || !read_before {
+        conn.prepare_cached("DELETE FROM meta WHERE key = ?1")?
+            .execute([&key])?;
+    }
+    if unread > 0 {
+        conn.prepare_cached(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = value + excluded.value",
+        )?
+        .execute(params![key, unread])?;
+    }
+    Ok(())
+}
+
+/// The lines left out of every transcript ([`count_unread`]).
+pub(super) fn dropped_lines(conn: &Connection) -> Result<i64> {
+    // `;` follows `:`, so the range is every `dropped:` key.
+    conn.prepare_cached(
+        "SELECT ifnull(sum(CAST(value AS INTEGER)), 0) FROM meta
+         WHERE key >= 'dropped:' AND key < 'dropped;'",
+    )?
+    .query_row([], |r| r.get(0))
+}
+
 /// Stores a batch's events and its checkpoint, then relinks the batch's
 /// session ([`relink`]), ends the waits left open on its `/clear` chain's
 /// earlier links, re-reads a subagent's meta `finished` until it is set,
@@ -69,6 +102,8 @@ pub(super) fn batch(conn: &Connection, batch: &Batch) -> Result<BTreeSet<String>
     let mut requests = BTreeSet::new();
     let mut messaged = false;
     let mut launched = false;
+    let mut unread = 0i64;
+    let mut reset = false;
     let inputs = launch_inputs(conn, &owner.session_id)?;
     for event in &batch.events {
         match event {
@@ -87,6 +122,7 @@ pub(super) fn batch(conn: &Connection, batch: &Batch) -> Result<BTreeSet<String>
             // dedupe against the re-read. Another session holding a deleted
             // request may now be the one charged for it.
             TailEvent::Reset { .. } => {
+                reset = true;
                 let mut delete = conn.prepare_cached(
                     "DELETE FROM events WHERE file = ?1 AND uuid IS NULL RETURNING request_key",
                 )?;
@@ -94,7 +130,8 @@ pub(super) fn batch(conn: &Connection, batch: &Batch) -> Result<BTreeSet<String>
                     requests.extend(key?);
                 }
             }
-            TailEvent::Malformed { .. } | TailEvent::Error { .. } | TailEvent::CaughtUp => {}
+            TailEvent::Malformed { .. } => unread += 1,
+            TailEvent::Error { .. } | TailEvent::CaughtUp => {}
         }
     }
     // A subagent's batch moves none of the orchestrator's records. Skipping
@@ -124,6 +161,8 @@ pub(super) fn batch(conn: &Connection, batch: &Batch) -> Result<BTreeSet<String>
         model::messages(conn)?;
     }
     if let Some(c) = batch.checkpoint {
+        // Before the offset is written: with none, the file is read from 0.
+        count_unread(conn, &file, unread, reset)?;
         conn.prepare_cached(
             "INSERT INTO offsets (path, byte_offset, volume, file_index, check_hash)
              VALUES (?1, ?2, ?3, ?4, ?5)
