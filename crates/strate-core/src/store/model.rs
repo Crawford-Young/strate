@@ -282,15 +282,19 @@ fn charge_at(r: &Row, at: usize) -> Result<Option<Charge>> {
     }))
 }
 
-/// Rebuilds the model unless meta `model` says this build made it; returns
-/// whether it did.
-pub(super) fn refresh(conn: &Connection) -> Result<bool> {
+/// Whether meta `model` says this build made the model.
+pub(super) fn current(conn: &Connection) -> Result<bool> {
     let built: Option<String> = conn
         .query_row("SELECT value FROM meta WHERE key = 'model'", [], |r| {
             r.get(0)
         })
         .optional()?;
-    if built.as_deref() == Some(MODEL_VERSION) {
+    Ok(built.as_deref() == Some(MODEL_VERSION))
+}
+
+/// Rebuilds the model unless it is [`current`]; returns whether it did.
+pub(super) fn refresh(conn: &Connection) -> Result<bool> {
+    if current(conn)? {
         return Ok(false);
     }
     rebuild(conn)?;

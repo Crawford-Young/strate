@@ -34,7 +34,7 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 use crate::discovery::Graph;
-use crate::health::CostsBehind;
+use crate::health::{CostsBehind, Step, StepBehind};
 use crate::hooks::Hook;
 use crate::registry::RegistryEvent;
 use crate::tail::{Batch, Checkpoint, FileIdentity, Offsets};
@@ -50,6 +50,8 @@ pub struct Store {
     conn: Connection,
     /// The sessions whose rollup failed, and when each is retried (#173).
     retries: RefCell<account::Retries>,
+    /// The same for the steps of an upgrade, each by its [`step_key`] (#244).
+    steps: RefCell<account::Retries>,
 }
 
 /// An open write transaction. Dropping it without [`Ingest::commit`] rolls
@@ -57,6 +59,15 @@ pub struct Store {
 pub struct Ingest<'a> {
     tx: Transaction<'a>,
     retries: &'a RefCell<account::Retries>,
+    steps: &'a RefCell<account::Retries>,
+}
+
+/// What a failing step is logged and backed off as.
+fn step_key(step: Step) -> &'static str {
+    match step {
+        Step::Reread => "the re-read of the stored records",
+        Step::Model => "the agent model's rebuild",
+    }
 }
 
 /// SQLite's own default.
@@ -83,7 +94,8 @@ impl Store {
     /// So it blocks for as long as that takes: seconds per GB of transcripts
     /// after an upgrade that re-reads the events, next to nothing once
     /// current. The re-read and the rollups commit about once a second, so
-    /// an open that is killed or fails goes on from there at the next one,
+    /// an open that is killed or fails (as it does when the re-read or the
+    /// model's rebuild does) goes on from there at the next one,
     /// and a reader meanwhile finds some sessions recomputed and others at
     /// their last rollup (#228). [`crate::engine::Engine::start`] does not
     /// wait for them.
@@ -131,6 +143,7 @@ impl Store {
         let mut store = Self {
             conn,
             retries: RefCell::default(),
+            steps: RefCell::default(),
         };
         let tx = store.transaction()?;
         // A v1 store holds events but no session starts or /clear links yet.
@@ -192,6 +205,7 @@ impl Store {
         Ok(Ingest {
             tx,
             retries: &self.retries,
+            steps: &self.steps,
         })
     }
 
@@ -222,7 +236,8 @@ impl Store {
     /// stays stale, and the others still commit (#146). It is skipped from
     /// then on until its own stored events move or its backoff runs out: 1 s
     /// after the first failure, doubling with each failure in a row, at
-    /// most 5 min (#173). Fails only when the transaction itself does.
+    /// most 5 min (#173), or 30 s while the store takes no write at all.
+    /// Fails only when the transaction itself does.
     pub fn roll_up(&mut self) -> Result<usize> {
         let tx = self.transaction()?;
         let n = tx.roll_up()?;
@@ -235,7 +250,15 @@ impl Store {
     /// rebuild of a model of another version (#244), then a part of
     /// [`Store::roll_up`] (#227). Starts no event's re-read or session's
     /// recompute once `budget` is spent, but always does one; the model's
-    /// rebuild is one step, however long. Returns whether any is left.
+    /// rebuild is one step, however long. Returns whether any is left to do
+    /// now.
+    ///
+    /// The re-read or the rebuild that fails is undone and backed off as a
+    /// session's rollup is ([`Store::roll_up`]), and the rollups that don't
+    /// need it go on: every one without the model, and without the re-read
+    /// those of the sessions it is through with ([`Store::step_behind`],
+    /// #244). A failure that ends the transaction is returned, backed off
+    /// too, so the next slice goes on past it.
     pub(crate) fn roll_up_for(&mut self, budget: Duration) -> Result<bool> {
         self.settle(budget, Instant::now())
     }
@@ -244,25 +267,37 @@ impl Store {
     fn settle(&mut self, budget: Duration, now: Instant) -> Result<bool> {
         let tx = self.transaction()?;
         // The model reads the event fields a re-read fills.
-        let more = account::reread(&tx.tx, budget)?
-            || model::refresh(&tx.tx)?
-            || tx.roll_up_for(budget, now)?.1;
+        let did = match tx.step(Step::Reread, now, |conn| account::reread(conn, budget))? {
+            Some(false) => tx.step(Step::Model, now, model::refresh)?,
+            did => did,
+        };
+        let more = did == Some(true) || tx.roll_up_for(budget, now)?.1;
         tx.commit()?;
         Ok(more)
     }
 
-    /// Settles all the store owes, a `slice` per transaction.
+    /// Settles all the store owes, a `slice` per transaction; fails when the
+    /// re-read or the model's rebuild does.
     fn settle_all(&mut self, slice: Duration) -> Result<()> {
+        loop {
+            let tx = self.transaction()?;
+            let did = account::reread(&tx.tx, slice)? || model::refresh(&tx.tx)?;
+            tx.commit()?;
+            if !did {
+                break;
+            }
+        }
         // One `now` for every slice, so a session that fails is not due again.
         let now = Instant::now();
         while self.settle(slice, now)? {}
         Ok(())
     }
 
-    /// Backs a session's first failed rollup off for `first` instead of 1 s.
+    /// Backs a first failed rollup or step off for `first` instead of 1 s.
     #[cfg(test)]
     pub(crate) fn set_retry_after(&mut self, first: Duration) {
         self.retries = RefCell::new(account::Retries::new(first));
+        self.steps = RefCell::new(account::Retries::new(first));
     }
 
     /// The sessions whose rollup is failing (#273).
@@ -270,9 +305,20 @@ impl Store {
         self.retries.borrow().behind()
     }
 
-    /// When the first of them is due again.
+    /// The step of an upgrade that is failing (#244).
+    pub(crate) fn step_behind(&self) -> Option<StepBehind> {
+        let steps = self.steps.borrow();
+        // The model waits for the re-read, so one at most fails.
+        [Step::Reread, Step::Model].into_iter().find_map(|step| {
+            let error = steps.error(step_key(step))?.clone();
+            Some(StepBehind { step, error })
+        })
+    }
+
+    /// When the first failing session or step is due again.
     pub(crate) fn next_retry(&self) -> Option<Instant> {
-        self.retries.borrow().next()
+        let (sessions, steps) = (self.retries.borrow(), self.steps.borrow());
+        sessions.next().into_iter().chain(steps.next()).min()
     }
 
     /// Runs `pragma` on the writer's connection, for a test to make the
@@ -386,6 +432,43 @@ impl Ingest<'_> {
         account::roll_up_stale(&self.tx, &mut retries, now, budget)
     }
 
+    /// Runs `step` under a savepoint, unless it failed and its backoff has
+    /// not run out at `now`; what it returned, or `None` when it did not run
+    /// or failed. A failure that ends the transaction is returned.
+    fn step(
+        &self,
+        step: Step,
+        now: Instant,
+        run: impl FnOnce(&Connection) -> Result<bool>,
+    ) -> Result<Option<bool>> {
+        let started = Instant::now();
+        let mut steps = self.steps.borrow_mut();
+        let key = step_key(step);
+        if !steps.due(key, now) {
+            return Ok(None);
+        }
+        self.tx.execute_batch("SAVEPOINT step")?;
+        let did = match run(&self.tx) {
+            Ok(did) => {
+                steps.succeeded(key);
+                Some(did)
+            }
+            Err(e) => {
+                // From here, not `now`: a step can take longer than its wait.
+                if steps.failed(key, now + started.elapsed(), (&e).into()) {
+                    eprintln!("strate: {key} failed, retrying: {e}");
+                }
+                // As in `account::rollup`: the savepoint can be gone.
+                if self.tx.execute_batch("ROLLBACK TO step").is_err() {
+                    return Err(e);
+                }
+                None
+            }
+        };
+        self.tx.execute_batch("RELEASE step")?;
+        Ok(did)
+    }
+
     /// Writes a discovery graph into this transaction.
     pub fn graph(&self, graph: &Graph) -> Result<()> {
         ingest::graph(&self.tx, graph)
@@ -443,6 +526,8 @@ mod tests {
     /// The first wait in the retry tests: long enough that only a roll-up
     /// at a chosen `now` can outwait it.
     const FIRST: Duration = Duration::from_secs(10);
+    /// A slice no test outlasts.
+    const SLICE: Duration = Duration::from_secs(3600);
 
     /// A store whose session `s1` a test can leave stale, make fail and
     /// heal, rolled up at a chosen time.
@@ -922,11 +1007,185 @@ mod tests {
         assert_eq!(s1.one(OLD_ROLES), 0, "Store::open finishes it");
     }
 
-    /// What a re-read does after its last event, the edges and the version
-    /// that closes it, waits for the next slice once the budget is spent
-    /// (#244). Its stale marks do not: they are there from its start (#143).
+    /// Makes `step` of an upgrade fail: `raise` is `ABORT` (the statement) or
+    /// `ROLLBACK` (the whole transaction).
+    fn fail_step(s1: &S1, step: Step, raise: &str) {
+        let what = match step {
+            Step::Reread => "UPDATE OF prompt ON events WHEN OLD.byte_offset = 10",
+            Step::Model => "INSERT ON meta WHEN NEW.key = 'model'",
+        };
+        s1.sql(&format!(
+            "CREATE TRIGGER fail_step BEFORE {what} BEGIN SELECT RAISE({raise}, 'lorem'); END;"
+        ));
+    }
+
+    fn heal_step(s1: &S1) {
+        s1.sql("DROP TRIGGER fail_step");
+    }
+
+    fn step_behind(s1: &S1) -> Option<(Step, String)> {
+        let behind = s1.store.step_behind()?;
+        Some((behind.step, behind.error.message))
+    }
+
+    /// A model that can't be rebuilt keeps no session from its rollup, which
+    /// doesn't read it: it is left as it was, said, and backed off (#244).
     #[test]
-    fn the_end_of_a_re_read_starts_no_later_than_its_budget() {
+    fn a_failing_model_rebuild_backs_off_and_costs_no_session_its_rollup() {
+        const OLD_ROLES: &str = "SELECT count(*) FROM agents WHERE role = 'marker'";
+        for raise in ["ABORT", "ROLLBACK"] {
+            let mut s1 = S1::new(&format!("model-fails-{raise}"));
+            s1.stale(0);
+            s1.sql(
+                "UPDATE meta SET value = '0' WHERE key = 'model';
+                 UPDATE agents SET role = 'marker';",
+            );
+            fail_step(&s1, Step::Model, raise);
+            let t0 = Instant::now();
+            if raise == "ROLLBACK" {
+                assert!(s1.store.settle(SLICE, t0).is_err(), "it took all with it");
+            }
+            assert_eq!(s1.store.settle(SLICE, t0), Ok(false), "{raise}");
+            assert_eq!((s1.one(STALE), s1.one(OLD_ROLES)), (0, 1), "{raise}");
+            assert_eq!(step_behind(&s1), Some((Step::Model, "lorem".into())));
+            let t1 = s1.store.next_retry().expect("backed off");
+            assert!((t0 + FIRST..t0 + 2 * FIRST).contains(&t1));
+
+            let again = s1.store.settle(SLICE, t1);
+            assert_eq!(again.is_err(), raise == "ROLLBACK", "tried again");
+            let t2 = s1.store.next_retry().expect("backed off");
+            assert!((t1 + 2 * FIRST..t1 + 3 * FIRST).contains(&t2), "doubled");
+            heal_step(&s1);
+            assert_eq!(s1.store.settle(SLICE, t1), Ok(false));
+            assert_eq!(s1.one(OLD_ROLES), 1, "not before its backoff ran out");
+            assert_eq!(s1.store.settle(SLICE, t2), Ok(true), "rebuilt");
+            assert_eq!((s1.one(OLD_ROLES), step_behind(&s1)), (0, None));
+            assert_eq!(s1.store.settle(SLICE, t2), Ok(false), "once");
+            assert_eq!(s1.store.next_retry(), None);
+        }
+    }
+
+    /// A slow step that fails is backed off from its failure, not its start,
+    /// or one longer than its wait would run again at once.
+    #[test]
+    fn a_slow_step_backs_off_from_when_it_failed() {
+        const TOOK: Duration = Duration::from_millis(30);
+        let mut s1 = S1::new("step-slow");
+        s1.store.set_retry_after(FIRST);
+        let t0 = Instant::now();
+        let tx = s1.store.transaction().expect("begun");
+        let did = tx.step(Step::Model, t0, |_| {
+            std::thread::sleep(TOOK);
+            Err(rusqlite::Error::InvalidQuery)
+        });
+        assert_eq!(did, Ok(None));
+        tx.commit().expect("committed");
+        assert!(s1.store.next_retry() >= Some(t0 + TOOK + FIRST));
+    }
+
+    /// The end of a re-read that fails undoes none of the events read before
+    /// it, whatever the budget.
+    #[test]
+    fn a_re_read_whose_end_fails_keeps_what_it_read() {
+        let mut s1 = S1::outdated("re-read-end-fails");
+        s1.sql(
+            "CREATE TRIGGER fail_step BEFORE INSERT ON meta
+             WHEN NEW.key = 'rollup' AND NEW.value NOT LIKE '%@%'
+             BEGIN SELECT RAISE(ABORT, 'lorem'); END;",
+        );
+        s1.reopen_pending();
+        s1.store.set_retry_after(FIRST);
+        let t0 = Instant::now();
+        while s1.store.settle(SLICE, t0).expect("goes on") {}
+        assert_eq!(step_behind(&s1), Some((Step::Reread, "lorem".into())));
+        assert_eq!((s1.one(UNREAD), s1.one(STALE)), (0, 0));
+    }
+
+    /// A re-read that can't go on holds up only the sessions it has not
+    /// reached, whose figures would mix two builds' (#143): one it is
+    /// through with, or stored since it began, is rolled up (#244).
+    #[test]
+    fn a_failing_re_read_backs_off_and_holds_up_only_the_sessions_it_has_not_reached() {
+        const RUN: &str = "SELECT ifnull(run_ms, -1) FROM sessions WHERE session_id = ";
+        let mut s1 = S1::outdated("re-read-fails");
+        s1.sql(
+            r#"INSERT INTO sessions (session_id, path, run_ms) VALUES ('s2', '/p/s2', 99);
+               INSERT INTO events (session_id, type, timestamp, file, byte_offset, raw)
+               VALUES ('s2', 'user', '2026-10-03T10:00:00.000Z', '/p/s2', 0,
+                   '{"type":"user","message":{"content":"Lorem."}}');
+               UPDATE meta SET value = '0' WHERE key = 'model';"#,
+        );
+        fail_step(&s1, Step::Reread, "ABORT");
+        s1.reopen_pending();
+        s1.store.set_retry_after(FIRST);
+        s1.stale(30);
+        s1.sql(
+            "INSERT INTO sessions (session_id, path) VALUES ('s3', '/p/s3');
+             INSERT INTO meta (key, value) VALUES ('rollup_stale:s3', '');
+             INSERT INTO events (session_id, type, timestamp, file, byte_offset, raw, prompt)
+             VALUES ('s3', 'user', '2026-10-03T10:00:00.000Z', '/p/s3', 0, '{}', 1);",
+        );
+        let run = |s1: &S1, sid: &str| s1.one(&format!("{RUN}'{sid}'"));
+        let t0 = Instant::now();
+        // s2's record, then s1's last, each a slice.
+        for _ in 0..2 {
+            assert_eq!(s1.store.settle(Duration::ZERO, t0), Ok(true));
+        }
+        assert_eq!(run(&s1, "s2"), 99, "rolled up once the re-read is over");
+        assert_eq!(s1.store.settle(Duration::ZERO, t0), Ok(true), "s2 or s3");
+        assert_eq!(s1.store.settle(Duration::ZERO, t0), Ok(false), "the other");
+        let runs = ["s1", "s2", "s3"].map(|sid| run(&s1, sid));
+        assert_eq!(runs, [99, 0, 0]);
+        assert_eq!((s1.one(STALE), s1.one(UNREAD)), (1, 2));
+        assert_eq!(step_behind(&s1), Some((Step::Reread, "lorem".into())));
+        let t1 = s1.store.next_retry().expect("backed off");
+        assert!((t0 + FIRST..t0 + 2 * FIRST).contains(&t1));
+
+        heal_step(&s1);
+        assert_eq!(s1.store.settle(SLICE, t0), Ok(false));
+        assert_eq!(s1.one(UNREAD), 2, "not before its backoff ran out");
+        while s1.store.settle(SLICE, t1).expect("goes on") {}
+        assert_eq!((s1.one(STALE), s1.one(UNREAD)), (0, 0));
+        assert_eq!((run(&s1, "s1"), step_behind(&s1)), (0, None));
+        assert_eq!(
+            s1.one("SELECT value = '0' FROM meta WHERE key = 'model'"),
+            0
+        );
+    }
+
+    /// A model that can't be rebuilt doesn't keep the re-read before it from
+    /// ending, or it would keep every session from its rollup.
+    #[test]
+    fn a_re_read_ends_without_the_model_after_it() {
+        let mut s1 = S1::outdated("re-read-then-model");
+        s1.sql("UPDATE meta SET value = '0' WHERE key = 'model'");
+        fail_step(&s1, Step::Model, "ABORT");
+        s1.reopen_pending();
+        while s1.store.settle(SLICE, Instant::now()).expect("settles") {}
+        assert_eq!((s1.one(STALE), s1.one(UNREAD)), (0, 0));
+        assert_eq!(step_behind(&s1), Some((Step::Model, "lorem".into())));
+    }
+
+    /// [`Store::open`] promises both steps done, so it fails with either.
+    #[test]
+    fn an_open_whose_upgrade_fails_fails() {
+        for step in [Step::Reread, Step::Model] {
+            let mut s1 = S1::outdated(&format!("open-{step:?}"));
+            s1.sql("UPDATE meta SET value = '0' WHERE key = 'model'");
+            fail_step(&s1, step, "ABORT");
+            let db = s1.dir.join("strate.db");
+            let e = Store::open(&db).err().expect("fails").to_string();
+            assert!(e.contains("lorem"), "{step:?}: {e}");
+            heal_step(&s1);
+            s1.store = Store::open(&db).expect("goes on from there");
+            assert_eq!((s1.one(STALE), s1.one(UNREAD)), (0, 0));
+        }
+    }
+
+    /// What a re-read does after its last event, the edges and the version
+    /// that closes it, waits for the next slice (#244). Its stale marks do not: they are there from its start (#143).
+    #[test]
+    fn the_end_of_a_re_read_is_a_slice_of_its_own() {
         const OPEN: &str = "SELECT count(*) FROM meta WHERE key = 'rollup' AND value LIKE '%@%'";
         let mut s1 = S1::outdated("re-read-end");
         s1.reopen_pending();
