@@ -316,13 +316,23 @@ pub(super) fn rebuild(conn: &Connection) -> Result<()> {
     messages(conn)
 }
 
-/// Each dispatched subagent and the first stored event holding its
-/// dispatch's tool_result. CROSS JOIN keeps the events outermost: read
-/// once, not once per edge.
-const DISPATCH_RESULTS_SQL: &str = "SELECT d.child, min(e.id) AS event
+/// Each dispatched subagent and whether any stored tool_result of its
+/// dispatch launched it in the background. CROSS JOIN keeps the events
+/// outermost: read once, not once per edge.
+const DISPATCH_RESULTS_SQL: &str = "SELECT d.child,
+        max(json_extract(e.raw, '$.toolUseResult.status') IS 'async_launched') AS launched
     FROM events AS e CROSS JOIN json_each(e.tool_results) AS j
     CROSS JOIN edges AS d ON d.kind = 'dispatch' AND d.tool_use_id = j.value
     WHERE e.tool_results IS NOT NULL
+    GROUP BY d.child";
+
+/// [`DISPATCH_RESULTS_SQL`] over the timed records, by index alone but for
+/// the raw record of each match: `events_timeline` holds `tool_results`.
+const COPIED_RESULTS_SQL: &str = "SELECT d.child,
+        max(json_extract(e.raw, '$.toolUseResult.status') IS 'async_launched') AS launched
+    FROM events AS e INDEXED BY events_timeline CROSS JOIN json_each(e.tool_results) AS j
+    CROSS JOIN edges AS d ON d.kind = 'dispatch' AND d.tool_use_id = j.value
+    WHERE e.timestamp IS NOT NULL AND e.tool_results IS NOT NULL
     GROUP BY d.child";
 
 /// Each stored launch's tool_use id and the first stored event holding its
@@ -333,18 +343,37 @@ const LAUNCH_RESULTS_SQL: &str = "SELECT l.tool_use_id, min(e.id) AS event
     WHERE e.tool_results IS NOT NULL
     GROUP BY l.tool_use_id";
 
-/// Every subagent's dispatch result, from its dispatch's first stored
-/// tool_result.
+/// Every subagent's dispatch result, from all the stored tool_results of its
+/// dispatch: `async_launched` if any says so, else `answered`. A dispatch can
+/// have several, stored in whatever order their files were read (a forked
+/// worker's own transcript opens with a placeholder result of it), so the
+/// first stored one says nothing.
 fn dispatch_results(conn: &Connection) -> Result<()> {
-    conn.execute_batch(&format!(
-        "UPDATE agents SET dispatch_result = NULL WHERE dispatch_result IS NOT NULL;
-         WITH r AS ({DISPATCH_RESULTS_SQL})
-         UPDATE agents SET dispatch_result = (
-             SELECT CASE WHEN json_extract(x.raw, '$.toolUseResult.status') IS 'async_launched'
-                 THEN 'async_launched' ELSE 'answered' END
-             FROM events AS x WHERE x.id = r.event)
-         FROM r WHERE agents.id = r.child;"
-    ))
+    conn.execute(
+        "UPDATE agents SET dispatch_result = NULL WHERE dispatch_result IS NOT NULL",
+        [],
+    )?;
+    set_results(conn, DISPATCH_RESULTS_SQL)
+}
+
+/// Dispatch results stored before their edges under another session: a
+/// session fork copies its original's records, uuids included, and owns
+/// those it was read first with. No index finds a result across sessions, so
+/// this reads the index once for all of a graph's new edges.
+pub(super) fn copied_results(conn: &Connection) -> Result<()> {
+    set_results(conn, COPIED_RESULTS_SQL)
+}
+
+fn set_results(conn: &Connection, results: &str) -> Result<()> {
+    conn.execute(
+        &format!(
+            "WITH r AS ({results})
+             UPDATE agents SET dispatch_result = iif(r.launched, 'async_launched', 'answered')
+             FROM r WHERE agents.id = r.child AND dispatch_result IS NOT 'async_launched'"
+        ),
+        [],
+    )?;
+    Ok(())
 }
 
 /// Re-derives the `launches` table from the stored Bash and PowerShell
@@ -1058,6 +1087,15 @@ mod tests {
             query_plan(&conn, DISPATCH_RESULTS_SQL),
             [
                 "SCAN e",
+                "SCAN j VIRTUAL TABLE INDEX 1:",
+                "SEARCH d USING INDEX edges_tool_use (tool_use_id=?)",
+                "USE TEMP B-TREE FOR GROUP BY",
+            ]
+        );
+        assert_eq!(
+            query_plan(&conn, COPIED_RESULTS_SQL),
+            [
+                "SCAN e USING INDEX events_timeline",
                 "SCAN j VIRTUAL TABLE INDEX 1:",
                 "SEARCH d USING INDEX edges_tool_use (tool_use_id=?)",
                 "USE TEMP B-TREE FOR GROUP BY",

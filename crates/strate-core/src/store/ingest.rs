@@ -192,18 +192,24 @@ const DISPATCHER_SQL: &str = concat!(
     first_holder!("?1", "tool_uses", "AND agent_id IS NOT ?3")
 );
 
-/// Sets subagent `?1`'s dispatch result, while it has none, from its
-/// session's first stored record holding a result of tool_use `?2` (quoted).
-const STORED_RESULT_SQL: &str = concat!(
-    "UPDATE agents SET dispatch_result = (
-        SELECT CASE WHEN json_extract(e.raw, '$.toolUseResult.status') IS 'async_launched'
-            THEN 'async_launched' ELSE 'answered' END
-        FROM events AS e
-        WHERE e.id = ",
-    first_holder!("agents.session_id", "tool_results", ""),
-    ")
-    WHERE id = ?1 AND dispatch_result IS NULL"
-);
+/// Sets subagent `?1`'s dispatch result from every record its session
+/// stored before the edge holding a result of tool_use `?2` (quoted):
+/// `async_launched` if any says so, by the rule of `model::dispatch_results`.
+/// Found by index as in [`first_holder`], all of them rather than the first.
+const STORED_RESULT_SQL: &str = "UPDATE agents SET dispatch_result = (
+        SELECT CASE max(json_extract(e.raw, '$.toolUseResult.status') IS 'async_launched')
+            WHEN 1 THEN 'async_launched' WHEN 0 THEN 'answered' END
+        FROM events AS e WHERE e.id IN (
+            SELECT id FROM events WHERE session_id = agents.session_id
+                AND timestamp IS NOT NULL AND instr(tool_results, ?2) > 0
+            UNION ALL
+            SELECT id FROM events WHERE id IN (
+                SELECT id FROM events WHERE session_id = agents.session_id
+                EXCEPT
+                SELECT id FROM events
+                    WHERE session_id = agents.session_id AND timestamp IS NOT NULL)
+                AND instr(tool_results, ?2) > 0))
+    WHERE id = ?1 AND dispatch_result IS NULL";
 
 /// Sets session `?1`'s start, its orchestrator's earliest record time. The
 /// records are walked in time order, ending at the orchestrator's first.
@@ -258,7 +264,8 @@ fn link_from_meta(
         return Ok(());
     };
     let tool_use_id = dispatcher.and(meta.tool_use_id.as_deref());
-    edge(conn, "dispatch", Some(parent), id, tool_use_id, None, None)
+    edge(conn, "dispatch", Some(parent), id, tool_use_id, None, None)?;
+    Ok(())
 }
 
 /// Sets `session_id`'s start ([`START_SQL`]) when `orchestrator`: its
@@ -600,11 +607,12 @@ fn record(
     })
 }
 
-/// Sets dispatch result `?2` on each subagent not yet answered whose
-/// dispatch one of tool_result ids `?1` (a JSON array) answers, the ids
-/// outermost (CROSS JOIN) so each finds its edge by index.
+/// Sets dispatch result `?2` on each subagent whose dispatch one of
+/// tool_result ids `?1` (a JSON array) answers, the ids outermost (CROSS
+/// JOIN) so each finds its edge by index. `async_launched` replaces
+/// `answered` and nothing replaces it (`model::dispatch_results`).
 const DISPATCH_ANSWERED_SQL: &str = "UPDATE agents SET dispatch_result = ?2
-    WHERE dispatch_result IS NULL AND id IN (SELECT d.child FROM json_each(?1) AS j
+    WHERE dispatch_result IS NOT 'async_launched' AND id IN (SELECT d.child FROM json_each(?1) AS j
         CROSS JOIN edges AS d ON d.kind = 'dispatch' AND d.tool_use_id = j.value)";
 
 /// Sets agent row `id`'s meta `finished`: true sticks, anything else
@@ -687,6 +695,7 @@ pub(super) fn graph(conn: &Connection, g: &Graph) -> Result<()> {
     }
     // Every agent exists now, so parents listed after their children
     // resolve.
+    let mut linked = false;
     for sub in &g.subagents {
         let child = ensure_agent(conn, &sub.session_id, Some(&sub.agent_id), "subagent", None)?;
         match &sub.link {
@@ -695,7 +704,7 @@ pub(super) fn graph(conn: &Connection, g: &Graph) -> Result<()> {
                 tool_use_id,
             } => {
                 let parent = ref_row(conn, parent)?;
-                edge(
+                linked |= edge(
                     conn,
                     "dispatch",
                     parent,
@@ -763,6 +772,9 @@ pub(super) fn graph(conn: &Connection, g: &Graph) -> Result<()> {
             }
         }
     }
+    if linked {
+        model::copied_results(conn)?;
+    }
     let sessions = g.sessions.iter().map(|s| s.session_id.as_str());
     model::graph(
         conn,
@@ -770,6 +782,8 @@ pub(super) fn graph(conn: &Connection, g: &Graph) -> Result<()> {
     )
 }
 
+/// Stores a parent edge; whether it is a dispatch not stored with this
+/// tool_use before.
 fn edge(
     conn: &Connection,
     kind: &str,
@@ -778,7 +792,7 @@ fn edge(
     tool_use_id: Option<&str>,
     team_name: Option<&str>,
     team_dir: Option<&str>,
-) -> Result<()> {
+) -> Result<bool> {
     // A dispatch edge stored with this tool_use already has its result:
     // ingest sets it from a tool_result stored after the edge.
     let known = kind == "dispatch"
@@ -811,8 +825,9 @@ fn edge(
     if let ("dispatch", Some(tool_use_id), false) = (kind, tool_use_id, known) {
         conn.prepare_cached(STORED_RESULT_SQL)?
             .execute(params![child, format!("\"{tool_use_id}\"")])?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -868,7 +883,10 @@ mod tests {
         let agent = "SEARCH a USING INDEX agents_key (session_id=?)";
         assert_eq!(reads(DISPATCHER_SQL), [&holder[..], &[agent]].concat());
         let agent = "SEARCH agents USING INTEGER PRIMARY KEY (rowid=?)";
-        assert_eq!(reads(STORED_RESULT_SQL), [&[agent], &holder[..]].concat());
+        // Every match is read, so no first one bounds the untimed.
+        let all = holder.into_iter().filter(|step| *step != "SCAN timed");
+        let all: Vec<_> = std::iter::once(agent).chain(all).collect();
+        assert_eq!(reads(STORED_RESULT_SQL), all);
         // In time order, so it ends at the orchestrator's first record.
         assert_eq!(
             query_plan(&conn, START_SQL),
@@ -1099,16 +1117,21 @@ mod tests {
     /// A dispatch whose results were stored before its edge takes the first,
     /// whether or not either record has a timestamp.
     #[test]
-    fn a_dispatch_linked_late_takes_its_first_stored_result() {
+    fn a_dispatch_linked_late_takes_its_launch_over_any_other_result() {
         for (first, later) in [(TIME, TIME), (None, TIME), (TIME, None), (None, None)] {
-            let main = [
-                tool_use(TIME),
-                tool_result(first, "async_launched"),
-                tool_result(later, "completed"),
-            ];
-            let (_, result) = linked("ingest-first-result", &main, &[]);
-            let want = Some("async_launched");
-            assert_eq!(result.as_deref(), want, "{first:?}, {later:?}");
+            for (one, two) in [
+                ("async_launched", "completed"),
+                ("completed", "async_launched"),
+            ] {
+                let main = [
+                    tool_use(TIME),
+                    tool_result(first, one),
+                    tool_result(later, two),
+                ];
+                let (_, result) = linked("ingest-late-result", &main, &[]);
+                let want = Some("async_launched");
+                assert_eq!(result.as_deref(), want, "{one} {first:?}, {two} {later:?}");
+            }
         }
     }
 
