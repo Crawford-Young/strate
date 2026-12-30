@@ -37,7 +37,7 @@ use super::cells::{self, Cell, Cells};
 use super::gh::Gh;
 use super::{AuditFilter, Tokens, role_key};
 use crate::store::{Result, account};
-use crate::time::{Cat, USER_TOOLS, local_day, parse_timestamp};
+use crate::time::{self, Cat, USER_TOOLS, local_day, parse_timestamp};
 
 /// A dispatch never notified is running while its last record is this
 /// close to the store's newest.
@@ -399,6 +399,16 @@ fn count_once(counted: &mut Vec<(i64, i64)>, start: i64, end: i64) -> i64 {
     end - start - shared
 }
 
+/// [`count_once`], or nothing when either end is outside
+/// [`in_window`](time::in_window): no length can be told from such a stamp.
+fn count_wait(counted: &mut Vec<(i64, i64)>, start: i64, end: i64) -> i64 {
+    if time::in_window(start) && time::in_window(end) {
+        count_once(counted, start, end)
+    } else {
+        0
+    }
+}
+
 /// How a dispatch ended, as far as the store knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -722,7 +732,7 @@ impl Read<'_> {
         for p in permissions {
             if let Some(end) = p.end {
                 out.permission
-                    .insert(p.id, count_once(&mut counted, p.start, end));
+                    .insert(p.id, count_wait(&mut counted, p.start, end));
             }
         }
         let mut blocked: Vec<(i64, &AgentKey, &AgentInfo, &str)> = blocked
@@ -740,7 +750,7 @@ impl Read<'_> {
             };
             if let Some(at) = answered {
                 out.blocked
-                    .insert(key.clone(), count_once(&mut counted, last, at));
+                    .insert(key.clone(), count_wait(&mut counted, last, at));
             }
         }
         Ok(out)

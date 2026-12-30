@@ -255,7 +255,7 @@ fn agent_step(cell: &Cell, cells: &Cells) -> Step {
             let agent = cells.agent(cell, id);
             let key = format!("{}/{id}", cell.session_id);
             let label = agent.map_or_else(|| id.clone(), |a| a.label.clone());
-            let run_start = agent.and_then(|a| a.span).map_or(0, |s| s.0);
+            let run_start = agent.and_then(|a| a.start).unwrap_or(0);
             let order = format!("{lead}{run_start:020}\0{key}");
             let mut step = Step::new(NodeKind::Agent, key, label, order);
             step.spans.extend(agent.and_then(|a| a.span));

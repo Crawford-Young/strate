@@ -4,13 +4,13 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use rusqlite::{Connection, Row};
+use rusqlite::{Connection, Row, params};
 
 use super::gh::{Gh, GhPr};
 use super::{AuditFilter, Tokens, role_key};
 use crate::charge::{Charge, ChargeKind};
 use crate::store::Result;
-use crate::time::parse_timestamp;
+use crate::time::{in_window, parse_timestamp};
 
 /// The cells in a filter, with what they belong to.
 pub(crate) struct Cells {
@@ -336,7 +336,8 @@ struct Charges {
     by_id: HashMap<i64, Charge>,
     /// Per (chain, charge), its sessions and their starts.
     rows: HashMap<RowKey, Vec<(Option<i64>, String)>>,
-    /// Per charge, the earliest start of a session with an agent in it.
+    /// Per charge, the earliest start of a session with an agent in it, by
+    /// its first record in the window ([`usable`]).
     first: HashMap<i64, i64>,
 }
 
@@ -370,9 +371,11 @@ impl Charges {
                 out.rows
                     .entry((chain, charge))
                     .or_default()
-                    .push((start, session));
+                    .push((start, session.clone()));
             }
-            if let (Some(c), Some(start)) = (charge, start) {
+            let Some(c) = charge else { continue };
+            let own = usable(conn, &session, None, start.map(|s| (s, s)))?;
+            if let Some((start, _)) = own {
                 out.first
                     .entry(c)
                     .and_modify(|s| *s = (*s).min(start))
@@ -588,8 +591,9 @@ pub(crate) struct Session {
     pub(crate) role: Option<String>,
     /// Its first record.
     pub(crate) start: Option<i64>,
-    /// Its first record to its last activity: the latest record its
-    /// timeline counts.
+    /// Its first record to its last activity, the latest record its
+    /// timeline counts, both in the window ([`usable`]): a length, where
+    /// `start` is an order.
     pub(crate) span: Option<(i64, i64)>,
 }
 
@@ -606,6 +610,36 @@ const SESSION_SQL: &str = "SELECT
          (SELECT role FROM agents WHERE session_id = ?1 AND agent_id IS NULL),
          (SELECT name FROM registry WHERE session_id = ?1 AND name <> ''
           ORDER BY gone, last_seen_ms DESC, id DESC LIMIT 1)";
+
+/// `span` of `session_id` (its subagent `agent`, else the first record of
+/// its orchestrator and the last of anyone) as a stretch of time. An end
+/// outside [`in_window`] is a broken clock's, so the first and last records
+/// inside it are read instead (`None`: there is none), which is as rare as
+/// such a stamp.
+fn usable(
+    conn: &Connection,
+    session_id: &str,
+    agent: Option<&str>,
+    span: Option<(i64, i64)>,
+) -> Result<Option<(i64, i64)>> {
+    let Some((first, last)) = span else {
+        return Ok(None);
+    };
+    if in_window(first) && in_window(last) {
+        return Ok(span);
+    }
+    // The window's bounds as stored text, which a stamp starts with.
+    let (first, last): (Option<String>, Option<String>) = conn
+        .prepare_cached(
+            "SELECT min(timestamp) FILTER (WHERE agent_id IS ?2), max(timestamp) FROM events
+             WHERE session_id = ?1 AND (?2 IS NULL OR agent_id = ?2)
+               AND timestamp >= '2020' AND timestamp < '2100'
+               AND ifnull(type, '') NOT IN ('custom-title', 'ai-title', 'cost-state')",
+        )?
+        .query_row(params![session_id, agent], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let at = |s: Option<String>| s.as_deref().and_then(parse_timestamp);
+    Ok(at(first).map(|first| (first, at(last).unwrap_or(first).max(first))))
+}
 
 impl Session {
     fn load(conn: &Connection, session_id: &str) -> Result<Self> {
@@ -636,7 +670,12 @@ impl Session {
             label: name.or(listed).unwrap_or_else(|| session_id.to_string()),
             role,
             start,
-            span: start.map(|s| (s, last.unwrap_or(s).max(s))),
+            span: usable(
+                conn,
+                session_id,
+                None,
+                start.map(|s| (s, last.unwrap_or(s).max(s))),
+            )?,
         })
     }
 }
@@ -664,7 +703,9 @@ pub(crate) struct Agent {
     /// Its own role (`agents.role`).
     pub(crate) role: Option<String>,
     pub(crate) run_ms: Option<i64>,
-    /// Its first record to its last.
+    /// Its first record, which orders it among its siblings.
+    pub(crate) start: Option<i64>,
+    /// Its first record to its last, in the window ([`usable`]).
     pub(crate) span: Option<(i64, i64)>,
 }
 
@@ -679,20 +720,24 @@ impl Agent {
     ) -> Result<HashMap<(String, String), Self>> {
         conn.prepare_cached(AGENTS_SQL)?
             .query_map([from, to], |r| {
+                let session_id: String = r.get(0)?;
                 let agent_id: String = r.get(1)?;
                 let at = |i: usize| -> Result<Option<i64>> {
                     Ok(r.get::<_, Option<String>>(i)?
                         .as_deref()
                         .and_then(parse_timestamp))
                 };
+                let span = at(6)?.zip(at(7)?);
+                let usable = usable(conn, &session_id, Some(&agent_id), span)?;
                 Ok((
-                    (r.get(0)?, agent_id.clone()),
+                    (session_id, agent_id.clone()),
                     Self {
                         label: r.get::<_, Option<String>>(2)?.unwrap_or(agent_id),
                         agent_type: r.get(3)?,
                         run_ms: r.get(4)?,
                         role: r.get(5)?,
-                        span: at(6)?.zip(at(7)?),
+                        start: span.map(|s| s.0),
+                        span: usable,
                     },
                 ))
             })?
@@ -706,6 +751,7 @@ impl Agent {
             agent_type: None,
             role: None,
             run_ms: None,
+            start: None,
             span: None,
         }
     }

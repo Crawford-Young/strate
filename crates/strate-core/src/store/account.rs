@@ -891,12 +891,16 @@ fn day_cuts(records: &[Timed], also: &[i64], tz: &TimeZone) -> Option<Vec<i64>> 
     Some(time::local_midnights(tz, first, last))
 }
 
-/// A session's timelines: what its cells and runs are cut from.
+/// A session's timelines: what its cells and runs are cut from, each cut a
+/// row or a run per day, so only of records in [`time::in_window`].
 struct Lines {
     /// The orchestrator's records.
     main: Vec<Timed>,
     /// Each subagent's records.
     agents: BTreeMap<String, Vec<Timed>>,
+    /// When each agent's (`None`: the orchestrator's) own first and last
+    /// timed records were, in or out of the window, in epoch ms.
+    spans: BTreeMap<Option<String>, (i64, i64)>,
 }
 
 /// A session's timed records, each agent's in transcript order, read from
@@ -912,6 +916,7 @@ const LINES_SQL: &str =
 impl Lines {
     fn load(conn: &Connection, session_id: &str) -> Result<Self> {
         let mut timelines: BTreeMap<Option<String>, Vec<Timed>> = BTreeMap::new();
+        let mut spans: BTreeMap<Option<String>, (i64, i64)> = BTreeMap::new();
         let mut stmt = conn.prepare_cached(LINES_SQL)?;
         let mut rows = stmt.query([session_id])?;
         while let Some(r) = rows.next()? {
@@ -927,7 +932,17 @@ impl Lines {
                 results.as_deref(),
                 r.get(6)?,
             ) {
-                timelines.entry(r.get(0)?).or_default().push(t);
+                let agent: Option<String> = r.get(0)?;
+                spans
+                    .entry(agent.clone())
+                    .and_modify(|(first, last)| {
+                        *first = (*first).min(t.at);
+                        *last = (*last).max(t.at);
+                    })
+                    .or_insert((t.at, t.at));
+                if time::in_window(t.at) {
+                    timelines.entry(agent).or_default().push(t);
+                }
             }
         }
         let main = timelines.remove(&None).unwrap_or_default();
@@ -935,7 +950,11 @@ impl Lines {
             .into_iter()
             .filter_map(|(agent, records)| Some((agent?, records)))
             .collect();
-        Ok(Self { main, agents })
+        Ok(Self {
+            main,
+            agents,
+            spans,
+        })
     }
 
     /// The orchestrator's `also`: its subagents' record times, so a parent
@@ -944,12 +963,10 @@ impl Lines {
         self.agents.values().flatten().map(|t| t.at).collect()
     }
 
-    /// When `agent`'s own first and last timed records were (`None`: the
-    /// orchestrator's), in epoch ms. `None` with no timed record.
-    fn span(&self, agent: Option<&str>) -> Option<(i64, i64)> {
-        let own = agent.map_or(Some(&self.main), |a| self.agents.get(a))?;
-        let times = own.iter().map(|t| t.at);
-        times.clone().min().zip(times.max())
+    /// From the orchestrator's first record to its last.
+    fn main_ms(&self) -> Option<i64> {
+        let times = self.main.iter().map(|t| t.at);
+        Some(times.clone().max()? - times.min()?)
     }
 }
 
@@ -960,7 +977,7 @@ const SPANS_SQL: &str = "SELECT agent_id, min(timestamp), max(timestamp)
        AND ifnull(type, '') NOT IN ('custom-title', 'ai-title', 'cost-state')
      GROUP BY agent_id";
 
-/// The spans ([`Lines::span`]) of a session's agents, by agent id, read
+/// The spans ([`Lines::spans`]) of a session's agents, by agent id, read
 /// from its records: what its rollup will store in `agents`. The stamps are
 /// compared as text, a quarter of [`Lines::load`]'s time (#20), so an agent
 /// whose first or last one does not parse has no span until that rollup.
@@ -1163,12 +1180,9 @@ fn session(conn: &Connection, session_id: &str, tz: &TimeZone) -> Result<()> {
     for (id, agent_id, name) in agents {
         // The orchestrator runs over its own records and waits as long as
         // its session; a subagent's run is its own.
-        let (first_ms, last_ms) = lines.span(agent_id.as_deref()).unzip();
+        let (first_ms, last_ms) = lines.spans.get(&agent_id).copied().unzip();
         let (run_ms, wait_ms) = match &agent_id {
-            None => {
-                let wall = last_ms.zip(first_ms).map(|(last, first)| last - first);
-                (wall, whole.map(|s| s.user_ms))
-            }
+            None => (lines.main_ms(), whole.map(|s| s.user_ms)),
             Some(a) => agent_splits.get(a).map(|s| (s.wall_ms, s.user_ms)).unzip(),
         };
         let latest: Option<(String, String)> = conn

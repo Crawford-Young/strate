@@ -70,6 +70,20 @@ impl Split {
     }
 }
 
+/// Whether `ms` is near enough to now to count as time: in 2020 to 2099,
+/// UTC. A broken clock or a corrupt line stamps a record outside it, and one
+/// such record would stretch a timeline to a row per day of its thousands of
+/// years. Asked only where a stretch of time becomes rows, a length or a
+/// list of days. Order, matching, states and the day a request counts on
+/// take every stamp [`parse_timestamp`] reads.
+pub(crate) fn in_window(ms: i64) -> bool {
+    /// 2020-01-01T00:00:00Z.
+    const FIRST: i64 = 1_577_836_800_000;
+    /// 2100-01-01T00:00:00Z.
+    const END: i64 = 4_102_444_800_000;
+    (FIRST..END).contains(&ms)
+}
+
 /// `Date.parse` for the `YYYY-MM-DDTHH:MM:SS[.fff]Z` stamps transcripts
 /// carry, in epoch ms; `None` for anything else.
 pub fn parse_timestamp(s: &str) -> Option<i64> {
@@ -441,6 +455,15 @@ mod tests {
                 prompt: None,
             },
         )
+    }
+
+    #[test]
+    fn time_counts_from_2020_to_the_end_of_2099() {
+        let at = |s| in_window(parse_timestamp(s).expect("a stamp"));
+        assert!(!at("2019-12-31T23:59:59.999Z"));
+        assert!(at("2020-01-01T00:00:00.000Z"));
+        assert!(at("2099-12-31T23:59:59.999Z"));
+        assert!(!at("2100-01-01T00:00:00.000Z"));
     }
 
     #[test]
