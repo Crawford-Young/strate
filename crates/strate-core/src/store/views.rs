@@ -50,7 +50,8 @@
 //! edges); a chain's orchestrator under its spawner (kind `directs` for a
 //! `message` spawn, else the spawn's own kind). A worker that reads done is
 //! not drawn (#81): finished workers are the Audit's, or a host's through
-//! [`live_graph_with_done`] (#245). A teammate reads done
+//! [`live_graph_with_done`] (#245), but for one known only from its
+//! SubagentStop hook (#244). A teammate reads done
 //! while it rests (#83): its newest turn end, an idle notice in its lead's
 //! transcript or a TeammateIdle hook, is at or after its own last user or
 //! assistant record. A worker that hangs under an earlier link's
@@ -930,6 +931,9 @@ type Row = (GraphAgent, Option<(i64, String)>);
 /// idle notice in this session's own transcript, the lead's, matched by its
 /// meta name, or idle hook. Resting is not finished: the teammate can be
 /// woken.
+///
+/// A worker known from its SubagentStop alone, no transcript or meta
+/// stored, is left out: there is nothing to show of it (#244).
 fn session_agents(
     conn: &Connection,
     session_id: &str,
@@ -959,6 +963,7 @@ fn session_agents(
              NULLIF(a.cwd, ''), NULLIF(a.git_branch, '')
          FROM agents AS a JOIN agent_lanes AS l ON l.agent = a.id
          WHERE a.session_id = ?1
+             AND (a.agent_id IS NULL OR a.path IS NOT NULL OR a.hook_state IS NOT 'done')
          ORDER BY a.agent_id IS NOT NULL, a.id"
     ))?;
     let rows = stmt.query_map([session_id], |r| {
@@ -1084,7 +1089,8 @@ fn spawn_parents(conn: &Connection) -> Result<HashMap<i64, i64>> {
 
 /// `session_id`'s agents as [`session_agents`] reads them. One that hangs
 /// under the orchestrator of any link of its `/clear` chain (a teammate's
-/// lead can be another link's) hangs under `session_id`'s.
+/// lead can be another link's) hangs under `session_id`'s. So does one whose
+/// lead's link has no record stored, which the chain's links leave out.
 fn chain_agents(
     conn: &Connection,
     session_id: &str,
@@ -1172,7 +1178,8 @@ pub fn live_graph(conn: &Connection, tab: i64) -> Result<Option<LiveGraph>> {
 
 /// [`live_graph`], keeping the finished workers of the sessions it draws
 /// (#245): each reads done, under its own dispatcher. A resting teammate
-/// reads done too. It draws the same sessions and links as [`live_graph`],
+/// reads done too. A worker with nothing stored but its SubagentStop hook
+/// stays left out. It draws the same sessions and links as [`live_graph`],
 /// and a cloud tab's graph is the same from both.
 pub fn live_graph_with_done(conn: &Connection, tab: i64) -> Result<Option<LiveGraph>> {
     graph(conn, tab, true)

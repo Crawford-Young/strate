@@ -161,7 +161,8 @@ pub enum Status {
     /// rebuild of the agent model and a rollup of every session (#228).
     /// Until it ends the views read each session's last rollup.
     Indexing,
-    /// Caught up and rolled up; changes arrive as they happen. The first
+    /// Caught up, and rolled up but for what failed ([`Progress::health`]
+    /// says that); changes arrive as they happen. The first
     /// discovery pass starts here, so its dispatch and teammate edges come
     /// with a later change.
     Live,
@@ -178,8 +179,8 @@ pub struct Progress {
 
 impl Progress {
     /// [`Status::Live`] once the initial scan has caught up and every rollup
-    /// owed ran, or failed (that is logged, and it is tried again with later
-    /// batches), which can be before the first discovery pass's edges are
+    /// owed ran, or failed (that is logged and in [`Self::health`], and it is
+    /// tried again on its own), which can be before the first discovery pass's edges are
     /// stored; else [`Status::Indexing`]. It never goes back to indexing in this
     /// run.
     pub fn status(&self) -> Status {
@@ -264,8 +265,8 @@ impl Engine {
     /// and rollups an upgrade, a new zone or an exit mid catch-up left owed
     /// (#228): the thread does them once caught up, in slices, with registry
     /// polls and hooks stored between them, and [`Progress::status`] reads
-    /// [`Status::Indexing`] until then. If they fail, that is logged, not
-    /// returned here. The rebuild a new agent-model version owes goes with
+    /// [`Status::Indexing`] until then. If they fail, that is logged and in
+    /// [`Progress::health`], not returned here. The rebuild a new agent-model version owes goes with
     /// them, as one slice (#244). What it does wait for is the migrations.
     /// `on_change` runs on the engine thread after the store changed, at
     /// most once per `config.debounce`.
@@ -933,10 +934,13 @@ impl<F: FnMut()> Ingest<F> {
 
     /// Does one slice of what the store owes: the re-read of an older
     /// build's store (#228) or the rebuild of its model (#244), then what
-    /// the catch-up or an earlier run left stale. That is seconds of work on a large config dir, so registry
-    /// polls and hooks land between the slices (#227). With none left, or on
-    /// a failure, which holds the signal, the engine is live and the first
-    /// discovery is due. Returns whether none is left.
+    /// the catch-up or an earlier run left stale. That is seconds of work on
+    /// a large config dir, so registry polls and hooks land between the
+    /// slices (#227). With none left, or on a failure of the whole slice,
+    /// which holds the signal, the engine is live and the first discovery is
+    /// due. A session or a step that fails alone counts as done here, and is
+    /// tried again on its own ([`Store::roll_up_for`]). Returns whether none
+    /// is left.
     fn settle(&mut self) -> bool {
         self.notify.mark();
         match self.store.roll_up_for(self.slice) {
@@ -1062,9 +1066,10 @@ impl<F: FnMut()> Ingest<F> {
     /// ran. A session whose own rollup fails stays stale without failing
     /// it, and is skipped until its own records arrive or its backoff runs
     /// out ([`Store::roll_up`], #173). With settling unfinished it goes on
-    /// with that instead, a slice at a time.
+    /// with that instead, a slice at a time, and so with an upgrade's step
+    /// failing, which a slice tries again when it is due (#244).
     fn roll_up(&mut self) -> bool {
-        if self.settling != Settling::Idle {
+        if self.settling != Settling::Idle || self.store.step_behind().is_some() {
             return self.settle();
         }
         match self.store.roll_up() {
@@ -1100,7 +1105,8 @@ impl<F: FnMut()> Ingest<F> {
         });
     }
 
-    /// How long until the owed writes or a failing session's rollup are due.
+    /// How long until the owed writes, or a failing session's rollup or
+    /// upgrade step, are due.
     fn again_wait(&self, now: Instant) -> Option<Duration> {
         let at = match &self.again {
             Some(again) => Some(again.at),
@@ -1241,6 +1247,7 @@ impl<F: FnMut()> Ingest<F> {
             listed: self.listed,
             writes,
             costs_behind: self.store.costs_behind(),
+            step_behind: self.store.step_behind(),
         };
         let mut told = self
             .progress
@@ -1465,7 +1472,7 @@ mod tests {
         assert_eq!(registry_error_line(&mut last, &back), None);
     }
     use super::*;
-    use crate::health::Listing;
+    use crate::health::{Listing, Step};
     use crate::hooks::HookEvent;
     use std::sync::atomic::AtomicBool;
 
@@ -3041,6 +3048,75 @@ mod tests {
                 until(progress, "caught up", |h| *h == Health::default());
             });
         }
+    }
+
+    /// Leaves the agent model owed, and its rebuild failing on its own.
+    fn fail_model(root: &Path) {
+        rusqlite::Connection::open(root.join("strate.db"))
+            .expect("db")
+            .execute_batch(
+                "UPDATE meta SET value = '0' WHERE key = 'model';
+                 CREATE TRIGGER fail_model BEFORE INSERT ON meta WHEN NEW.key = 'model'
+                 BEGIN SELECT RAISE(ABORT, 'lorem'); END;",
+            )
+            .expect("trigger");
+    }
+
+    fn heal_model(root: &Path) {
+        rusqlite::Connection::open(root.join("strate.db"))
+            .expect("db")
+            .execute_batch("DROP TRIGGER fail_model")
+            .expect("heal");
+    }
+
+    /// An upgrade's step that keeps failing is said, and stops nothing that
+    /// doesn't need it: the engine is live, its signals go, and each live
+    /// batch has its cost, without a try of the step per batch (#244).
+    #[test]
+    fn a_failing_step_is_said_and_live_batches_go_on_without_it() {
+        let mut ingest = ingest("step-fails", None);
+        ingest.store.set_retry_after(Duration::from_secs(3600));
+        let root = ingest.root.clone();
+        fail_model(&root);
+        ingest.batch(&caught_up(&root), false);
+        assert_eq!(ingest.progress.status(), Status::Live);
+        ingest.publish();
+        let behind = ingest.progress.health().step_behind.expect("said");
+        assert_eq!(behind.step, Step::Model);
+        assert!(behind.error.message.contains("lorem"), "{behind:?}");
+        let now = Instant::now();
+        assert!(ingest.notify.take(now), "no signal waits for it");
+
+        heal_model(&root);
+        ingest.batch(&s1_batch(&root, 0, "00:00"), false);
+        assert!(ingest.notify.take(now), "nor the batch's");
+        let reader = Store::open_reader(root.join("strate.db")).expect("reader");
+        let run_ms = "SELECT run_ms FROM sessions WHERE session_id = 's1'";
+        let run_ms: Option<i64> = reader.query_row(run_ms, [], |r| r.get(0)).expect("s1");
+        assert_eq!(run_ms, Some(0), "s1 is rolled up");
+        ingest.publish();
+        let health = ingest.progress.health();
+        assert!(health.step_behind.is_some(), "its backoff is not over");
+        assert!(health.writes.is_empty(), "{:?}", health.writes);
+        assert!(ingest.again_wait(now).is_some(), "the clock retries it");
+    }
+
+    /// No batch is needed for a failing step to be tried again and done.
+    #[test]
+    fn a_failing_step_is_done_on_the_clock_once_it_can_be() {
+        let mut ingest = ingest("step-clock", None);
+        ingest.store.set_retry_after(Duration::from_millis(50));
+        let root = ingest.root.clone();
+        fail_model(&root);
+        let progress = ingest.progress.clone();
+        let (feed, batches) = unbounded();
+        feed.send(caught_up(&root)).expect("queued");
+        let (stop, worker) = run_loop(ingest, &root, batches);
+        until(&progress, "behind", |h| h.step_behind.is_some());
+        heal_model(&root);
+        until(&progress, "done", |h| *h == Health::default());
+        drop(stop);
+        worker.join().expect("loop");
     }
 
     /// A write refused for what is in it is not tried again, and holds up

@@ -9,7 +9,8 @@ export const STORE_CHANGED = 'store-changed'
 
 /**
  * `indexing` until the initial scan is stored and what it, an upgrade or an earlier run left
- * owed (a re-read, rollups) is done or has failed, then `live`.
+ * owed (a re-read, the agent model, rollups) is done or has failed, then `live`. What failed is
+ * a notice.
  */
 export type Status = 'indexing' | 'live'
 
