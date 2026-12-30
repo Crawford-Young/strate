@@ -58,7 +58,7 @@ fn dropped(lines: i64) -> Notice {
         id: "dropped",
         title,
         place: None,
-        detail: "Lines passed by before strate began counting them aren't included.".into(),
+        detail: "Lines skipped by earlier versions of strate aren't counted.".into(),
     }
 }
 
@@ -659,6 +659,14 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(said(0), []);
+        let health = Health {
+            dropped_lines: 1,
+            ..Health::default()
+        };
+        assert_eq!(
+            notices(&health, &[], None)[0].detail,
+            "Lines skipped by earlier versions of strate aren't counted."
+        );
         assert_eq!(
             said(1),
             [(

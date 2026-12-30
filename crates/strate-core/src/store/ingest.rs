@@ -53,25 +53,26 @@ fn owner_of(path: &Path) -> Owner {
     }
 }
 
-/// `meta` keys `dropped:<file>`: the lines of a transcript that could not be
-/// read, so are not stored. Counted with the offset that passes them, so each
-/// counts once and the count outlives a restart. A file read again from 0
-/// starts its count over.
-fn count_unread(conn: &Connection, file: &str, unread: i64, reset: bool) -> Result<()> {
-    let key = format!("dropped:{file}");
+/// One `meta` key per line of a transcript that could not be read, so is not
+/// stored: `dropped:<file>\u{1}<offset>`, kept across restarts. Keyed by
+/// where the line is, it counts once however often it is delivered, as by two
+/// copies of strate that tail on their own offsets. A reset, or a file with no
+/// stored offset, first forgets the file's lines; they are added again as the
+/// read reaches them.
+fn count_unread(conn: &Connection, file: &str, unread: &[u64], reset: bool) -> Result<()> {
     let read_before = conn
         .prepare_cached("SELECT 1 FROM offsets WHERE path = ?1")?
         .exists([file])?;
     if reset || !read_before {
-        conn.prepare_cached("DELETE FROM meta WHERE key = ?1")?
-            .execute([&key])?;
+        conn.prepare_cached("DELETE FROM meta WHERE key >= ?1 AND key < ?2")?
+            .execute([
+                format!("dropped:{file}\u{1}"),
+                format!("dropped:{file}\u{2}"),
+            ])?;
     }
-    if unread > 0 {
-        conn.prepare_cached(
-            "INSERT INTO meta (key, value) VALUES (?1, ?2)
-             ON CONFLICT (key) DO UPDATE SET value = value + excluded.value",
-        )?
-        .execute(params![key, unread])?;
+    let mut add = conn.prepare_cached("INSERT OR IGNORE INTO meta (key, value) VALUES (?1, '')")?;
+    for offset in unread {
+        add.execute([format!("dropped:{file}\u{1}{offset}")])?;
     }
     Ok(())
 }
@@ -79,11 +80,8 @@ fn count_unread(conn: &Connection, file: &str, unread: i64, reset: bool) -> Resu
 /// The lines left out of every transcript ([`count_unread`]).
 pub(super) fn dropped_lines(conn: &Connection) -> Result<i64> {
     // `;` follows `:`, so the range is every `dropped:` key.
-    conn.prepare_cached(
-        "SELECT ifnull(sum(CAST(value AS INTEGER)), 0) FROM meta
-         WHERE key >= 'dropped:' AND key < 'dropped;'",
-    )?
-    .query_row([], |r| r.get(0))
+    conn.prepare_cached("SELECT count(*) FROM meta WHERE key >= 'dropped:' AND key < 'dropped;'")?
+        .query_row([], |r| r.get(0))
 }
 
 /// Stores a batch's events and its checkpoint, then relinks the batch's
@@ -102,7 +100,7 @@ pub(super) fn batch(conn: &Connection, batch: &Batch) -> Result<BTreeSet<String>
     let mut requests = BTreeSet::new();
     let mut messaged = false;
     let mut launched = false;
-    let mut unread = 0i64;
+    let mut unread = Vec::new();
     let mut reset = false;
     let inputs = launch_inputs(conn, &owner.session_id)?;
     for event in &batch.events {
@@ -130,7 +128,7 @@ pub(super) fn batch(conn: &Connection, batch: &Batch) -> Result<BTreeSet<String>
                     requests.extend(key?);
                 }
             }
-            TailEvent::Malformed { .. } => unread += 1,
+            TailEvent::Malformed { offset, .. } => unread.push(*offset),
             TailEvent::Error { .. } | TailEvent::CaughtUp => {}
         }
     }
@@ -162,7 +160,7 @@ pub(super) fn batch(conn: &Connection, batch: &Batch) -> Result<BTreeSet<String>
     }
     if let Some(c) = batch.checkpoint {
         // Before the offset is written: with none, the file is read from 0.
-        count_unread(conn, &file, unread, reset)?;
+        count_unread(conn, &file, &unread, reset)?;
         conn.prepare_cached(
             "INSERT INTO offsets (path, byte_offset, volume, file_index, check_hash)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -1254,5 +1252,68 @@ mod tests {
         assert_eq!(sub.session_id, "s1");
         assert_eq!(sub.agent_id.as_deref(), Some("a7"));
         assert_eq!(sub.project_dir.as_deref(), Some("-work-x"));
+    }
+
+    /// Two copies of strate tail on their own offsets, so each delivers every
+    /// line: it still counts once, in any order.
+    #[test]
+    fn a_line_two_copies_read_is_counted_once() {
+        let dir = test_dir("ingest-two-copies");
+        let mut a = Store::open(dir.join("strate.db")).expect("open");
+        let mut b = Store::open(dir.join("strate.db")).expect("open");
+        // The unreadable line at `offset`, 10 bytes long.
+        let line = |file: &str, offset: u64, reset: bool| {
+            let path: std::sync::Arc<Path> = dir.join("projects/-work-x").join(file).into();
+            let mut events = vec![TailEvent::Malformed {
+                path: path.clone(),
+                offset,
+                error: "lorem".into(),
+            }];
+            if reset {
+                let reason = crate::tail::ResetReason::Truncated;
+                let path = path.clone();
+                events.insert(0, TailEvent::Reset { path, reason });
+            }
+            Batch {
+                path,
+                events,
+                checkpoint: Some(crate::tail::Checkpoint {
+                    offset: offset + 10,
+                    identity: crate::tail::FileIdentity {
+                        volume: 0,
+                        index: 0,
+                    },
+                    check: None,
+                }),
+            }
+        };
+        let count = |store: &Store| store.dropped_lines().expect("count");
+
+        // In step, then one a whole read behind the other.
+        a.ingest(&line("s1.jsonl", 0, false)).expect("a");
+        b.ingest(&line("s1.jsonl", 0, false)).expect("b");
+        assert_eq!(count(&a), 1);
+        a.ingest(&line("s2.jsonl", 0, false)).expect("a");
+        a.ingest(&line("s2.jsonl", 10, false)).expect("a");
+        b.ingest(&line("s2.jsonl", 0, false)).expect("b");
+        b.ingest(&line("s2.jsonl", 10, false)).expect("b");
+        assert_eq!(count(&a), 3);
+
+        // Both read a rewritten s2 again, over two batches, turn about.
+        a.ingest(&line("s2.jsonl", 0, true)).expect("a");
+        b.ingest(&line("s2.jsonl", 0, true)).expect("b");
+        a.ingest(&line("s2.jsonl", 10, false)).expect("a");
+        b.ingest(&line("s2.jsonl", 10, false)).expect("b");
+        assert_eq!(count(&a), 3);
+
+        // One is done, and the file grows, before the other is through.
+        a.ingest(&line("s2.jsonl", 0, true)).expect("a");
+        a.ingest(&line("s2.jsonl", 10, false)).expect("a");
+        b.ingest(&line("s2.jsonl", 0, true)).expect("b");
+        a.ingest(&line("s2.jsonl", 20, false)).expect("a");
+        b.ingest(&line("s2.jsonl", 10, false)).expect("b");
+        b.ingest(&line("s2.jsonl", 20, false)).expect("b");
+        assert_eq!(count(&a), 4);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
