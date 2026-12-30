@@ -45,8 +45,8 @@ impl Reader {
 }
 
 /// `indexing` until the initial scan is stored and what it, an upgrade or an
-/// earlier run left owed (a re-read, rollups) is done or has failed, then
-/// `live` ([`Status`]).
+/// earlier run left owed (a re-read, the agent model, rollups) is done or has
+/// failed, then `live` ([`Status`]). What failed is a notice (`trouble.rs`).
 #[tauri::command(async)]
 pub fn status(progress: State<'_, Arc<Progress>>) -> Status {
     progress.status()
