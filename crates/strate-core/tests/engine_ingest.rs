@@ -204,6 +204,65 @@ fn a_subagent_dispatched_after_catch_up_gets_its_edge() {
     engine.stop();
 }
 
+#[test]
+fn a_dispatch_line_written_after_its_subagents_discovery_pass_still_links_it() {
+    let temp = Temp::new("late-call");
+    let main = temp.write("s-alpha.jsonl", &session_lines());
+    let (_changes, on_change) = counter();
+    let engine = Engine::start(temp.config(None, None), on_change).expect("start");
+    let progress = engine.progress();
+    wait_for("live", || progress.status() == Status::Live);
+
+    subagent(&temp, "a2", "toolu_2", "2026-10-08T10:00:30.000Z");
+    let reader = Store::open_reader(temp.db()).expect("reader");
+    let result = || -> Option<Option<String>> {
+        reader
+            .query_row(
+                "SELECT dispatch_result FROM agents WHERE agent_id = 'a2'",
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+    };
+    let linked = || -> bool {
+        reader
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM edges AS e JOIN agents AS a ON a.id = e.child
+                     WHERE a.agent_id = 'a2' AND e.kind = 'dispatch')",
+                [],
+                |r| r.get(0),
+            )
+            .expect("edges")
+    };
+    wait_for("a2's row", || result().is_some());
+    // Several times `rediscover_after`: the pass a2 asked for is over.
+    thread::sleep(Duration::from_secs(1));
+    assert!(!linked(), "nothing names toolu_2 yet");
+
+    let call = line(serde_json::json!({"type": "assistant", "uuid": "u3",
+        "timestamp": "2026-10-08T10:00:29.000Z", "requestId": "req-2",
+        "message": {"id": "m2", "model": "claude-haiku-4-5",
+            "content": [{"type": "tool_use", "id": "toolu_2", "name": "Agent", "input": {}}],
+            "usage": {"input_tokens": 1000, "output_tokens": 100}}}));
+    let launched = line(serde_json::json!({"type": "user", "uuid": "u4",
+        "timestamp": "2026-10-08T10:00:31.000Z",
+        "toolUseResult": {"status": "async_launched"},
+        "message": {"role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "toolu_2", "content": "Lorem."}]}}));
+    OpenOptions::new()
+        .append(true)
+        .open(&main)
+        .expect("open")
+        .write_all(format!("{call}{launched}").as_bytes())
+        .expect("append");
+
+    wait_for("a2's dispatch edge", linked);
+    wait_for("a2's launch result", || {
+        result() == Some(Some("async_launched".into()))
+    });
+    engine.stop();
+}
+
 /// Writes session `s-alpha` with a subagent whose meta is a named pipe,
 /// which holds a discovery pass open until the test closes it. The
 /// subagent's transcript is empty, so only discovery reads the meta.
