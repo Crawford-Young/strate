@@ -463,6 +463,21 @@ fn a_worker_finishes_once_its_leads_process_is_gone() {
 }
 
 #[test]
+fn a_far_stamped_record_keeps_no_worker_of_a_gone_process_running() {
+    let mut h = Home::new("lanes-far-stamp");
+    let lead = process("s1", 4103, "09:59:00");
+    h.registry(&[appeared(&lead, "10:00:00"), polled("10:00:00")]);
+    h.feed("s1", None, &[prompt("10:00:00")]);
+    let node = h.dispatched("s1", "w1", orchestrator("s1"), None);
+    h.graph(vec![node]);
+    let mut far = prompt("10:01:00");
+    far["timestamp"] = json!("9999-12-31T23:59:59.999Z");
+    h.feed("s1", Some("w1"), &[prompt("10:01:00"), far]);
+    h.registry(&[gone(&lead, "10:02:00"), polled("10:02:02")]);
+    assert!(h.agent("s1", Some("w1")).finished);
+}
+
+#[test]
 fn a_worker_of_a_session_never_listed_finishes_once_a_later_poll_omits_it() {
     let mut h = Home::new("lanes-worker-unlisted");
     h.feed("s1", None, &[prompt("10:00:00")]);

@@ -304,8 +304,9 @@ impl Store {
     }
 
     /// Begins a write transaction. Fails, writing nothing, once another
-    /// build has taken the store over: it is at another schema, price list
-    /// or rollup version than this build left it at when it opened it.
+    /// build has taken the store over: it is at another schema, price list,
+    /// pricing logic, context-window table or rollup version than this build
+    /// left it at when it opened it, or at a newer model version than its own.
     /// Every write but the open's own goes through here.
     pub fn transaction(&mut self) -> Result<Ingest<'_>> {
         let tx = self.begin()?;

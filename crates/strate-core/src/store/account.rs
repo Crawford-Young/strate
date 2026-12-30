@@ -954,16 +954,21 @@ impl Lines {
 }
 
 /// [`spans`]' query: [`LINES_SQL`]'s records, from the same index.
-const SPANS_SQL: &str = "SELECT agent_id, min(timestamp), max(timestamp)
+const SPANS_SQL: &str = concat!(
+    "SELECT agent_id, min(timestamp), max(timestamp)
      FROM events
-     WHERE session_id = ?1 AND timestamp IS NOT NULL
+     WHERE session_id = ?1 AND timestamp IS NOT NULL AND ",
+    time::in_window!("+timestamp"),
+    "
        AND ifnull(type, '') NOT IN ('custom-title', 'ai-title', 'cost-state')
-     GROUP BY agent_id";
+     GROUP BY agent_id"
+);
 
 /// The spans ([`Lines::span`]) of a session's agents, by agent id, read
 /// from its records: what its rollup will store in `agents`. The stamps are
-/// compared as text, a quarter of [`Lines::load`]'s time (#20), so an agent
-/// whose first or last one does not parse has no span until that rollup.
+/// compared as text, a quarter of [`Lines::load`]'s time (#20), those outside
+/// the window of a usable one left out, so an agent whose first or last one
+/// left does not parse has no span until that rollup.
 pub(super) fn spans(
     conn: &Connection,
     session_id: &str,
@@ -1037,6 +1042,44 @@ pub(super) fn session_runs(conn: &Connection, session_id: &str, tz: &TimeZone) -
     Ok(out)
 }
 
+/// [`Near::load`]'s query: [`LINES_SQL`]'s records with a stamp in the
+/// window, from the same index.
+const NEAR_SQL: &str = concat!(
+    "SELECT agent_id, byte_offset, timestamp
+     FROM events
+     WHERE session_id = ?1 AND timestamp IS NOT NULL AND ",
+    time::in_window!("+timestamp"),
+    "
+       AND ifnull(type, '') NOT IN ('custom-title', 'ai-title', 'cost-state')
+     ORDER BY agent_id, byte_offset"
+);
+
+/// (byte offset, epoch ms) of each agent's timed records, in transcript
+/// order: about when a record stamped outside the window was written.
+struct Near(HashMap<Option<String>, Vec<(i64, i64)>>);
+
+impl Near {
+    fn load(conn: &Connection, session_id: &str) -> Result<Self> {
+        let mut out: HashMap<_, Vec<_>> = HashMap::new();
+        let mut stmt = conn.prepare_cached(NEAR_SQL)?;
+        let mut rows = stmt.query([session_id])?;
+        while let Some(r) = rows.next()? {
+            if let Some(ms) = time::parse_timestamp(&r.get::<_, String>(2)?) {
+                out.entry(r.get(0)?).or_default().push((r.get(1)?, ms));
+            }
+        }
+        Ok(Self(out))
+    }
+
+    /// The time of `agent`'s last timed record before `offset`, else of its
+    /// first after it.
+    fn at(&self, agent: &Option<String>, offset: i64) -> Option<i64> {
+        let records = self.0.get(agent)?;
+        let after = records.partition_point(|&(at, _)| at < offset);
+        records.get(after.saturating_sub(1)).map(|&(_, ms)| ms)
+    }
+}
+
 fn session(conn: &Connection, session_id: &str, tz: &TimeZone) -> Result<()> {
     let lines = Lines::load(conn, session_id)?;
     let main = &lines.main;
@@ -1060,9 +1103,27 @@ fn session(conn: &Connection, session_id: &str, tz: &TimeZone) -> Result<()> {
         }
         whole
     });
-    // A request counts on the day of its own record.
+    // A request, and a record's peer messages, count on the day of their own
+    // record. One stamped outside the window counts on the day of the record
+    // near it: a cell with no day is in no Audit range, and its $ is real.
+    let mut near: Option<Near> = None;
+    let mut day_of = |agent: &Option<String>, at: Option<String>, offset: i64| {
+        let at = at.as_deref();
+        let ms = match at.and_then(time::parse_timestamp) {
+            Some(ms) => Some(ms),
+            None if at.and_then(time::parse_any_year).is_none() => None,
+            None => {
+                let near = match &mut near {
+                    Some(near) => near,
+                    none => none.insert(Near::load(conn, session_id)?),
+                };
+                near.at(agent, offset)
+            }
+        };
+        Ok::<_, rusqlite::Error>(ms.and_then(|ms| time::local_day(tz, ms)))
+    };
     let mut stmt = conn.prepare_cached(
-        "SELECT agent_id, timestamp, model, usage, cost_usd FROM requests
+        "SELECT agent_id, timestamp, model, usage, cost_usd, byte_offset FROM requests
          WHERE session_id = ?1
          ORDER BY timestamp, id",
     )?;
@@ -1072,13 +1133,9 @@ fn session(conn: &Connection, session_id: &str, tz: &TimeZone) -> Result<()> {
     let mut peaks: BTreeMap<Option<String>, f64> = BTreeMap::new();
     while let Some(r) = rows.next()? {
         let agent: Option<String> = r.get(0)?;
-        let at: Option<String> = r.get(1)?;
         let model: Option<String> = r.get(2)?;
         let usage: String = r.get(3)?;
-        let day = at
-            .as_deref()
-            .and_then(time::parse_timestamp)
-            .and_then(|ms| time::local_day(tz, ms));
+        let day = day_of(&agent, r.get(1)?, r.get(5)?)?;
         let usage = Usage::from_json(&serde_json::from_str(&usage).unwrap_or(Value::Null));
         if let Some(pct) = model
             .as_deref()
@@ -1093,20 +1150,16 @@ fn session(conn: &Connection, session_id: &str, tz: &TimeZone) -> Result<()> {
             .request(n, model, &usage, r.get(4)?);
         n += 1;
     }
-    // A record's peer messages count on the day of the record.
     let mut stmt = conn.prepare_cached(
-        "SELECT agent_id, timestamp, peer_message FROM events
+        "SELECT agent_id, timestamp, peer_message, byte_offset FROM events
          WHERE session_id = ?1 AND peer_message IS NOT NULL",
     )?;
     let mut rows = stmt.query([session_id])?;
     while let Some(r) = rows.next()? {
-        let at: Option<String> = r.get(1)?;
-        let day = at
-            .as_deref()
-            .and_then(time::parse_timestamp)
-            .and_then(|ms| time::local_day(tz, ms));
+        let agent: Option<String> = r.get(0)?;
+        let day = day_of(&agent, r.get(1)?, r.get(3)?)?;
         let count: i64 = r.get(2)?;
-        buckets.entry((r.get(0)?, day)).or_default().peer_messages += count;
+        buckets.entry((agent, day)).or_default().peer_messages += count;
     }
     conn.prepare_cached("DELETE FROM audit_cells WHERE session_id = ?1")?
         .execute([session_id])?;
@@ -1450,7 +1503,7 @@ mod tests {
         let db = dir.join("strate.db");
         drop(Store::open(&db).expect("open"));
         let conn = Store::open_reader(&db).expect("reader");
-        for sql in [LINES_SQL, SPANS_SQL] {
+        for sql in [LINES_SQL, SPANS_SQL, NEAR_SQL] {
             assert_eq!(
                 query_plan(&conn, sql).join("\n"),
                 "SEARCH events USING COVERING INDEX events_timeline (session_id=?)"

@@ -70,9 +70,26 @@ impl Split {
     }
 }
 
+/// SQL: whether `$stamp`, a transcript's stamp as stored, is in
+/// [`parse_timestamp`]'s window. Text compares as time does here.
+macro_rules! in_window {
+    ($stamp:literal) => {
+        concat!("(", $stamp, " >= '2020' AND ", $stamp, " < '2100')")
+    };
+}
+pub(crate) use in_window;
+
 /// `Date.parse` for the `YYYY-MM-DDTHH:MM:SS[.fff]Z` stamps transcripts
-/// carry, in epoch ms; `None` for anything else.
+/// carry, in epoch ms; `None` for anything else, a year outside 2020 to
+/// 2099 included. Such a stamp is a broken clock's, and one of them would
+/// stretch its session's time over every day between. SQL that compares the
+/// stored text itself applies the same window with `in_window!`.
 pub fn parse_timestamp(s: &str) -> Option<i64> {
+    parse_any_year(s).filter(|_| ("2020".."2100").contains(&&s[..4]))
+}
+
+/// [`parse_timestamp`] in any year, for the stamps GitHub sets.
+pub(crate) fn parse_any_year(s: &str) -> Option<i64> {
     let (clock, fraction) = s.strip_suffix('Z')?.split_at_checked(19)?;
     let b = clock.as_bytes();
     if [4, 7].iter().any(|&i| b[i] != b'-') || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
@@ -443,6 +460,30 @@ mod tests {
         )
     }
 
+    /// The same window in ms, and as SQL on the stored text.
+    #[test]
+    fn a_stamp_outside_2020_to_2100_is_no_time() {
+        let db = rusqlite::Connection::open_in_memory().expect("db");
+        let sql = concat!("SELECT ", in_window!("?1"));
+        for (stamp, usable) in [
+            ("0000-01-01T00:00:00.000Z", false),
+            ("1970-01-01T00:00:00.000Z", false),
+            ("2019-12-31T23:59:59.999Z", false),
+            ("2020-01-01T00:00:00Z", true),
+            ("2020-01-01T00:00:00.000Z", true),
+            ("2099-12-31T23:59:59.999Z", true),
+            ("2099-12-31T23:59:59Z", true),
+            ("2100-01-01T00:00:00Z", false),
+            ("2100-01-01T00:00:00.000Z", false),
+            ("9999-12-31T23:59:59.999Z", false),
+        ] {
+            assert!(parse_any_year(stamp).is_some(), "{stamp}");
+            assert_eq!(parse_timestamp(stamp).is_some(), usable, "{stamp}");
+            let in_sql: bool = db.query_row(sql, [stamp], |r| r.get(0)).expect("sql");
+            assert_eq!(in_sql, usable, "{stamp} in SQL");
+        }
+    }
+
     #[test]
     fn timestamps_parse_to_epoch_ms() {
         // 2026-01-01 is day 20454 (946684800 s at 2000-01-01, plus 9497
@@ -455,7 +496,7 @@ mod tests {
             parse_timestamp("2026-10-03T10:00:05.12345Z"),
             Some(T0 + 5123)
         );
-        assert_eq!(parse_timestamp("1970-01-01T00:00:00.000Z"), Some(0));
+        assert_eq!(parse_any_year("1970-01-01T00:00:00.000Z"), Some(0));
         assert_eq!(
             parse_timestamp("2024-02-29T00:00:00.000Z"),
             Some(1_709_164_800_000)

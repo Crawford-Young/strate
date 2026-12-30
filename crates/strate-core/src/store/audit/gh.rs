@@ -7,7 +7,7 @@ use rusqlite::Connection;
 
 use super::{GithubError, Progress};
 use crate::store::Result;
-use crate::time::parse_timestamp;
+use crate::time::parse_any_year;
 
 /// The cached GitHub issues and their closing PRs.
 pub(crate) struct Gh {
@@ -46,7 +46,7 @@ pub(crate) struct GhPr {
 
 impl Gh {
     pub(crate) fn load(conn: &Connection) -> Result<Self> {
-        let at = |s: Option<String>| s.as_deref().and_then(parse_timestamp);
+        let at = |s: Option<String>| s.as_deref().and_then(parse_any_year);
         let mut issues: HashMap<(String, i64), GhIssue> = HashMap::new();
         let mut epics: HashSet<(String, i64)> = HashSet::new();
         let mut stmt = conn.prepare_cached(

@@ -10,7 +10,7 @@ use super::gh::{Gh, GhPr};
 use super::{AuditFilter, Tokens, role_key};
 use crate::charge::{Charge, ChargeKind};
 use crate::store::Result;
-use crate::time::parse_timestamp;
+use crate::time::{in_window, parse_timestamp};
 
 /// The cells in a filter, with what they belong to.
 pub(crate) struct Cells {
@@ -126,8 +126,8 @@ impl Cells {
         };
         let mut seen_sessions: HashSet<(String, Option<i64>)> = HashSet::new();
         let mut seen_agents: HashSet<(String, String)> = HashSet::new();
-        // A cell with a NULL day (a request with no usable timestamp) is in
-        // no range: `day BETWEEN` is never true for NULL.
+        // A cell with a NULL day (a request of an agent with no usable
+        // timestamp) is in no range: `day BETWEEN` is never true for NULL.
         let mut stmt = conn.prepare_cached(
             "SELECT session_id, agent_id, day, model, wall_ms, active_ms, wait_ms, ask_ms,
                  cost_usd, unpriced, input_tokens, output_tokens, cache_read_tokens,
@@ -596,16 +596,20 @@ pub(crate) struct Session {
 /// A session's chain, start, last activity (the latest record its timeline
 /// counts, read from the `events_session_time` index alone: v10, #46) and
 /// names and its main agent's role.
-const SESSION_SQL: &str = "SELECT
+const SESSION_SQL: &str = concat!(
+    "SELECT
          (SELECT ifnull(process_root, session_id) FROM sessions WHERE session_id = ?1),
          (SELECT started_at FROM sessions WHERE session_id = ?1),
          (SELECT max(timestamp) FROM events
-          WHERE session_id = ?1 AND timestamp IS NOT NULL
+          WHERE session_id = ?1 AND ",
+    in_window!("timestamp"),
+    "
             AND ifnull(type, '') NOT IN ('custom-title', 'ai-title', 'cost-state')),
          (SELECT name FROM agents WHERE session_id = ?1 AND agent_id IS NULL),
          (SELECT role FROM agents WHERE session_id = ?1 AND agent_id IS NULL),
          (SELECT name FROM registry WHERE session_id = ?1 AND name <> ''
-          ORDER BY gone, last_seen_ms DESC, id DESC LIMIT 1)";
+          ORDER BY gone, last_seen_ms DESC, id DESC LIMIT 1)"
+);
 
 impl Session {
     fn load(conn: &Connection, session_id: &str) -> Result<Self> {
@@ -643,19 +647,25 @@ impl Session {
 
 /// [`Agent::load_all`]'s query: each subagent's first and last record from
 /// the `events_timeline` index.
-const AGENTS_SQL: &str = "SELECT a.session_id, a.agent_id,
+const AGENTS_SQL: &str = concat!(
+    "SELECT a.session_id, a.agent_id,
      coalesce(a.name, a.description, a.agent_type), a.agent_type, a.run_ms, a.role,
      (SELECT min(e.timestamp) FROM events AS e INDEXED BY events_timeline
       WHERE e.session_id = a.session_id AND e.agent_id = a.agent_id
-        AND e.timestamp IS NOT NULL),
+        AND ",
+    in_window!("e.timestamp"),
+    "),
      (SELECT max(e.timestamp) FROM events AS e INDEXED BY events_timeline
       WHERE e.session_id = a.session_id AND e.agent_id = a.agent_id
-        AND e.timestamp IS NOT NULL)
+        AND ",
+    in_window!("e.timestamp"),
+    ")
  FROM agents AS a
  WHERE a.agent_id IS NOT NULL AND a.session_id IN (
      SELECT session_id FROM audit_cells
      WHERE day BETWEEN ?1 AND ?2 AND agent_id IS NOT NULL
- )";
+ )"
+);
 
 /// A subagent as its node shows it.
 pub(crate) struct Agent {

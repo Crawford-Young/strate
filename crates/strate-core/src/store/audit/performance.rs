@@ -37,7 +37,7 @@ use super::cells::{self, Cell, Cells};
 use super::gh::Gh;
 use super::{AuditFilter, Tokens, role_key};
 use crate::store::{Result, account};
-use crate::time::{Cat, USER_TOOLS, local_day, parse_timestamp};
+use crate::time::{Cat, USER_TOOLS, in_window, local_day, parse_any_year, parse_timestamp};
 
 /// A dispatch never notified is running while its last record is this
 /// close to the store's newest.
@@ -283,8 +283,14 @@ impl Range {
 
 /// The store's newest record time: the clock "running" is judged by.
 fn newest_record(conn: &Connection) -> Result<Option<i64>> {
-    let newest: Option<String> =
-        conn.query_row("SELECT max(timestamp) FROM events", [], |r| r.get(0))?;
+    let newest: Option<String> = conn.query_row(
+        concat!(
+            "SELECT max(timestamp) FROM events WHERE ",
+            in_window!("timestamp")
+        ),
+        [],
+        |r| r.get(0),
+    )?;
     Ok(newest.as_deref().and_then(parse_timestamp))
 }
 
@@ -313,18 +319,21 @@ impl AgentInfo {
     }
 
     fn load_all(conn: &Connection) -> Result<HashMap<AgentKey, Self>> {
-        let mut stmt = conn.prepare_cached(
+        let mut stmt = conn.prepare_cached(concat!(
             "SELECT a.session_id, a.agent_id, a.agent_type, a.model, a.outcome, a.followups,
                  a.context_peak_pct,
                  CASE WHEN a.agent_id IS NOT NULL THEN
-                     (SELECT max(e.timestamp) FROM events AS e
-                      WHERE e.session_id = a.session_id AND e.agent_id = a.agent_id)
+                     (SELECT max(e.timestamp) FROM events AS e INDEXED BY events_timeline
+                      WHERE e.session_id = a.session_id AND e.agent_id = a.agent_id
+                        AND ",
+            in_window!("e.timestamp"),
+            ")
                  END,
                  p.session_id, p.agent_id, a.role
              FROM agents AS a
              LEFT JOIN edges AS d ON d.child = a.id AND d.kind = 'dispatch'
-             LEFT JOIN agents AS p ON p.id = d.parent",
-        )?;
+             LEFT JOIN agents AS p ON p.id = d.parent"
+        ))?;
         let mut rows = stmt.query([])?;
         let mut out = HashMap::new();
         while let Some(r) = rows.next()? {
@@ -951,7 +960,7 @@ impl Read<'_> {
         while let Some(r) = rows.next()? {
             let repo: String = r.get(0)?;
             let merged: String = r.get(1)?;
-            let in_range = parse_timestamp(&merged)
+            let in_range = parse_any_year(&merged)
                 .and_then(|ms| self.day_in_range(ms))
                 .is_some();
             if in_range && self.wanted(Some(&repo)) {

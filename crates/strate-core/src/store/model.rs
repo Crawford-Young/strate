@@ -67,6 +67,7 @@ use super::names::Names;
 use super::{Result, account};
 use crate::charge::{Charge, ChargeKind, NameForm, ParsedName, parse_agent_name};
 use crate::discovery::launches;
+use crate::time::in_window;
 
 /// What the stored model was built by, under meta `model`: a store at
 /// another version (one from before v21 too) owes a rebuild from its open
@@ -164,7 +165,8 @@ const REGISTRY_NAME: &str = "(SELECT r.name FROM registry AS r
 /// the registry vouched for that time or later (meta `registry_polled`), so
 /// a process running then has its row unless two good polls in a row
 /// omitted it. No record, or none vouched for yet, is not finished.
-pub(super) const FINISHED_SQL: &str = "(a.agent_id IS NOT NULL AND CASE
+pub(super) const FINISHED_SQL: &str = concat!(
+    "(a.agent_id IS NOT NULL AND CASE
     WHEN a.finished IS 1 OR a.dispatch_result IS 'answered'
         OR EXISTS (SELECT 1 FROM events AS n
             WHERE n.session_id = a.session_id AND n.notification_task = a.agent_id) THEN 1
@@ -178,8 +180,12 @@ pub(super) const FINISHED_SQL: &str = "(a.agent_id IS NOT NULL AND CASE
                         = ifnull(s.process_root, s.session_id))
         FROM (SELECT CAST(round(max(unixepoch(e.timestamp, 'subsec')) * 1000) AS INTEGER) AS last
             FROM events AS e
-            WHERE e.session_id = a.session_id AND e.agent_id = a.agent_id) AS w), 0)
-    END)";
+            WHERE e.session_id = a.session_id AND e.agent_id = a.agent_id
+                AND ",
+    in_window!("+e.timestamp"),
+    ") AS w), 0)
+    END)"
+);
 
 /// Every agent of the model, by session, orchestrator first.
 pub fn agent_model(conn: &Connection) -> Result<Vec<ModelAgent>> {

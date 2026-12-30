@@ -11,6 +11,7 @@ use super::{Result, account, live, model};
 use crate::cost::SYNTHETIC;
 use crate::discovery::{AgentRef, Graph, Link, Unresolved, meta_finished, meta_of, scalar_text};
 use crate::tail::{Batch, TailEvent};
+use crate::time::{in_window, parse_timestamp};
 
 /// The agent a transcript belongs to, read from where it sits in the
 /// layout: `<project>/<sessionId>.jsonl` is the orchestrator,
@@ -207,9 +208,13 @@ const STORED_RESULT_SQL: &str = concat!(
 
 /// Sets session `?1`'s start, its orchestrator's earliest record time. The
 /// records are walked in time order, ending at the orchestrator's first.
-const START_SQL: &str = "UPDATE sessions SET started_at = (SELECT min(e.timestamp) FROM events AS e
-        WHERE e.session_id = ?1 AND e.agent_id IS NULL AND e.timestamp IS NOT NULL)
-    WHERE session_id = ?1";
+const START_SQL: &str = concat!(
+    "UPDATE sessions SET started_at = (SELECT min(e.timestamp) FROM events AS e
+        WHERE e.session_id = ?1 AND e.agent_id IS NULL AND ",
+    in_window!("e.timestamp"),
+    ")
+    WHERE session_id = ?1"
+);
 
 /// Stores subagent `id`'s dispatch edge while none links it yet, by
 /// discovery's rule over the store instead of the files: the meta Claude
@@ -505,8 +510,12 @@ fn record(
     // A message written after a PermissionRequest hook: the agent moved on,
     // and its wait ends at the record. Bookkeeping (attachments, queue
     // operations, system and file-history records) can be written while
-    // the prompt still shows.
-    if let (Some("user" | "assistant"), Some(timestamp)) = (kind, text("timestamp")) {
+    // the prompt still shows. A record with no usable time leaves the wait
+    // to the next one.
+    if let (Some("user" | "assistant"), Some(timestamp)) = (
+        kind,
+        text("timestamp").filter(|t| parse_timestamp(t).is_some()),
+    ) {
         let answered: Option<i64> = conn
             .prepare_cached(
                 "UPDATE agents SET hook_waiting_for = NULL,
@@ -875,7 +884,7 @@ mod tests {
             [
                 "SEARCH sessions USING INDEX sqlite_autoindex_sessions_1 (session_id=?)",
                 "SCALAR SUBQUERY 1",
-                "SEARCH e USING INDEX events_session_time (session_id=? AND timestamp>?)",
+                "SEARCH e USING INDEX events_session_time (session_id=? AND timestamp>? AND timestamp<?)",
             ]
         );
         drop(conn);

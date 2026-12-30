@@ -29,6 +29,7 @@ use super::ingest::{ensure_agent, upsert_session};
 use super::{Result, model};
 use crate::hooks::{Hook, HookEvent};
 use crate::registry::{RegistryEntry, RegistryEvent, Status};
+use crate::time::in_window;
 
 pub(super) fn registry(conn: &Connection, event: &RegistryEvent) -> Result<()> {
     match event {
@@ -279,14 +280,16 @@ fn teammate_named(conn: &Connection, session_id: &str, name: Option<&str>) -> Re
     let Some(name) = name.filter(|n| !n.is_empty()) else {
         return Ok(None);
     };
-    conn.prepare_cached(
+    conn.prepare_cached(concat!(
         "SELECT a.id FROM agents AS a
          WHERE a.session_id = ?1 AND a.kind = 'teammate' AND a.name = ?2
          ORDER BY (SELECT max(unixepoch(e.timestamp, 'subsec')) FROM events AS e
              WHERE e.session_id = a.session_id AND e.agent_id = a.agent_id
-               AND e.type IN ('user', 'assistant')) DESC, a.id DESC
-         LIMIT 1",
-    )?
+               AND e.type IN ('user', 'assistant') AND ",
+        in_window!("+e.timestamp"),
+        ") DESC, a.id DESC
+         LIMIT 1"
+    ))?
     .query_row(params![session_id, name], |r| r.get(0))
     .optional()
 }
