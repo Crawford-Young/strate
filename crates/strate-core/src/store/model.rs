@@ -269,7 +269,7 @@ fn source(s: &str) -> ChargeSource {
 }
 
 /// The charge in columns `at..at + 4` (kind, repo, number, topic).
-fn charge_at(r: &Row, at: usize) -> Result<Option<Charge>> {
+pub(super) fn charge_at(r: &Row, at: usize) -> Result<Option<Charge>> {
     let kind: Option<String> = r.get(at)?;
     let Some(kind) = kind.as_deref().and_then(ChargeKind::parse) else {
         return Ok(None);
