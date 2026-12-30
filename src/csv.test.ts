@@ -84,6 +84,30 @@ describe('toCsv', () => {
     expect(rows.some((r) => r.startsWith('root,') || r.includes('All work'))).toBe(false)
   })
 
+  it('leaves no formula opening a cell for a spreadsheet that splits on semicolons', () => {
+    const names = [
+      'a;=1+1',
+      'b; -2',
+      'c;"=3',
+      'd;\u00a0@SUM(A1)',
+      'e;\n+4',
+      'f\n=5',
+      ';\uFF1D6',
+      'g;;=7',
+    ]
+    const csv = toCsv(audit(names.map((name) => node('repo', name))))
+    // Such a reader ignores a quote that does not open its own cell.
+    const pieces = csv.split(/[;\r\n]/)
+    expect(pieces.filter((p) => /^["\s]*[=+\-@\uFF1D]/.test(p))).toEqual([])
+    expect(csv).toContain("a;'=1+1")
+  })
+
+  it('leaves a semicolon that no formula follows as it is', () => {
+    expect(toCsv(audit([node('repo', 'fix this; then that')]))).toContain(
+      'repo,fix this; then that,',
+    )
+  })
+
   it('keys each row by its node path, so same-named siblings stay apart', () => {
     // Two main agents of different /clear chains, named alike.
     const csv = toCsv(
@@ -206,7 +230,9 @@ describe('toCsv', () => {
   ])('guards a formula behind the blanks %j, which a spreadsheet trims', (blank) => {
     for (const operator of OPERATORS) {
       const label = `${blank}${operator}SUM(A1)`
-      expect(toCsv(audit([node('issue', '1', {}, [], { label })]))).toContain(`'${label}`)
+      // A line break starts a row for a `;`-splitting reader, so what follows it is guarded too.
+      const guarded = `'${label}`.replace(/[\r\n]/g, "$&'")
+      expect(toCsv(audit([node('issue', '1', {}, [], { label })]))).toContain(guarded)
     }
   })
 
