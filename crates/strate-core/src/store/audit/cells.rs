@@ -126,8 +126,7 @@ impl Cells {
         };
         let mut seen_sessions: HashSet<(String, Option<i64>)> = HashSet::new();
         let mut seen_agents: HashSet<(String, String)> = HashSet::new();
-        // A cell with a NULL day (a request of an agent with no usable
-        // timestamp) is in no range: `day BETWEEN` is never true for NULL.
+        // A cell with a NULL day (a request with no timestamp) is in no range: `day BETWEEN` is never true for NULL.
         let mut stmt = conn.prepare_cached(
             "SELECT session_id, agent_id, day, model, wall_ms, active_ms, wait_ms, ask_ms,
                  cost_usd, unpriced, input_tokens, output_tokens, cache_read_tokens,

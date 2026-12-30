@@ -1072,11 +1072,15 @@ impl Near {
     }
 
     /// The time of `agent`'s last timed record before `offset`, else of its
-    /// first after it.
-    fn at(&self, agent: &Option<String>, offset: i64) -> Option<i64> {
-        let records = self.0.get(agent)?;
-        let after = records.partition_point(|&(at, _)| at < offset);
-        records.get(after.saturating_sub(1)).map(|&(_, ms)| ms)
+    /// first after it. For an agent with none, the time nearest `far` (the
+    /// record's own) of the session's main agent, else `far`.
+    fn at(&self, agent: &Option<String>, offset: i64, far: i64) -> i64 {
+        if let Some(records) = self.0.get(agent) {
+            let after = records.partition_point(|&(at, _)| at < offset);
+            return records[after.saturating_sub(1)].1;
+        }
+        let main = self.0.get(&None).into_iter().flatten().map(|&(_, ms)| ms);
+        main.min_by_key(|ms| ms.abs_diff(far)).unwrap_or(far)
     }
 }
 
@@ -1109,15 +1113,18 @@ fn session(conn: &Connection, session_id: &str, tz: &TimeZone) -> Result<()> {
     let mut near: Option<Near> = None;
     let mut day_of = |agent: &Option<String>, at: Option<String>, offset: i64| {
         let at = at.as_deref();
-        let ms = match at.and_then(time::parse_timestamp) {
-            Some(ms) => Some(ms),
-            None if at.and_then(time::parse_any_year).is_none() => None,
-            None => {
+        let ms = match (
+            at.and_then(time::parse_timestamp),
+            at.and_then(time::parse_any_year),
+        ) {
+            (Some(ms), _) => Some(ms),
+            (None, None) => None,
+            (None, Some(far)) => {
                 let near = match &mut near {
                     Some(near) => near,
                     none => none.insert(Near::load(conn, session_id)?),
                 };
-                near.at(agent, offset)
+                Some(near.at(agent, offset, far))
             }
         };
         Ok::<_, rusqlite::Error>(ms.and_then(|ms| time::local_day(tz, ms)))

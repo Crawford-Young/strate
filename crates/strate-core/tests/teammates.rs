@@ -17,7 +17,7 @@ use strate_core::hooks::{Hook, HookEvent, HookOptions, HookReceiver};
 use strate_core::registry::{RegistryEvent, parse_snapshot};
 use strate_core::store::Store;
 use strate_core::store::views::{self, AgentState, AuditFilter};
-use strate_core::tail::{Batch, TailEvent};
+use strate_core::tail::Batch;
 use strate_core::time::parse_timestamp;
 
 mod common;
@@ -524,53 +524,4 @@ fn a_shared_name_marks_the_teammate_with_the_newest_record() {
     assert_eq!(hook_state(&db, Some(&agent_id(2))).as_deref(), Some("idle"));
     assert_eq!(hook_state(&db, Some(&agent_id(3))), None);
     assert_eq!(hook_state(&db, Some("m8")), None);
-}
-
-/// A far-future record on teammate `n`: a broken clock's, so no time.
-fn far(n: u8) -> Batch {
-    let mut b = batch(&mate(n));
-    let mut last = b.events.pop().expect("a record");
-    let TailEvent::Record { offset, value, .. } = &mut last else {
-        panic!("a record: {last:?}");
-    };
-    *offset += 1_000_000;
-    value["timestamp"] = "9999-12-31T23:59:59.999Z".into();
-    value["uuid"] = format!("far-{n}").into();
-    Batch {
-        path: b.path,
-        events: vec![last],
-        checkpoint: None,
-    }
-}
-
-#[test]
-fn a_far_stamped_record_does_not_wake_a_resting_teammate() {
-    let t = Temp::new("teams-far-rest");
-    let mut steps = cold();
-    steps.push(Step::Ingest(far(1)));
-    let (_store, db) = build(&t, steps);
-    assert_eq!(
-        drawn(&db),
-        working(&["amet-mate", "dolor-mate", "ipsum-mate"])
-    );
-}
-
-#[test]
-fn a_far_stamped_record_is_not_the_newest_of_a_shared_name() {
-    let t = Temp::new("teams-far-shared");
-    let mut steps = unnoticed();
-    steps.push(Step::Ingest(far(3)));
-    let (mut store, db) = build(&t, steps);
-    Connection::open(t.db())
-        .expect("writer")
-        .execute(
-            "UPDATE agents SET name = 'sit-mate' WHERE agent_id IN (?1, ?2)",
-            [agent_id(2), agent_id(3)],
-        )
-        .expect("renamed");
-    store
-        .apply_hook(&named_idle(TL, Some("sit-mate")))
-        .expect("idle");
-    assert_eq!(hook_state(&db, Some(&agent_id(2))).as_deref(), Some("idle"));
-    assert_eq!(hook_state(&db, Some(&agent_id(3))), None);
 }

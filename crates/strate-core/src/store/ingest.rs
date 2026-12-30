@@ -207,12 +207,15 @@ const STORED_RESULT_SQL: &str = concat!(
 );
 
 /// Sets session `?1`'s start, its orchestrator's earliest record time. The
-/// records are walked in time order, ending at the orchestrator's first.
+/// records are walked in time order, ending at the orchestrator's first. One
+/// with only stamps outside the window starts at the earliest of those:
+/// sessions are put in order and matched to their launch by it.
 const START_SQL: &str = concat!(
-    "UPDATE sessions SET started_at = (SELECT min(e.timestamp) FROM events AS e
+    "UPDATE sessions SET started_at = ifnull((SELECT min(e.timestamp) FROM events AS e
         WHERE e.session_id = ?1 AND e.agent_id IS NULL AND ",
     in_window!("e.timestamp"),
-    ")
+    "), (SELECT min(e.timestamp) FROM events AS e
+        WHERE e.session_id = ?1 AND e.agent_id IS NULL AND e.timestamp IS NOT NULL))
     WHERE session_id = ?1"
 );
 
@@ -885,6 +888,8 @@ mod tests {
                 "SEARCH sessions USING INDEX sqlite_autoindex_sessions_1 (session_id=?)",
                 "SCALAR SUBQUERY 1",
                 "SEARCH e USING INDEX events_session_time (session_id=? AND timestamp>? AND timestamp<?)",
+                "SCALAR SUBQUERY 2",
+                "SEARCH e USING INDEX events_session_time (session_id=? AND timestamp>?)",
             ]
         );
         drop(conn);

@@ -90,7 +90,7 @@ pub use super::transcript::{
     TranscriptTodo, TranscriptTodoStatus, TranscriptToolStatus, agent_transcript,
 };
 use crate::charge::Charge;
-use crate::time::{in_window, parse_timestamp};
+use crate::time::{self, parse_timestamp};
 pub use search::{SearchResult, search};
 
 /// An agent's state, as the canvas and tabs show it.
@@ -811,6 +811,10 @@ pub fn tabs(conn: &Connection) -> Result<Vec<Tab>> {
             b.id.unsigned_abs(),
         ))
     });
+    // In order by any start, but one outside the window is not shown.
+    for tab in &mut out {
+        tab.started_at = tab.started_at.take().filter(|at| time::usable(at));
+    }
     Ok(out)
 }
 
@@ -957,15 +961,14 @@ fn session_agents(
                  (SELECT CAST(round(max(unixepoch(e.timestamp, 'subsec')) * 1000) AS INTEGER)
                   FROM events AS e
                   WHERE e.session_id = a.session_id AND e.agent_id = a.agent_id
-                    AND e.type IN ('user', 'assistant') AND {timed})
+                    AND e.type IN ('user', 'assistant'))
              END,
              a.session_id, a.role, l.lane,
              NULLIF(a.cwd, ''), NULLIF(a.git_branch, '')
          FROM agents AS a JOIN agent_lanes AS l ON l.agent = a.id
          WHERE a.session_id = ?1
              AND (a.agent_id IS NULL OR a.path IS NOT NULL OR a.hook_state IS NOT 'done')
-         ORDER BY a.agent_id IS NOT NULL, a.id",
-        timed = in_window!("+e.timestamp")
+         ORDER BY a.agent_id IS NOT NULL, a.id"
     ))?;
     let rows = stmt.query_map([session_id], |r| {
         let agent_id: Option<String> = r.get(1)?;

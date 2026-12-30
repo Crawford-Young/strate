@@ -13,7 +13,7 @@ use super::reader::{Limits, Stopped, tail_file};
 use super::{Batch, Offsets, TailEvent};
 use crate::discovery::{is_transcript, parse_line, transcript_paths};
 use crate::history::History;
-use crate::time::parse_timestamp;
+use crate::time::parse_any_year;
 
 pub(super) struct Worker {
     pub root: PathBuf,
@@ -262,7 +262,8 @@ fn read_order(paths: Vec<PathBuf>, offsets: &Offsets) -> Vec<PathBuf> {
 }
 
 /// The earliest and latest record stamp in `path`, in epoch ms; `None` when
-/// it holds none or can't be read.
+/// it holds none or can't be read. In any year: a resume replays a broken
+/// clock's stamps too, and still sorts after its original.
 fn span(path: &Path) -> Option<(i64, i64)> {
     let mut reader = BufReader::new(File::open(path).ok()?);
     let mut line = Vec::new();
@@ -270,7 +271,7 @@ fn span(path: &Path) -> Option<(i64, i64)> {
     while reader.read_until(b'\n', &mut line).ok()? > 0 {
         let stamp = parse_line(&line)
             .and_then(Result::ok)
-            .and_then(|v| v.get("timestamp")?.as_str().and_then(parse_timestamp));
+            .and_then(|v| v.get("timestamp")?.as_str().and_then(parse_any_year));
         if let Some(t) = stamp {
             span = Some(span.map_or((t, t), |(lo, hi)| (lo.min(t), hi.max(t))));
         }

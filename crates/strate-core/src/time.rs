@@ -79,16 +79,22 @@ macro_rules! in_window {
 }
 pub(crate) use in_window;
 
+/// [`parse_timestamp`]'s window on a stamp's text, as `in_window!`.
+pub(crate) fn usable(stamp: &str) -> bool {
+    ("2020".."2100").contains(&stamp)
+}
+
 /// `Date.parse` for the `YYYY-MM-DDTHH:MM:SS[.fff]Z` stamps transcripts
 /// carry, in epoch ms; `None` for anything else, a year outside 2020 to
 /// 2099 included. Such a stamp is a broken clock's, and one of them would
 /// stretch its session's time over every day between. SQL that compares the
 /// stored text itself applies the same window with `in_window!`.
 pub fn parse_timestamp(s: &str) -> Option<i64> {
-    parse_any_year(s).filter(|_| ("2020".."2100").contains(&&s[..4]))
+    parse_any_year(s).filter(|_| usable(s))
 }
 
-/// [`parse_timestamp`] in any year, for the stamps GitHub sets.
+/// [`parse_timestamp`] in any year, for the stamps GitHub sets and for
+/// putting records in order.
 pub(crate) fn parse_any_year(s: &str) -> Option<i64> {
     let (clock, fraction) = s.strip_suffix('Z')?.split_at_checked(19)?;
     let b = clock.as_bytes();

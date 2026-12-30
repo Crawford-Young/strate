@@ -462,8 +462,9 @@ fn a_worker_finishes_once_its_leads_process_is_gone() {
     assert!(!h.agent("s1", None).finished, "an orchestrator never is");
 }
 
+/// A broken clock's stamps are still compared as they are.
 #[test]
-fn a_far_stamped_record_keeps_no_worker_of_a_gone_process_running() {
+fn a_worker_with_only_far_past_stamps_finishes_once_its_leads_process_is_gone() {
     let mut h = Home::new("lanes-far-stamp");
     let lead = process("s1", 4103, "09:59:00");
     h.registry(&[appeared(&lead, "10:00:00"), polled("10:00:00")]);
@@ -471,10 +472,28 @@ fn a_far_stamped_record_keeps_no_worker_of_a_gone_process_running() {
     let node = h.dispatched("s1", "w1", orchestrator("s1"), None);
     h.graph(vec![node]);
     let mut far = prompt("10:01:00");
-    far["timestamp"] = json!("9999-12-31T23:59:59.999Z");
-    h.feed("s1", Some("w1"), &[prompt("10:01:00"), far]);
+    far["timestamp"] = json!("1970-01-01T00:00:10.000Z");
+    h.feed("s1", Some("w1"), &[far]);
     h.registry(&[gone(&lead, "10:02:00"), polled("10:02:02")]);
     assert!(h.agent("s1", Some("w1")).finished);
+}
+
+#[test]
+fn a_launch_links_the_session_named_as_it_when_both_clocks_are_far_off() {
+    let far = |mut record: Value, stamp: &str| {
+        record["timestamp"] = json!(stamp);
+        record
+    };
+    let mut h = Home::new("lanes-far-launch");
+    let run = shell("10:01:00", "l1", "Bash", "claude --bg -n lorem-unit");
+    h.feed("s1", None, &[far(run, "1970-01-01T00:01:00.000Z")]);
+    h.store
+        .apply_registry(&[background("aaaa0001", "s5", Some("lorem-unit"))])
+        .expect("registry");
+    let first = far(prompt("10:01:05"), "1970-01-01T00:01:05.000Z");
+    h.feed("s5", None, &[first]);
+    let s1 = Some(h.id("s1", None));
+    assert_eq!(h.via("s5"), (s1, Some("launch".to_string())));
 }
 
 #[test]

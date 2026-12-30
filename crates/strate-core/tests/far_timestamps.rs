@@ -252,28 +252,53 @@ fn a_session_waiting_for_its_rollup_reads_the_same_span() {
     assert_eq!(found(&db), want, "read from the records");
 }
 
+/// `S`'s tokens in, and its cells with a request, per day.
+fn by_day(db: &Connection) -> Vec<String> {
+    rows(
+        db,
+        "SELECT day, sum(input_tokens), count(*) FROM audit_cells
+         WHERE input_tokens > 0 GROUP BY day ORDER BY day",
+    )
+}
+
 #[test]
-fn an_agent_with_only_far_stamps_has_no_time_and_keeps_its_cost() {
-    // As one whose records carry no stamp at all.
-    let untimed = |mut v: Value| {
-        v.as_object_mut().expect("object").remove("timestamp");
-        v
-    };
-    let main = [user(EPOCH), request(LATE, "r1"), request(YEAR_9999, "r2")];
+fn an_agent_with_only_far_stamps_counts_near_its_sessions_main_agent() {
+    let t = Temp::new("far-worker");
+    let main = [
+        user(&at("10:00:00")),
+        request("2026-10-08T10:00:00.000Z", "r1"),
+    ];
+    let worker = [user(EPOCH), request(EPOCH, "w1"), request(YEAR_9999, "w2")];
+    let (_store, db) = built(&t, &main, &worker);
+    assert_eq!(
+        by_day(&db),
+        [
+            r#"[Text("2026-10-06"), Integer(100), Integer(1)]"#,
+            r#"[Text("2026-10-08"), Integer(200), Integer(2)]"#,
+        ]
+    );
+}
+
+#[test]
+fn a_session_with_only_far_stamps_has_no_time_and_keeps_its_cost() {
+    // The last day jiff can place in every zone.
+    let last = "9999-12-30T00:00:00.000Z";
+    let main = [user(EPOCH), request(LATE, "r1"), request(last, "r2")];
     let worker = [user(LATE), request(EPOCH, "w1")];
     let t = Temp::new("far-only");
     let (_store, db) = built(&t, &main, &worker);
-    let bare = Temp::new("far-none");
-    let (_store2, none) = built(
-        &bare,
-        &main.clone().map(untimed),
-        &worker.clone().map(untimed),
-    );
-    assert_eq!(rollups(&db), rollups(&none));
+    // Each request on its own day, with no cell for the days between.
+    let cells = [
+        r#"[Text("1970-01-01"), Integer(100), Integer(1)]"#,
+        r#"[Text("2100-01-01"), Integer(100), Integer(1)]"#,
+        r#"[Text("9999-12-30"), Integer(100), Integer(1)]"#,
+    ];
+    assert_eq!(by_day(&db), cells);
     assert_eq!(
-        rows(&db, "SELECT started_at, run_ms, cost_usd > 0 FROM sessions"),
-        ["[Null, Null, Integer(1)]"]
+        rows(&db, "SELECT count(*), sum(wall_ms) FROM audit_cells"),
+        ["[Integer(3), Integer(0)]"]
     );
+    assert_eq!(spent(&db, "0001-01-01", "9999-12-31").0, 300);
     assert_eq!(
         rows(
             &db,
@@ -281,16 +306,20 @@ fn an_agent_with_only_far_stamps_has_no_time_and_keeps_its_cost() {
         ),
         ["[Null, Null, Null, Integer(1)]"; 2]
     );
+    // Neither stretches a list of days, nor when waits were first recorded.
+    let all = filter("0001-01-01", "9999-12-31");
+    let days = audit_timeline(&db, &all, &[(NodeKind::Root, String::new())]).expect("timeline");
+    assert_eq!(days, []);
+    let p = performance(&db, &all).expect("performance");
+    assert_eq!(p.bottleneck.permission_waits.recorded_since, None);
+    // Sessions are matched and ordered by the stamp; a tab shows no start.
     assert_eq!(
-        tabs(&db).expect("tabs").len(),
-        tabs(&none).expect("tabs").len()
+        rows(&db, "SELECT started_at, run_ms FROM sessions"),
+        [format!("[Text({EPOCH:?}), Null]")]
     );
-    let named = |db: &Connection| {
-        let mut found = search(db, "lorem", 50).expect("search");
-        found.sort_by_key(|r| r.id);
-        found
-    };
-    assert_eq!(named(&db), named(&none));
+    for tab in tabs(&db).expect("tabs") {
+        assert_eq!(tab.started_at, None);
+    }
 }
 
 #[test]

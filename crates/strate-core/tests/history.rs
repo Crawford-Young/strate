@@ -689,3 +689,52 @@ fn a_worker_finished_between_runs_is_drawn_finished_once_its_session_is_listed()
         run.live().len() == 1 && !state(&run, "Working")
     });
 }
+
+/// A session whose clock was far off, and one resumed from it, which replays
+/// its request, reads the same whether both are there at the first scan or
+/// the resume comes later: the original keeps its own.
+#[test]
+fn a_far_stamped_original_keeps_its_requests_from_its_resume() {
+    let far = |record: String, day: &str| {
+        let mut v: serde_json::Value = serde_json::from_str(&record).expect("record");
+        v["timestamp"] = json!(day);
+        format!("{v}\n")
+    };
+    for (i, (first, later)) in [
+        ("1970-01-01T00:00:00.000Z", None),
+        ("9999-12-30T00:00:00.000Z", Some("9999-12-31T00:00:00.000Z")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let original = far(request("s-orig", 0), first);
+        let own = request("s-fork", HOUR);
+        let own = later.map_or(own.clone(), |day| far(own, day));
+        let resume = [original.clone(), own].concat();
+        let costs = |fresh: bool| {
+            let home = Home::new(&format!("far-{i}-{fresh}"));
+            home.write("s-orig.jsonl", &original, 0);
+            if fresh {
+                home.write("s-fork.jsonl", &resume, HOUR);
+            }
+            home.list(listed(4101, "s-orig", "idle"));
+            home.list(listed(4102, "s-fork", "idle"));
+            let run = home.run(None);
+            if !fresh {
+                run.wait_read(&["s-orig"]);
+                home.write("s-fork.jsonl", &resume, HOUR);
+            }
+            run.wait_read(&["s-orig", "s-fork"]);
+            run.reader
+                .prepare("SELECT session_id, count(*) FROM requests GROUP BY 1 ORDER BY 1")
+                .expect("query")
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .expect("rows")
+                .collect::<rusqlite::Result<Vec<(String, i64)>>>()
+                .expect("rows")
+        };
+        let want = [("s-fork".to_string(), 1), ("s-orig".to_string(), 1)];
+        assert_eq!(costs(true), want, "{first}, first scan");
+        assert_eq!(costs(false), want, "{first}, resumed later");
+    }
+}
