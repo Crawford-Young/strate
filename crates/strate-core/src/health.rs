@@ -18,9 +18,10 @@ pub struct Health {
     /// What could not be stored, and why. What the store refuses as a whole
     /// ([`Cause::blocks`]) is kept and stored once it can be, but for the
     /// oldest of very many. [`Part::Costs`] is worked out from what is
-    /// stored, so it is tried again whatever refused it. The rest is lost,
-    /// and said until the next good write of its part, or for the registry
-    /// until a restart.
+    /// stored, so it is tried again whatever refused it. A transcript batch
+    /// refused for its own reason is tried again for 5 minutes. The rest is
+    /// lost, as that batch is then, and said until the next good write of
+    /// its part, or for the registry until a restart.
     pub writes: BTreeMap<Part, WriteError>,
     /// The sessions whose own cost update failed: each keeps its last
     /// figures, which can differ from its agents'.
@@ -89,12 +90,26 @@ pub enum Cause {
     Locked,
     /// The file or its disk gives errors.
     Io,
+    /// Another build has taken the store over since this one opened it:
+    /// written at its schema, prices or rollups, so that none of this
+    /// one's belong in it.
+    TakenOver,
     /// This one write's own, such as a constraint.
     Other,
 }
 
+/// The extended code of the store's own refusal to write or open a store
+/// another build has taken over ([`Cause::TakenOver`]): one SQLite never
+/// gives, of its "the schema has changed".
+pub(crate) const TAKEN_OVER: i32 = rusqlite::ffi::SQLITE_SCHEMA | (0xff << 8);
+
 impl Cause {
     pub(crate) fn of(e: &rusqlite::Error) -> Self {
+        if e.sqlite_error()
+            .is_some_and(|e| e.extended_code == TAKEN_OVER)
+        {
+            return Self::TakenOver;
+        }
         match e.sqlite_error_code() {
             Some(ErrorCode::ReadOnly) => Self::ReadOnly,
             Some(ErrorCode::DiskFull) => Self::Full,

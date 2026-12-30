@@ -1,4 +1,4 @@
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 /// Append-only: never edit a shipped entry, add the next one. Entry `i`
 /// takes a db from `user_version` `i` to `i + 1`.
@@ -37,26 +37,30 @@ pub(super) const MIGRATIONS: &[&str] = &[
 
 /// Applies every migration past the db's `user_version`, each in its own
 /// transaction together with its version bump. A db already at the latest
-/// version is left untouched; one newer than `migrations` is refused.
+/// version is left untouched; one newer than `migrations` is refused. The
+/// version is read under the write lock, so a copy that starts beside
+/// another waits for each of its migrations and goes on from there.
 pub(super) fn migrate(conn: &mut Connection, migrations: &[&str]) -> rusqlite::Result<()> {
-    let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let current = usize::try_from(current).unwrap_or(usize::MAX);
-    if current > migrations.len() {
-        return Err(rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
-            Some(format!(
-                "store schema v{current} is newer than this build (v{})",
-                migrations.len()
-            )),
-        ));
-    }
-    for (done, sql) in migrations.iter().enumerate().skip(current) {
-        let tx = conn.transaction()?;
+    loop {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let done = usize::try_from(current).unwrap_or(usize::MAX);
+        if done > migrations.len() {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                Some(format!(
+                    "store schema v{done} is newer than this build (v{})",
+                    migrations.len()
+                )),
+            ));
+        }
+        let Some(sql) = migrations.get(done) else {
+            return Ok(());
+        };
         tx.execute_batch(sql)?;
-        tx.pragma_update(None, "user_version", done as i64 + 1)?;
+        tx.pragma_update(None, "user_version", current + 1)?;
         tx.commit()?;
     }
-    Ok(())
 }
 
 #[cfg(test)]

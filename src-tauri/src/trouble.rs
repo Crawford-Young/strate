@@ -73,6 +73,7 @@ fn registry(error: &str) -> Notice {
 }
 
 fn write(part: Part, error: &WriteError, db: Option<&Path>) -> Notice {
+    let place = db.map(|db| format!("The database: {}", db.display()));
     // Refused for its own reason, a write is given up, but the costs, which
     // are worked out from what is stored.
     let retried = part == Part::Costs;
@@ -83,6 +84,18 @@ fn write(part: Part, error: &WriteError, db: Option<&Path>) -> Notice {
         Cause::Full => "The disk is full. Free some space. strate keeps trying.",
         Cause::Locked => "Another program has it locked. Close that program. strate keeps trying.",
         Cause::Io => "Check the disk and the folder's permissions. strate keeps trying.",
+        Cause::TakenOver => {
+            return Notice {
+                id: "write",
+                title: "Another version of strate has taken over this database, so this one has \
+                        stopped writing to it."
+                    .into(),
+                place,
+                detail: "What you see here may be out of date. Close every strate window, then \
+                         start the newest version."
+                    .into(),
+            };
+        }
         Cause::Other if retried => "strate keeps trying; if this stays, start strate again.",
         Cause::Other => "If this stays, start strate again.",
     };
@@ -96,7 +109,7 @@ fn write(part: Part, error: &WriteError, db: Option<&Path>) -> Notice {
     Notice {
         id: "write",
         title: title.into(),
-        place: db.map(|db| format!("The database: {}", db.display())),
+        place,
         detail: format!("{todo} SQLite says: {}.", short(&error.message)),
     }
 }
@@ -111,7 +124,8 @@ fn step(behind: &StepBehind) -> Notice {
         Step::Model => (
             "strate can't rebuild some agents' names, issues and links.",
             "They are as an older version stored them, so some can be wrong or missing. Costs are \
-             not affected, except how the Audit splits them by issue, role, repo and topic.",
+             not affected, except how the Audit splits them by repo, epic, issue, PR, \
+             topic and role.",
         ),
     };
     Notice {
@@ -257,6 +271,29 @@ mod tests {
         assert!(!one.detail.contains("trying"), "it is dropped: {one:?}");
     }
 
+    #[test]
+    fn a_store_another_version_took_over_says_to_start_the_newest() {
+        let taken = "Another version of strate has taken over this database";
+        let mut health = writes(&[
+            (Part::Hooks, Cause::Other, "dolor"),
+            (Part::Transcripts, Cause::TakenOver, taken),
+        ]);
+        health.costs_behind = behind(1, taken);
+        let notice = only(&health);
+        assert_eq!(notice.id, "write");
+        assert_eq!(
+            notice.title,
+            "Another version of strate has taken over this database, so this one has stopped \
+             writing to it."
+        );
+        assert_eq!(
+            notice.detail,
+            "What you see here may be out of date. Close every strate window, then start the \
+             newest version."
+        );
+        assert!(notice.place.is_some_and(|p| p.ends_with(DB)));
+    }
+
     fn step_behind(step: Step, cause: Cause) -> Health {
         let message = "lorem ipsum".into();
         let error = WriteError { cause, message };
@@ -279,7 +316,7 @@ mod tests {
                 Step::Model,
                 "names",
                 "older version",
-                "by issue, role, repo and topic",
+                "by repo, epic, issue, PR, topic and role",
             ),
         ] {
             let notice = only(&step_behind(step, Cause::Other));

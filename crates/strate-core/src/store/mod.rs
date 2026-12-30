@@ -26,7 +26,7 @@ pub mod views;
 pub use github::{GhRepo, gh_issues, gh_repos, gh_reverts};
 
 use std::cell::RefCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rusqlite::config::DbConfig;
@@ -52,6 +52,11 @@ pub struct Store {
     retries: RefCell<account::Retries>,
     /// The same for the steps of an upgrade, each by its [`step_key`] (#244).
     steps: RefCell<account::Retries>,
+    /// The -wal's path, and how long it may get: [`Store::trim_wal`].
+    wal: PathBuf,
+    wal_limit: u64,
+    /// When to try the trim again that a reader blocked.
+    trim_at: Option<Instant>,
 }
 
 /// An open write transaction. Dropping it without [`Ingest::commit`] rolls
@@ -77,6 +82,40 @@ const CHECKPOINT_PAGES: i64 = 1000;
 fn checkpoint_every(conn: &Connection, pages: i64) -> Result<()> {
     conn.pragma_update_and_check(None, "wal_autocheckpoint", pages, |_| Ok(()))
 }
+
+/// How long to wait for a lock: rusqlite's own default.
+const BUSY: Duration = Duration::from_secs(5);
+
+/// Puts the db in WAL mode. Two copies that switch a new db together would
+/// each wait for the other, so SQLite fails one at once, without the busy
+/// timeout: that one asks again.
+fn use_wal(conn: &Connection) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        let switched =
+            conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0));
+        match switched {
+            Err(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && started.elapsed() < BUSY =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            switched => return switched.map(|_| ()),
+        }
+    }
+}
+
+/// How long the -wal gets before [`Store::trim_wal`] gives it back: well
+/// past what SQLite's own merges leave it at when no reader is in the way.
+const WAL_LIMIT: u64 = 64 << 20;
+/// How long a trim waits for the readers of older pages to end; the host's
+/// take tens of milliseconds. Past [`FAR`] limits it is four times that, for
+/// reads that would keep every shorter wait from ending.
+const TRIM_WAIT: Duration = Duration::from_millis(250);
+const FAR: u64 = 4;
+/// How long after a trim a reader blocked the next one waits.
+const TRIM_AGAIN: Duration = Duration::from_secs(2);
 
 impl Store {
     /// Opens (or creates) the db at `path` in WAL mode with
@@ -130,22 +169,37 @@ impl Store {
                 Some(format!("unknown time zone {zone:?}: {e}")),
             )
         })?;
-        let mut conn = Connection::open(path)?;
+        let mut conn = Connection::open(&path)?;
+        // SQLite's own name for the file, which has any link resolved.
+        let mut wal = match conn.path() {
+            Some(real) => real.into(),
+            None => path.as_ref().as_os_str().to_owned(),
+        };
+        wal.push("-wal");
         // A start that fails leaves the database file as it was, and a -wal
         // beside it with all it held: `startup` may set them aside.
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         checkpoint_every(&conn, 0)?;
-        conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
+        use_wal(&conn)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        // Before the migrations too: a build that has the newer prices but
+        // not this schema could not open the store after them. Meta is v3's,
+        // and what a newer schema keeps there is for `migrate` to refuse.
+        if (3..=migrate::MIGRATIONS.len() as i64).contains(&version) {
+            account::refuse_newer(&conn)?;
+        }
         migrate::migrate(&mut conn, migrate::MIGRATIONS)?;
         let mut store = Self {
             conn,
             retries: RefCell::default(),
             steps: RefCell::default(),
+            wal: wal.into(),
+            wal_limit: WAL_LIMIT,
+            trim_at: None,
         };
-        let tx = store.transaction()?;
+        let tx = store.begin()?;
         // A v1 store holds events but no session starts or /clear links yet.
         if version == 1 {
             ingest::relink_all(&tx.tx)?;
@@ -163,6 +217,58 @@ impl Store {
         let keep_wal = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
         self.conn.set_db_config(keep_wal, false)?;
         checkpoint_every(&self.conn, CHECKPOINT_PAGES)
+    }
+
+    /// Merges and empties a -wal past its limit, if that is due at `now`.
+    /// SQLite's own merge at a commit starts the file over only when no
+    /// reader is on it at that moment, so a host whose reads overlap made it
+    /// grow by all that a first read stored. This one holds writes back and
+    /// waits for those readers, [`TRIM_WAIT`] each time; readers that begin
+    /// meanwhile read the database itself, and none is kept waiting. One
+    /// that takes longer leaves the file as it is until [`TRIM_AGAIN`]
+    /// later. A failure is only that: the next write says what is wrong.
+    pub(crate) fn trim_wal(&mut self, now: Instant) {
+        if self.trim_at.is_some_and(|at| at > now) {
+            return;
+        }
+        let len = std::fs::metadata(&self.wal).map_or(0, |wal| wal.len());
+        let wait = TRIM_WAIT * if len > self.wal_limit * FAR { 4 } else { 1 };
+        let trimmed = len <= self.wal_limit || self.truncate_wal(wait).unwrap_or(false);
+        // From when it gave up, or a loop would do little else.
+        self.trim_at = (!trimmed).then(|| Instant::now().max(now) + TRIM_AGAIN);
+    }
+
+    /// Whether every reader ended in time. The truncating merge alone would
+    /// wait on a lock that readers of the newest pages keep taking over from
+    /// each other; one that waits for nothing sees which are in the way. Once
+    /// all is merged no new reader takes one, so the last wait is short.
+    fn truncate_wal(&self, wait: Duration) -> Result<bool> {
+        let merge = |mode: &str| -> Result<(bool, i64, i64)> {
+            self.conn
+                .query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+        };
+        let started = Instant::now();
+        loop {
+            let (_, pages, merged) = merge("PASSIVE")?;
+            if merged == pages {
+                break;
+            }
+            if started.elapsed() >= wait {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.conn.busy_timeout(wait)?;
+        let truncated = merge("TRUNCATE");
+        self.conn.busy_timeout(BUSY)?;
+        Ok(!truncated?.0)
+    }
+
+    /// How long until a trim a reader blocked is due again.
+    pub(crate) fn trim_wait(&self, now: Instant) -> Option<Duration> {
+        self.trim_at.map(|at| at.saturating_duration_since(now))
     }
 
     /// A read-only connection to the db at `path`. Under WAL it queries
@@ -197,8 +303,17 @@ impl Store {
         rows.collect()
     }
 
-    /// Begins a write transaction.
+    /// Begins a write transaction. Fails, writing nothing, once another
+    /// build has taken the store over: it is at another schema, price list
+    /// or rollup version than this build left it at when it opened it.
+    /// Every write but the open's own goes through here.
     pub fn transaction(&mut self) -> Result<Ingest<'_>> {
+        let tx = self.begin()?;
+        account::still_ours(&tx.tx)?;
+        Ok(tx)
+    }
+
+    fn begin(&mut self) -> Result<Ingest<'_>> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -283,14 +398,20 @@ impl Store {
             let tx = self.transaction()?;
             let did = account::reread(&tx.tx, slice)? || model::refresh(&tx.tx)?;
             tx.commit()?;
+            self.trim_wal(Instant::now());
             if !did {
                 break;
             }
         }
         // One `now` for every slice, so a session that fails is not due again.
         let now = Instant::now();
-        while self.settle(slice, now)? {}
-        Ok(())
+        loop {
+            let more = self.settle(slice, now)?;
+            self.trim_wal(Instant::now());
+            if !more {
+                return Ok(());
+            }
+        }
     }
 
     /// Backs a first failed rollup or step off for `first` instead of 1 s.
@@ -319,6 +440,11 @@ impl Store {
     pub(crate) fn next_retry(&self) -> Option<Instant> {
         let (sessions, steps) = (self.retries.borrow(), self.steps.borrow());
         sessions.next().into_iter().chain(steps.next()).min()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_wal_limit(&mut self, limit: u64) {
+        self.wal_limit = limit;
     }
 
     /// Runs `pragma` on the writer's connection, for a test to make the
@@ -497,6 +623,7 @@ pub(crate) fn query_plan(conn: &Connection, sql: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::health::Cause;
     use crate::tail::{TailEvent, test_dir};
     use crate::time;
     use std::sync::Arc;
@@ -521,6 +648,213 @@ mod tests {
         }
         let wal = std::fs::metadata(dir.join("strate.db-wal")).expect("wal");
         assert!(wal.len() < 8 * u64::from(BLOB), "{} bytes", wal.len());
+    }
+
+    /// Overlapping readers keep SQLite's own merges from ever starting the
+    /// -wal over, so it grew by all that was written. Trimmed, it stays near
+    /// its limit under them and is given back, with no long wait.
+    #[test]
+    fn readers_that_overlap_do_not_make_the_wal_grow_for_good() {
+        const BLOB: u32 = 256 << 10;
+        const LIMIT: u64 = 2 << 20;
+        let dir = test_dir("store-wal-readers");
+        let db = dir.join("strate.db");
+        let wal = dir.join("strate.db-wal");
+        let size = || std::fs::metadata(&wal).expect("wal").len();
+        let mut store = Store::open(&db).expect("opens");
+        store.wal_limit = LIMIT;
+        store
+            .conn
+            .execute_batch("CREATE TABLE lorem (ipsum BLOB)")
+            .expect("table");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (mut largest, mut longest) = (0, Duration::ZERO);
+        std::thread::scope(|s| {
+            for at in 0..3 {
+                let (db, done) = (&db, &done);
+                s.spawn(move || {
+                    let reader = Store::open_reader(db).expect("reader");
+                    std::thread::sleep(Duration::from_millis(at * 7));
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        let tx = reader.unchecked_transaction().expect("begun");
+                        tx.query_row("SELECT count(*) FROM lorem", [], |r| r.get::<_, i64>(0))
+                            .expect("read");
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                });
+            }
+            for _ in 0..100 {
+                let tx = store.transaction().expect("begun");
+                tx.tx
+                    .execute("INSERT INTO lorem VALUES (zeroblob(?1))", [BLOB])
+                    .expect("insert");
+                tx.commit().expect("stored");
+                let started = Instant::now();
+                store.trim_wal(started);
+                longest = longest.max(started.elapsed());
+                largest = largest.max(size());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            store.wal_limit = 0;
+            for _ in 0..50 {
+                store.trim_wal(Instant::now() + TRIM_AGAIN * 2);
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert_eq!(size(), 0, "given back while it is read");
+        assert!(largest < LIMIT * 4, "{largest} bytes");
+        assert!(longest < Duration::from_secs(1), "{longest:?}");
+    }
+
+    /// One reader that never ends: a trim gives up soon and waits before
+    /// the next. One that is through leaves the store's own timeout as it was.
+    #[test]
+    fn a_trim_a_reader_blocks_gives_up_soon_and_backs_off() {
+        let mut s1 = S1::new("store-wal-blocked");
+        let reader = s1.db();
+        reader.execute_batch("BEGIN").expect("begun");
+        let read = || reader.query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0));
+        assert_eq!(read(), Ok(0));
+        s1.stale(0);
+        let wal = s1.dir.join("strate.db-wal");
+        s1.store.wal_limit = std::fs::metadata(&wal).expect("wal").len() / 2;
+        let now = Instant::now();
+        s1.store.trim_wal(now);
+        let took = now.elapsed();
+        assert!(took >= TRIM_WAIT / 2, "waits for readers: {took:?}");
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        let wait = s1.store.trim_wait(now).expect("owed");
+        assert!(wait >= TRIM_AGAIN && wait < TRIM_AGAIN * 2, "{wait:?}");
+        // Not due yet: no wait at all.
+        let again = Instant::now();
+        s1.store.trim_wal(now);
+        assert!(again.elapsed() < TRIM_WAIT / 2);
+        assert_eq!(read(), Ok(0), "the reader kept its snapshot");
+
+        reader.execute_batch("COMMIT").expect("ended");
+        s1.store.trim_wal(now + wait);
+        assert_eq!(s1.store.trim_wait(now), None);
+        assert_eq!(std::fs::metadata(wal).expect("wal").len(), 0);
+        let timeout: i64 = s1
+            .store
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .expect("timeout");
+        assert_eq!(timeout, 5_000);
+    }
+
+    /// Reads longer than the usual wait would keep every trim from ending:
+    /// far past the limit one waits for them.
+    #[test]
+    fn a_trim_far_past_the_limit_waits_longer() {
+        // A reader of older pages holds the merge up, one of the newest the
+        // emptying after it.
+        for older in [true, false] {
+            let mut s1 = S1::new("store-wal-far");
+            s1.store.wal_limit = 0;
+            s1.stale(0);
+            let reader = s1.db();
+            reader.execute_batch("BEGIN").expect("begun");
+            reader
+                .query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0))
+                .expect("read");
+            if older {
+                s1.stale(10);
+            }
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    std::thread::sleep(TRIM_WAIT * 2);
+                    reader.execute_batch("COMMIT").expect("ended");
+                });
+                s1.store.trim_wal(Instant::now());
+            });
+            assert_eq!(s1.store.trim_wait(Instant::now()), None, "older: {older}");
+        }
+    }
+
+    /// SQLite writes the -wal beside the file a link leads to.
+    #[cfg(unix)]
+    #[test]
+    fn the_wal_of_a_linked_db_is_trimmed() {
+        let dir = test_dir("store-wal-link");
+        std::fs::create_dir(dir.join("real")).expect("dir");
+        let link = dir.join("strate.db");
+        std::os::unix::fs::symlink(dir.join("real/lorem.db"), &link).expect("link");
+        let mut store = Store::open(&link).expect("opens");
+        store.wal_limit = 0;
+        store
+            .gh_record_error("lorem", None, "ipsum")
+            .expect("stored");
+        let wal = dir.join("real/lorem.db-wal");
+        let size = || std::fs::metadata(&wal).expect("wal").len();
+        assert!(size() > 0);
+        store.trim_wal(Instant::now());
+        assert_eq!(size(), 0);
+    }
+
+    /// An open that settles a long upgrade trims as it goes: after the
+    /// re-read, here alone since the rollups fail, and after the rollups.
+    #[test]
+    fn settling_all_that_is_owed_trims_the_wal() {
+        for rollups_fail in [true, false] {
+            let mut s1 = S1::outdated("store-wal-settle");
+            s1.reopen_pending();
+            s1.store.wal_limit = 0;
+            if rollups_fail {
+                s1.fail("ROLLBACK");
+            }
+            let settled = s1.store.settle_all(SLICE);
+            assert_eq!(settled.is_err(), rollups_fail, "{settled:?}");
+            let wal = std::fs::metadata(s1.dir.join("strate.db-wal")).expect("wal");
+            assert_eq!(wal.len(), 0, "rollups fail: {rollups_fail}");
+        }
+    }
+
+    /// SQLite can fail the switch to WAL at once, whatever the timeout.
+    #[test]
+    fn a_switch_to_wal_that_fails_at_once_is_asked_again() {
+        let db = test_dir("store-wal-switch").join("strate.db");
+        let other = Connection::open(&db).expect("db");
+        other
+            .execute_batch("CREATE TABLE lorem (ipsum); BEGIN IMMEDIATE")
+            .expect("begun");
+        std::thread::scope(|s| {
+            let switch = s.spawn(|| {
+                let conn = Connection::open(&db).expect("db");
+                conn.busy_timeout(Duration::ZERO).expect("timeout");
+                use_wal(&conn)
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!switch.is_finished(), "asks again");
+            other.execute_batch("COMMIT").expect("ended");
+            assert_eq!(switch.join().expect("no panic"), Ok(()));
+        });
+    }
+
+    /// Copies of the app started together on a new store: one creates it,
+    /// the others wait and carry on.
+    #[test]
+    fn copies_that_open_a_new_store_together_all_open_it() {
+        for round in 0..10 {
+            let dir = test_dir(&format!("store-together-{round}"));
+            let db = dir.join("strate.db");
+            let together = std::sync::Barrier::new(6);
+            let failed: Vec<String> = std::thread::scope(|s| {
+                let copies: Vec<_> = (0..6)
+                    .map(|_| {
+                        s.spawn(|| {
+                            together.wait();
+                            Store::open(&db).err().map(|e| e.to_string())
+                        })
+                    })
+                    .collect();
+                copies
+                    .into_iter()
+                    .filter_map(|copy| copy.join().expect("no panic"))
+                    .collect()
+            });
+            assert_eq!(failed, Vec::<String>::new(), "round {round}");
+        }
     }
 
     /// The first wait in the retry tests: long enough that only a roll-up
@@ -590,6 +924,204 @@ mod tests {
             tx.commit()?;
             Ok(n)
         }
+    }
+
+    /// `json`, a price list or window table, checked on another day.
+    fn verified(json: &str, day: &str) -> String {
+        let mut table: serde_json::Value = serde_json::from_str(json).expect("json");
+        table["verified"] = day.into();
+        table.to_string()
+    }
+
+    /// What a build newer than this one leaves in `meta`, by key.
+    fn newer() -> Vec<(&'static str, String)> {
+        vec![
+            ("prices", verified(crate::cost::PRICES_JSON, "2099-01-01")),
+            ("windows", verified(crate::cost::WINDOWS_JSON, "2099-01-01")),
+            ("pricing_logic", "99".into()),
+            ("rollup", "99".into()),
+            ("rollup", "99@3".into()),
+            ("model", "99".into()),
+        ]
+    }
+
+    impl S1 {
+        fn db(&self) -> Connection {
+            Connection::open(self.dir.join("strate.db")).expect("db")
+        }
+
+        fn set(&self, key: &str, value: &str) {
+            account::set_meta(&self.db(), key, value).expect("meta");
+        }
+
+        /// Every row a build writes on its own, or for a record or a fetch.
+        fn stored(&self) -> Vec<String> {
+            [
+                "meta",
+                "events",
+                "sessions",
+                "agents",
+                "gh_repos",
+                "cloud_roster",
+            ]
+            .iter()
+            .flat_map(|table| {
+                let db = self.db();
+                let mut stmt = db.prepare(&format!("SELECT * FROM {table}")).expect(table);
+                let width = stmt.column_count();
+                stmt.query_map([], |r| {
+                    (0..width)
+                        .map(|i| Ok(format!("{:?}", r.get::<_, rusqlite::types::Value>(i)?)))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .expect(table)
+                .map(|row| format!("{table}: {:?}", row.expect("row")))
+                .collect::<Vec<_>>()
+            })
+            .collect()
+        }
+
+        /// Every way in to write, each with what it said.
+        fn try_every_write(&mut self) -> Vec<Result<()>> {
+            let path: Arc<Path> = self.dir.join("projects/-work-x/s1.jsonl").into();
+            let value = serde_json::json!({"type": "user", "uuid": "late",
+                "timestamp": "2026-10-03T11:00:00.000Z", "message": {"content": "Lorem."}});
+            let event = TailEvent::Record {
+                path: path.clone(),
+                offset: 900,
+                value,
+            };
+            let batch = Batch {
+                path,
+                events: vec![event],
+                checkpoint: None,
+            };
+            let store = &mut self.store;
+            vec![
+                store.ingest(&batch),
+                store.ingest_deferred(&batch),
+                store.roll_up().map(drop),
+                store.gh_record_error("lorem", None, "ipsum"),
+                store.cloud_record_error("lorem", "ipsum", 1),
+            ]
+        }
+    }
+
+    /// A build that opens the store after this one re-prices it: a write of
+    /// this one's from then on would keep its own prices for good.
+    #[test]
+    fn a_running_copy_writes_nothing_into_a_store_another_build_took_over() {
+        let mut others = newer();
+        // An older build that is out already takes it over as well.
+        others.push(("prices", verified(crate::cost::PRICES_JSON, "2026-01-01")));
+        others.push(("pricing_logic", "0".into()));
+        for (key, value) in others {
+            let mut s1 = S1::outdated("taken-over");
+            s1.store = Store::open(s1.dir.join("strate.db")).expect("open");
+            let ours = account::meta(&s1.db(), key).expect("meta").expect("set");
+            s1.set(key, &value);
+            let before = s1.stored();
+            for (at, tried) in s1.try_every_write().into_iter().enumerate() {
+                let refused = tried.expect_err(&format!("{key}, write {at}"));
+                assert_eq!(Cause::of(&refused), Cause::TakenOver, "{key}: {refused}");
+            }
+            assert_eq!(s1.stored(), before, "{key}");
+            // Its own again, as when the other build's start was undone.
+            s1.set(key, &ours);
+            assert!(s1.try_every_write().iter().all(Result::is_ok), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_running_copy_writes_nothing_into_a_store_of_a_newer_schema() {
+        let mut s1 = S1::outdated("taken-over-schema");
+        s1.store = Store::open(s1.dir.join("strate.db")).expect("open");
+        s1.sql("PRAGMA user_version = 99");
+        let before = s1.stored();
+        for tried in s1.try_every_write() {
+            assert_eq!(Cause::of(&tried.expect_err("refused")), Cause::TakenOver);
+        }
+        assert_eq!(s1.stored(), before);
+    }
+
+    /// The other build commits while this one's write waits for the lock.
+    #[test]
+    fn a_write_that_waited_out_a_take_over_is_refused() {
+        let mut s1 = S1::new("taken-over-wait");
+        let other = s1.db();
+        other.execute_batch("BEGIN IMMEDIATE").expect("begun");
+        account::set_meta(&other, "pricing_logic", "99").expect("meta");
+        let tried = std::thread::scope(|s| {
+            let write = s.spawn(|| s1.store.gh_record_error("lorem", None, "ipsum"));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!write.is_finished(), "waits for the lock");
+            other.execute_batch("COMMIT").expect("committed");
+            write.join().expect("no panic")
+        });
+        assert_eq!(Cause::of(&tried.expect_err("refused")), Cause::TakenOver);
+    }
+
+    /// An older build started on a newer one's store would price every
+    /// record back to its own list: it leaves the store alone and says why.
+    #[test]
+    fn a_store_a_newer_build_has_written_is_not_opened() {
+        for (key, value) in newer() {
+            let s1 = S1::outdated("newer-first");
+            drop(Store::open(s1.dir.join("strate.db")).expect("open"));
+            s1.set(key, &value);
+            let before = s1.stored();
+            let refused = Store::open(s1.dir.join("strate.db")).err().expect(key);
+            assert_eq!(Cause::of(&refused), Cause::TakenOver, "{key}");
+            assert_eq!(
+                refused.to_string(),
+                "A newer version of strate has updated this database, so only that version or a \
+                 later one can open it"
+            );
+            assert_eq!(s1.stored(), before, "{key}");
+        }
+    }
+
+    /// A newer build can commit between an open's first look and its own
+    /// transaction, which looks again.
+    #[test]
+    fn what_a_store_owes_is_not_written_over_a_newer_build() {
+        for (key, value) in newer() {
+            let s1 = S1::new("newer-between");
+            s1.set(key, &value);
+            let before = s1.stored();
+            let refused = account::owe(&s1.db(), "UTC").expect_err(key);
+            assert_eq!(Cause::of(&refused), Cause::TakenOver, "{key}");
+            assert_eq!(s1.stored(), before, "{key}");
+        }
+    }
+
+    /// A newer schema may keep its versions elsewhere: its number is enough.
+    #[test]
+    fn a_newer_schema_is_told_by_its_number_alone() {
+        let mut s1 = S1::new("newer-schema-alone");
+        s1.sql("DROP TABLE meta; PRAGMA user_version = 99");
+        let refused = s1.store.roll_up().expect_err("refused");
+        assert_eq!(Cause::of(&refused), Cause::TakenOver, "{refused}");
+        let refused = Store::open(s1.dir.join("strate.db")).err().expect("newer");
+        assert!(
+            refused.to_string().contains("newer than this build"),
+            "{refused}"
+        );
+    }
+
+    /// Before the migrations too, or neither build could open it after.
+    #[test]
+    fn a_store_newer_in_part_is_not_migrated() {
+        let dir = test_dir("newer-in-part");
+        let db = dir.join("strate.db");
+        let mut conn = Connection::open(&db).expect("db");
+        migrate::migrate(&mut conn, &migrate::MIGRATIONS[..29]).expect("v29");
+        account::set_meta(&conn, "pricing_logic", "99").expect("meta");
+        assert!(Store::open(&db).is_err());
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("version");
+        assert_eq!(version, 29);
     }
 
     /// The user records of s1 an older build's re-read has not reached: only

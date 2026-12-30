@@ -129,13 +129,14 @@ impl Store {
     /// Records a failed refresh of `slug`: sets `error` (and `owner`, when
     /// known), leaving the cached rows and `fetched_at` as they were.
     pub fn gh_record_error(&mut self, slug: &str, owner: Option<&str>, error: &str) -> Result<()> {
-        self.conn.execute(
+        let tx = self.transaction()?;
+        tx.tx.execute(
             "INSERT INTO gh_repos (slug, owner, name, error) VALUES (?1, ?2, ?1, ?3)
              ON CONFLICT (slug) DO UPDATE SET owner = coalesce(excluded.owner, owner),
                  error = excluded.error",
             params![slug, owner, error],
         )?;
-        Ok(())
+        tx.commit()
     }
 }
 

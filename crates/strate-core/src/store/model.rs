@@ -63,8 +63,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::Result;
 use super::names::Names;
+use super::{Result, account};
 use crate::charge::{Charge, ChargeKind, NameForm, ParsedName, parse_agent_name};
 use crate::discovery::launches;
 
@@ -74,7 +74,7 @@ use crate::discovery::launches;
 /// changes. v2 (#108) derives the launches and dispatch
 /// results; v3 (#133) refuses a message edge from a younger chain; v4
 /// (#113) derives the cloud launches.
-const MODEL_VERSION: &str = "4";
+pub(super) const MODEL_VERSION: &str = "4";
 
 /// Where an agent runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -284,12 +284,7 @@ fn charge_at(r: &Row, at: usize) -> Result<Option<Charge>> {
 
 /// Whether meta `model` says this build made the model.
 pub(super) fn current(conn: &Connection) -> Result<bool> {
-    let built: Option<String> = conn
-        .query_row("SELECT value FROM meta WHERE key = 'model'", [], |r| {
-            r.get(0)
-        })
-        .optional()?;
-    Ok(built.as_deref() == Some(MODEL_VERSION))
+    Ok(account::meta(conn, "model")?.as_deref() == Some(MODEL_VERSION))
 }
 
 /// Rebuilds the model unless it is [`current`]; returns whether it did.
