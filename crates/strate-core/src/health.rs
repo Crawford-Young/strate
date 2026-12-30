@@ -106,7 +106,7 @@ pub(crate) const TAKEN_OVER: i32 = rusqlite::ffi::SQLITE_SCHEMA | (0xff << 8);
 impl Cause {
     pub(crate) fn of(e: &rusqlite::Error) -> Self {
         if e.sqlite_error()
-            .is_some_and(|e| e.extended_code == TAKEN_OVER)
+            .is_some_and(|e| e.extended_code.get() == TAKEN_OVER)
         {
             return Self::TakenOver;
         }
