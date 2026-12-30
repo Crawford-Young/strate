@@ -1,9 +1,14 @@
 //! What is wrong with strate itself, for the window to say (#272).
 
-use std::sync::{Mutex, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Serialize;
+use strate_core::engine::Progress;
+use strate_core::health::Health;
 use tauri::State;
+
+use crate::trouble;
 
 /// One thing wrong. `id` names the cause: there is one notice per cause.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -87,15 +92,28 @@ impl Notices {
     }
 }
 
+/// Where the store is, once that is known.
+pub struct Database(pub Option<PathBuf>);
+
 /// What the window shows above every view.
 #[tauri::command(async)]
-pub fn notices(notices: State<'_, Notices>) -> Vec<Notice> {
-    notices.read()
+pub fn notices(
+    notices: State<'_, Notices>,
+    progress: State<'_, Arc<Progress>>,
+    db: State<'_, Database>,
+) -> Vec<Notice> {
+    merged(&notices, &progress.health(), db.0.as_deref())
+}
+
+/// What startup said, then what the engine can't do right now.
+fn merged(notices: &Notices, health: &Health, db: Option<&Path>) -> Vec<Notice> {
+    let mut list = notices.read();
+    list.extend(trouble::notices(health, &list, db));
+    list
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
@@ -144,5 +162,27 @@ mod tests {
         assert_eq!(notices.read(), [notice("a", "one")]);
         notices.read();
         assert_eq!(ran.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn the_window_reads_startups_notices_then_the_engines() {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let count = ran.clone();
+        let notices = Notices::new(|| {});
+        notices.set(notice("hooks", "one"));
+        notices.once_read(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        let failing = Health {
+            registry_error: Some("lorem".into()),
+            ..Health::default()
+        };
+        let ids = |health| -> Vec<_> {
+            let list = merged(&notices, health, None);
+            list.iter().map(|n| n.id).collect()
+        };
+        assert_eq!(ids(&failing), ["hooks", "registry"]);
+        assert_eq!(ran.load(Ordering::Relaxed), 1, "it counts as read");
+        assert_eq!(ids(&Health::default()), ["hooks"]);
     }
 }

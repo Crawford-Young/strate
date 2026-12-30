@@ -9,9 +9,16 @@ export const STORE_CHANGED = 'store-changed'
 
 /**
  * `indexing` until the initial scan is stored and what it, an upgrade or an earlier run left
- * owed (a re-read, rollups) is done or has failed, then `live`.
+ * owed (a re-read, the agent model, rollups) is done or has failed, then `live`. What failed is
+ * a notice.
  */
 export type Status = 'indexing' | 'live'
+
+/**
+ * Whether the live sessions are what `claude agents` lists: not `waiting` for its first answer,
+ * nor `failing`, when no tab doesn't mean no live session.
+ */
+export type Listing = 'waiting' | 'read' | 'failing'
 
 export type AgentState = 'working' | 'needs_you' | 'idle' | 'done'
 
@@ -565,6 +572,8 @@ export interface SearchResult {
 }
 
 export const status = () => invoke<Status>('status')
+
+export const listing = () => invoke<Listing>('listing')
 
 export const tabs = () => invoke<Tab[]>('tabs')
 

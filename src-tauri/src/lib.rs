@@ -2,6 +2,7 @@ pub mod commands;
 pub mod config;
 pub mod notices;
 pub mod startup;
+pub mod trouble;
 
 use std::error::Error;
 use std::fs::File;
@@ -12,7 +13,7 @@ use tauri::{Emitter, Manager, RunEvent};
 
 use crate::commands::{Reader, STORE_CHANGED};
 use crate::config::{DB_PATH, Settings, resolve_db};
-use crate::notices::Notices;
+use crate::notices::{Database, Notices};
 
 struct Running {
     /// Taken and stopped on exit.
@@ -28,6 +29,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             commands::status,
+            commands::listing,
             commands::tabs,
             commands::tab_costs,
             commands::needs_you,
@@ -55,14 +57,18 @@ pub fn run() {
                 let db = resolve_db(cfg!(debug_assertions), &data, env(DB_PATH))?;
                 Ok((db, Settings::from_env(env, app.path().home_dir().ok())?))
             };
-            let started = match configured() {
-                Ok((db, settings)) => startup::start(&db, &settings, &notices, on_change),
+            let (started, db) = match configured() {
+                Ok((db, settings)) => {
+                    let started = startup::start(&db, &settings, &notices, on_change);
+                    (started, Some(db))
+                }
                 Err(error) => {
                     startup::failed(&notices, None, error);
-                    None
+                    (None, None)
                 }
             };
             app.manage(notices);
+            app.manage(Database(db));
             // The commands need their state either way: without it every read
             // fails, under the notice that says why.
             match started {

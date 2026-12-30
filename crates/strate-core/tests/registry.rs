@@ -415,8 +415,8 @@ fn a_failed_poll_neither_omits_an_entry_nor_lists_it() {
     );
     assert_eq!(
         told_once_started(vec![without(), failed(), Ok(b"[".to_vec()), both()]),
-        ["5: error", "6: error",],
-        "one omission, then errors"
+        ["5: error", "6: error", "polled, vouches 4"],
+        "one omission, then errors: the good poll that ends them is told (#273)"
     );
     let idle = INTERACTIVE.replace(r#""status":"busy""#, r#""status":"idle""#);
     let idle = || Ok(snapshot(&[&idle, BACKGROUND]));

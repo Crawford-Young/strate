@@ -15,6 +15,7 @@ import {
   auditPerformance,
   auditRollup,
   auditTimeline,
+  listing,
   liveGraph,
   needsYou,
   onStoreChanged,
@@ -42,6 +43,7 @@ vi.mock('./api', () => ({
   onStoreChanged: vi.fn(),
   openCloudSession: vi.fn(),
   search: vi.fn(),
+  listing: vi.fn(() => Promise.resolve('read')),
   status: vi.fn(),
   tabs: vi.fn(),
   writeExport: vi.fn(),
@@ -290,6 +292,17 @@ describe('LiveShell', () => {
     vi.mocked(tabs).mockResolvedValue([])
     render(<LiveShell hidden={false} auditButtonRef={{ current: null }} onOpenAudit={() => {}} />)
     await screen.findByText('No live sessions.')
+    expect(await violations(document.body)).toEqual([])
+  })
+
+  it.each([
+    ['waiting', 'Waiting for the list of running sessions…'],
+    ['failing', "Can't tell which sessions are live."],
+  ] as const)('has no violations with the list of sessions %s', async (state, message) => {
+    vi.mocked(listing).mockResolvedValueOnce(state)
+    vi.mocked(tabs).mockResolvedValue([])
+    render(<LiveShell hidden={false} auditButtonRef={{ current: null }} onOpenAudit={() => {}} />)
+    await screen.findByText(message)
     expect(await violations(document.body)).toEqual([])
   })
 })

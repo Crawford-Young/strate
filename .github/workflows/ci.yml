@@ -51,6 +51,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p strate-core
 
+  # `bun audit` covers the JavaScript tree; this covers Cargo.lock. Vulnerabilities
+  # fail the job, unmaintained, unsound and yanked notices only warn.
+  rust-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.23.0 # prebuilt; verified: 2026-12
+          fallback: none
+      - run: cargo audit
+
   # crates/strate-core/data/prices.json is vendored byte-for-byte from claude-config.
   prices-drift:
     runs-on: ubuntu-latest

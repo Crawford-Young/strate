@@ -16,8 +16,9 @@ use jiff::tz::TimeZone;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use super::{Result, model, transcript};
+use super::{Result, migrate, model, transcript};
 use crate::cost::{self, SYNTHETIC, Usage, truthy};
+use crate::health::{CostsBehind, WriteError};
 use crate::time::{self, Cat, IDLE_GAP_MS, Record, Split, Timed};
 
 /// The accounting columns of one event (see `0003_cost_time.sql`,
@@ -246,7 +247,8 @@ fn defer_all(conn: &Connection) -> Result<()> {
 /// Recomputes every session marked stale ([`rollup`]) whose retry is due
 /// at `now` ([`Retries::due`]), starting none once `budget` is spent but
 /// always one; returns how many it recomputed and whether any due session
-/// is left.
+/// is left. One with an event a re-read under way has yet to read waits for
+/// that: its figures would mix two builds' (#143).
 pub(super) fn roll_up_stale(
     conn: &Connection,
     retries: &mut Retries,
@@ -255,11 +257,17 @@ pub(super) fn roll_up_stale(
 ) -> Result<(usize, bool)> {
     let started = Instant::now();
     let ids = stale(conn)?;
+    // One no longer stale has nothing left to retry.
+    retries.failing.retain(|id, _| ids.contains(id));
     let due: Vec<&str> = ids
         .iter()
         .map(String::as_str)
         .filter(|id| retries.due(id, now))
         .collect();
+    let due = match reread_from(conn)? {
+        Some(from) => through_with(conn, due, from)?,
+        None => due,
+    };
     let mut taken = 0;
     let slice = due.iter().copied().take_while(|_| {
         let take = taken == 0 || started.elapsed() < budget;
@@ -268,6 +276,20 @@ pub(super) fn roll_up_stale(
     });
     let done = rollup(conn, slice, retries, now)?;
     Ok((done, taken < due.len()))
+}
+
+/// Those of `ids` with no event up to `from`.
+fn through_with<'a>(conn: &Connection, ids: Vec<&'a str>, from: i64) -> Result<Vec<&'a str>> {
+    let mut unread = conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE session_id = ?1 AND id <= ?2)",
+    )?;
+    let mut through = Vec::new();
+    for id in ids {
+        if !unread.query_row(params![id, from], |r| r.get(0))? {
+            through.push(id);
+        }
+    }
+    Ok(through)
 }
 
 /// Recomputes the rollups and audit cells of the given sessions and their
@@ -299,7 +321,7 @@ pub(super) fn rollup<'a>(
                 done += 1;
             }
             Err(e) => {
-                let starts = retries.failed(id, now);
+                let starts = retries.failed(id, now, (&e).into());
                 // A failure that rolled back the whole transaction took the
                 // savepoint with it; its "no such savepoint" would hide `e`.
                 if conn.execute_batch("ROLLBACK TO rollup").is_err() {
@@ -322,16 +344,22 @@ pub(super) fn rollup<'a>(
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 /// The longest wait between retries of a failing rollup.
 const RETRY_CAP: Duration = Duration::from_secs(300);
+/// The longest while the store takes no write at all ([`Cause::blocks`]), as
+/// for the engine's owed writes: its notice stands until one is tried.
+///
+/// [`Cause::blocks`]: crate::health::Cause::blocks
+const BLOCKED_CAP: Duration = Duration::from_secs(30);
 
 /// When a session whose rollup failed is recomputed again (#173). It stays
 /// marked stale, but a roll-up skips it until its stored events move (a
 /// batch of its own, or one sharing a request with it: [`Self::touch`]),
 /// or its backoff runs out: [`RETRY_FIRST`] after the first failure,
-/// doubling with each failure in a row, at most [`RETRY_CAP`]. So a failing
+/// doubling with each failure in a row, at most [`RETRY_CAP`], or
+/// [`BLOCKED_CAP`] while the store takes no write at all. So a failing
 /// session still being written to is retried with each of its own batches,
 /// since new events can change the result; the backoff only spares the
-/// batches of other sessions. Nothing wakes for the backoff; the first
-/// roll-up after it, such as any live batch's, retries the session. A
+/// batches of other sessions. The engine wakes for the first backoff to run
+/// out ([`Self::next`]); any roll-up after it retries the session. A
 /// success forgets it. This lives in memory, so a new [`super::Store`]
 /// tries every stale session at once. A session is logged as it
 /// starts failing, so one that recovers and fails again is logged again
@@ -346,6 +374,9 @@ pub(super) struct Retries {
 
 #[derive(Debug)]
 struct Retry {
+    /// Its last failure's error, and when it was.
+    error: WriteError,
+    failed: Instant,
     /// The wait after its last failure.
     after: Duration,
     /// When the backoff runs out; `None` once its events moved, which
@@ -401,23 +432,54 @@ impl Retries {
         }
     }
 
-    /// Records a failed rollup of `id` at `now` and backs it off; whether
+    /// Records a rollup of `id` that failed at `now` with `error` and backs it off; whether
     /// this failure starts a run of them (the one to log).
-    pub(super) fn failed(&mut self, id: &str, now: Instant) -> bool {
+    pub(super) fn failed(&mut self, id: &str, now: Instant, error: WriteError) -> bool {
         let first = self.first;
         let mut starts = false;
         let retry = self.failing.entry(id.to_string()).or_insert_with(|| {
             starts = true;
             Retry {
+                error: error.clone(),
+                failed: now,
                 after: first,
                 at: None,
             }
         });
         if !starts {
-            retry.after = (retry.after * 2).min(RETRY_CAP);
+            retry.after *= 2;
         }
+        let cap = if error.cause.blocks() {
+            BLOCKED_CAP
+        } else {
+            RETRY_CAP
+        };
+        retry.after = retry.after.min(cap);
         retry.at = Some(now + retry.after);
+        retry.error = error;
+        retry.failed = now;
         starts
+    }
+
+    /// How many sessions are failing, and the latest error of theirs; `None`
+    /// with none.
+    pub(super) fn behind(&self) -> Option<CostsBehind> {
+        // By id among those of one roll-up, so the same one is always told.
+        let latest = self.failing.iter().max_by_key(|(id, r)| (r.failed, *id));
+        latest.map(|(_, retry)| CostsBehind {
+            sessions: self.failing.len(),
+            error: retry.error.message.clone(),
+        })
+    }
+
+    /// `id`'s last failure; `None` when it is not failing.
+    pub(super) fn error(&self, id: &str) -> Option<&WriteError> {
+        self.failing.get(id).map(|r| &r.error)
+    }
+
+    /// When the first backoff runs out.
+    pub(super) fn next(&self) -> Option<Instant> {
+        self.failing.values().filter_map(|r| r.at).min()
     }
 
     pub(super) fn succeeded(&mut self, id: &str) {
@@ -449,7 +511,7 @@ pub(super) fn zone(conn: &Connection) -> Result<TimeZone> {
         .unwrap_or(TimeZone::UTC))
 }
 
-fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
+pub(super) fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
     conn.prepare_cached("SELECT value FROM meta WHERE key = ?1")?
         .query_row([key], |r| r.get(0))
         .optional()
@@ -476,6 +538,79 @@ pub(super) fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> 
 /// (v26, #179).
 const ROLLUP_VERSION: &str = "6";
 
+/// A store another build has taken over: it says `message` as
+/// [`Cause::TakenOver`](crate::health::Cause::TakenOver).
+fn taken_over(message: &str) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(crate::health::TAKEN_OVER),
+        Some(message.to_owned()),
+    )
+}
+
+/// The version in a stored `rollup`, `pricing_logic` or `model`.
+fn number(stored: &str) -> Option<u64> {
+    let version = stored
+        .split_once('@')
+        .map_or(stored, |(version, _)| version);
+    version.parse().ok()
+}
+
+/// Refuses a store whose stored accounting is newer than this build's: a
+/// later rollup, pricing-logic or model version, or a price list or window
+/// table checked on a later day (every edit of either moves its
+/// `verified`). This build would put its own, older figures over them.
+pub(super) fn refuse_newer(conn: &Connection) -> Result<()> {
+    let verified = |table: &str| -> Option<String> {
+        let table: Value = serde_json::from_str(table).ok()?;
+        Some(table.get("verified")?.as_str()?.to_owned())
+    };
+    let mut newer = false;
+    for (key, own) in [
+        ("rollup", ROLLUP_VERSION),
+        ("pricing_logic", cost::PRICING_LOGIC_VERSION),
+        ("model", model::MODEL_VERSION),
+    ] {
+        newer |= meta(conn, key)?.and_then(|v| number(&v)) > number(own);
+    }
+    for (key, own) in [
+        ("prices", cost::PRICES_JSON),
+        ("windows", cost::WINDOWS_JSON),
+    ] {
+        // The day of the same table is its own: no need to read either.
+        newer |= meta(conn, key)?.is_some_and(|v| v != own && verified(&v) > verified(own));
+    }
+    if newer {
+        return Err(taken_over(
+            "A newer version of strate has updated this database, so only that version or a \
+             later one can open it",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a write to a store that is no longer as [`owe`] left it: at this
+/// build's schema, prices, windows and rollup version, and a model no newer
+/// than its own. Another build has
+/// opened it since, so what this one would write is priced or shaped for a
+/// store that is gone, and stays wrong for good. For the start of every
+/// write transaction, which the other build's own then waits out.
+pub(super) fn still_ours(conn: &Connection) -> Result<()> {
+    let refused = || taken_over("Another version of strate has taken over this database");
+    let schema: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    // First: another schema may not have the rest where this one looks.
+    if schema != migrate::MIGRATIONS.len() as i64 {
+        return Err(refused());
+    }
+    let rollup = meta(conn, "rollup")?;
+    let ours = rollup.as_deref().and_then(number) == number(ROLLUP_VERSION)
+        && meta(conn, "pricing_logic")?.as_deref() == Some(cost::PRICING_LOGIC_VERSION)
+        && meta(conn, "prices")?.as_deref() == Some(cost::PRICES_JSON)
+        && meta(conn, "windows")?.as_deref() == Some(cost::WINDOWS_JSON)
+        // An older one's is rebuilt in a step of its own, so it can stand.
+        && meta(conn, "model")?.and_then(|v| number(&v)) <= number(model::MODEL_VERSION);
+    if ours { Ok(()) } else { Err(refused()) }
+}
+
 /// Writes down what the store owes when it was last accounted by a build
 /// with another price list, [`cost::PRICING_LOGIC_VERSION`] or
 /// [`ROLLUP_VERSION`] (or by none), in another zone than `zone` (an IANA
@@ -484,8 +619,10 @@ const ROLLUP_VERSION: &str = "6";
 /// marks, the others the stale marks alone. A re-read marks every session
 /// from its start, since each slice moves stored $ under the rollups
 /// (#143). It does none of that work. The marks and meta commit together,
-/// so a stop at any point leaves the rest owed (#228).
+/// so a stop at any point leaves the rest owed (#228). A store a newer
+/// build has written is refused ([`refuse_newer`]).
 pub(super) fn owe(conn: &Connection, zone: &str) -> Result<()> {
+    refuse_newer(conn)?;
     let differs =
         |key, want: &str| -> Result<bool> { Ok(meta(conn, key)?.as_deref() != Some(want)) };
     let repriced = differs("prices", cost::PRICES_JSON)?
@@ -497,8 +634,9 @@ pub(super) fn owe(conn: &Connection, zone: &str) -> Result<()> {
         set_meta(conn, "prices", cost::PRICES_JSON)?;
         set_meta(conn, "pricing_logic", cost::PRICING_LOGIC_VERSION)?;
         if newest == 0 {
-            // A new store: with nothing to read, the re-read ends here.
+            // A new store: with nothing to read, both steps end here.
             reread(conn, Duration::ZERO)?;
+            model::refresh(conn)?;
         }
     }
     // Also one an earlier build began, which marked them only at its end.
@@ -540,9 +678,10 @@ const REREAD_PAGE: i64 = 100;
 /// always one, and writes down where it stopped. Returns whether one was
 /// owed. It goes from the newest event to the oldest, so it never reaches
 /// one stored since it began, which has this build's fields. After the
-/// oldest, in a call of its own if `budget` is spent by then, it rebuilds
-/// what reads those fields: the message edges, or the whole model if
-/// another version built it. It leaves every session stale.
+/// oldest, in a call of its own, so that failing there undoes no event's
+/// re-read, it rebuilds what reads those fields: the message edges, or nothing if another version
+/// built the model, which is then rebuilt whole in a step of its own
+/// ([`model::refresh`], #244). It leaves every session stale.
 pub(super) fn reread(conn: &Connection, budget: Duration) -> Result<bool> {
     let Some(mut from) = reread_from(conn)? else {
         return Ok(false);
@@ -559,11 +698,11 @@ pub(super) fn reread(conn: &Connection, budget: Duration) -> Result<bool> {
             .query_map([from, REREAD_PAGE], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_>>()?;
         if rows.is_empty() {
-            if any && started.elapsed() >= budget {
+            if any {
                 set_reread_from(conn, from)?;
                 return Ok(true);
             }
-            if !model::refresh(conn)? {
+            if model::current(conn)? {
                 model::messages(conn)?;
             }
             defer_all(conn)?;
@@ -1180,8 +1319,16 @@ fn followups(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::health::Cause;
     use crate::store::{Store, query_plan};
     use crate::tail::test_dir;
+
+    fn lorem() -> WriteError {
+        WriteError {
+            cause: Cause::Other,
+            message: "lorem".into(),
+        }
+    }
 
     /// Two requests near `i64::MAX` saturate the per-model sums instead of
     /// overflow-panicking, and a count above `i64::MAX` does not wrap (#201).
@@ -1211,25 +1358,46 @@ mod tests {
         let mut retries = Retries::default();
         assert!(retries.due("s1", t0), "never failed");
 
-        retries.failed("s1", t0);
+        retries.failed("s1", t0, lorem());
         assert!(!retries.due("s1", t0));
         assert!(!retries.due("s1", t0 + RETRY_FIRST - MS));
         assert!(retries.due("s1", t0 + RETRY_FIRST));
         assert!(retries.due("s2", t0), "another session");
 
         let t1 = t0 + RETRY_FIRST;
-        retries.failed("s1", t1);
+        retries.failed("s1", t1, lorem());
         assert!(!retries.due("s1", t1 + RETRY_FIRST * 2 - MS));
         assert!(retries.due("s1", t1 + RETRY_FIRST * 2), "doubled");
 
         let mut t = t1;
         for _ in 0..12 {
-            retries.failed("s1", t);
+            retries.failed("s1", t, lorem());
             t += RETRY_CAP;
         }
         let last = t - RETRY_CAP;
         assert!(!retries.due("s1", last + RETRY_CAP - MS));
         assert!(retries.due("s1", last + RETRY_CAP), "capped");
+    }
+
+    /// A write refused as the whole store takes none, such as on a full disk,
+    /// is tried again within 30 s, so its notice soon goes once it can be.
+    #[test]
+    fn a_failure_of_the_whole_store_backs_off_for_30_s_at_most() {
+        const BLOCKED: Duration = Duration::from_secs(30);
+        let mut t = Instant::now();
+        let mut retries = Retries::default();
+        let full = WriteError {
+            cause: Cause::Full,
+            ..lorem()
+        };
+        for error in [lorem(), full] {
+            for _ in 0..12 {
+                t += RETRY_CAP;
+                retries.failed("s1", t, error.clone());
+            }
+        }
+        assert!(!retries.due("s1", t + BLOCKED - MS));
+        assert!(retries.due("s1", t + BLOCKED));
     }
 
     /// A failing session whose stored events moved is due at the next
@@ -1238,15 +1406,18 @@ mod tests {
     fn a_failing_session_whose_events_moved_is_due_at_once() {
         let t0 = Instant::now();
         let mut retries = Retries::default();
-        retries.failed("s1", t0);
+        retries.failed("s1", t0, lorem());
         retries.touch(["s1", "s2"]);
         assert!(retries.due("s1", t0), "its events moved");
         assert!(retries.due("s2", t0), "not failing");
 
-        retries.failed("s1", t0);
+        retries.failed("s1", t0, lorem());
         assert!(!retries.due("s1", t0 + RETRY_FIRST * 2 - MS));
         assert!(retries.due("s1", t0 + RETRY_FIRST * 2), "still doubling");
-        assert!(retries.failed("s2", t0), "a touch made s2 no failure");
+        assert!(
+            retries.failed("s2", t0, lorem()),
+            "a touch made s2 no failure"
+        );
     }
 
     /// A failure is logged as a run of them starts: a session that recovers
@@ -1255,11 +1426,17 @@ mod tests {
     fn a_session_that_recovers_and_fails_again_is_logged_again() {
         let t0 = Instant::now();
         let mut retries = Retries::default();
-        assert!(retries.failed("s1", t0), "logged");
-        assert!(!retries.failed("s1", t0), "still failing: not logged");
+        assert!(retries.failed("s1", t0, lorem()), "logged");
+        assert!(
+            !retries.failed("s1", t0, lorem()),
+            "still failing: not logged"
+        );
         retries.succeeded("s1");
         assert!(retries.due("s1", t0), "forgotten");
-        assert!(retries.failed("s1", t0), "failed again: logged again");
+        assert!(
+            retries.failed("s1", t0, lorem()),
+            "failed again: logged again"
+        );
         assert!(retries.due("s1", t0 + RETRY_FIRST), "backoff starts over");
     }
 

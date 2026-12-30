@@ -9,6 +9,7 @@ import {
   auditRefresh,
   auditRollup,
   auditTimeline,
+  listing,
   liveGraph,
   needsYou,
   notices,
@@ -44,6 +45,7 @@ beforeEach(() => {
 describe('commands', () => {
   it.each([
     ['status', status, 'live'],
+    ['listing', listing, 'read'],
     ['tabs', tabs, []],
     ['tab_costs', tabCosts, []],
     ['needs_you', needsYou, []],

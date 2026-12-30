@@ -140,6 +140,7 @@ mod tests {
     use strate_core::store::views;
 
     use super::*;
+    use crate::config::ClaudeSearch;
 
     struct Scratch(PathBuf);
 
@@ -159,7 +160,7 @@ mod tests {
         fn settings(&self, hooks: Option<HookOptions>) -> Settings {
             Settings {
                 root: self.0.join("home"),
-                claude: None,
+                claude: ClaudeSearch::default(),
                 gh: None,
                 hooks,
                 hooks_error: None,

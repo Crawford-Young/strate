@@ -1,5 +1,5 @@
 import { useEffect, useEffectEvent, useRef, useState, type RefObject } from 'react'
-import { onStoreChanged } from './api'
+import { onStoreChanged, status, type Status } from './api'
 
 /**
  * Bumps on every `store-changed` event; the shell refetches on it, never on a timer.
@@ -23,6 +23,34 @@ export function useStoreVersion(paused = false): number {
   const [held, setHeld] = useState(version)
   if (!paused && held !== version) setHeld(version)
   return paused ? held : version
+}
+
+/** The engine's answer to `status`, or why it could not be read; null until either. */
+export type EngineStatus = Status | { error: string } | null
+
+/**
+ * The engine's status, asked while `active`, again on each store change (a failed read too), and
+ * no more once live, which it stays for the rest of the run.
+ */
+export function useEngineStatus(active: boolean): EngineStatus {
+  const [answer, setAnswer] = useState<EngineStatus>(null)
+  const watching = active && answer !== 'live'
+  useEffect(() => {
+    if (!watching) return
+    let mounted = true
+    const settle = (next: EngineStatus) => {
+      if (mounted) setAnswer((was) => (was === 'live' ? was : next))
+    }
+    const ask = () => void status().then(settle, (e: unknown) => settle({ error: String(e) }))
+    const listening = onStoreChanged(ask)
+    // Asked once listening, so the change that ends indexing can't slip in between.
+    void listening.then(ask)
+    return () => {
+      mounted = false
+      void listening.then((stop) => stop())
+    }
+  }, [watching])
+  return answer
 }
 
 /** The Escs a tooltip took that still count, by event. */

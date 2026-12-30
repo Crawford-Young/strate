@@ -18,6 +18,7 @@ import {
 import { CloudOff, MousePointerClick, X } from 'lucide-react'
 import { useEffect, useImperativeHandle, useRef, useState, type Ref, type RefObject } from 'react'
 import {
+  listing,
   liveGraph,
   needsYou,
   status,
@@ -103,7 +104,9 @@ export function LiveShell({ ref, hidden, auditButtonRef, onOpenAudit }: LiveShel
   const version = useStoreVersion(hidden)
   const [selection, setSelection] = useState<Selection>(NONE)
   const overview = useLoad('overview', version, async () => {
-    const loaded = await Promise.all([status(), tabs(), needsYou()])
+    // Before the tabs: `read` said of tabs from before the read would claim there are none.
+    const listed = await listing()
+    const loaded = await Promise.all([status(), tabs(), needsYou(), listed])
     // A pick whose session is gone is forgotten, with its node, so neither returns if the tab
     // reappears. Done as the data lands, in the same batch as the data, since that is the only time the live set changes.
     setSelection((s) => (s.tab === null || isLive(loaded[1], s.tab) ? s : NONE))
@@ -137,8 +140,8 @@ export function LiveShell({ ref, hidden, auditButtonRef, onOpenAudit }: LiveShel
     return () => observer.disconnect()
   }, [])
 
-  const [storeStatus, sessions, waits] =
-    overview && 'value' in overview ? overview.value : [null, [], []]
+  const [storeStatus, sessions, waits, listed] =
+    overview && 'value' in overview ? overview.value : [null, [], [], 'waiting' as const]
   // Only live, top-level sessions get a tab: past ones belong to the audit view, and units
   // show on their director's canvas.
   const liveSessions = sessions.filter(inStrip)
@@ -276,6 +279,7 @@ export function LiveShell({ ref, hidden, auditButtonRef, onOpenAudit }: LiveShel
             <Canvas
               error={error}
               status={storeStatus}
+              listing={listed}
               active={active}
               graph={graph}
               selected={agentId}
