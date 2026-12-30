@@ -683,14 +683,16 @@ mod tests {
                     }
                 });
             }
-            for _ in 0..100 {
+            for i in 1..=100 {
                 let tx = store.transaction().expect("begun");
                 tx.tx
                     .execute("INSERT INTO lorem VALUES (zeroblob(?1))", [BLOB])
                     .expect("insert");
                 tx.commit().expect("stored");
                 let started = Instant::now();
-                store.trim_wal(started);
+                // Past any back-off, which lets the file grow by design and
+                // has its own test below.
+                store.trim_wal(started + TRIM_AGAIN * 2 * i);
                 longest = longest.max(started.elapsed());
                 largest = largest.max(size());
                 std::thread::sleep(Duration::from_millis(5));
