@@ -43,7 +43,9 @@
 //! run in parallel with their main agent. Elapsed and epic progress are per
 //! level. Cells with no activity, requests, subagent run or peer message
 //! (a session sitting open overnight) are left out, so they put no node on
-//! a day.
+//! a day. One is kept: a subagent's whose only stamped instant is beside a
+//! prompt or reply with no usable timestamp. It counts its dispatch on that
+//! day and adds no $, tokens or time.
 //!
 //! Modules: `gh` reads the GitHub cache, `cells` the cells in a filter and
 //! the agents, sessions and chain rows they belong to, `tree` builds

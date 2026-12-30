@@ -16,7 +16,15 @@ pub(crate) fn tree(cells: &Cells, gh: &Gh) -> AuditNode {
             role: cells.role(cell),
             model: cell.model.as_deref().unwrap_or_default(),
         };
-        root.insert(path(cell, cells, gh), &cell.share, &keys);
+        root.insert(path(cell, cells, gh), &cell.share, Some(&keys));
+    }
+    for cell in &cells.bare {
+        let mut steps = path(cell, cells, gh);
+        // Its one instant widens no elapsed time above it.
+        if let Some(agent) = steps.last_mut() {
+            agent.spans.clear();
+        }
+        root.insert(steps, &cell.share, None);
     }
     root.finish().0
 }
@@ -276,6 +284,8 @@ struct Node {
     by_model: Split,
     children: Vec<Node>,
     index: HashMap<(NodeKind, String), usize>,
+    /// It holds more than bare cells.
+    worked: bool,
 }
 
 /// A node's $ and agent-hours per key of one split, while the tree is built.
@@ -322,12 +332,14 @@ impl Node {
             by_model: Split::default(),
             children: Vec::new(),
             index: HashMap::new(),
+            worked: false,
         }
     }
 
     /// Adds `share` to this node and to each node along `steps`, under
     /// `keys` in each split, creating the missing ones and widening the rest.
-    fn insert(&mut self, steps: Vec<Step>, share: &Share, keys: &Keys) {
+    /// A bare cell has no `keys`: nothing of it is split.
+    fn insert(&mut self, steps: Vec<Step>, share: &Share, keys: Option<&Keys>) {
         self.add(share, keys);
         let mut node = self;
         for step in steps {
@@ -348,10 +360,13 @@ impl Node {
         }
     }
 
-    fn add(&mut self, s: &Share, keys: &Keys) {
-        self.by_day.add(keys.day, s);
-        self.by_role.add(keys.role, s);
-        self.by_model.add(keys.model, s);
+    fn add(&mut self, s: &Share, keys: Option<&Keys>) {
+        if let Some(keys) = keys {
+            self.worked = true;
+            self.by_day.add(keys.day, s);
+            self.by_role.add(keys.role, s);
+            self.by_model.add(keys.model, s);
+        }
         let m = &mut self.metrics;
         if let Some(c) = s.cost_usd {
             m.cost_usd += c;
@@ -373,7 +388,8 @@ impl Node {
         m.peer_messages += s.peer_messages;
     }
 
-    /// The finished node, its span and whether it is open.
+    /// The finished node, its span and whether it holds the elapsed time of
+    /// those above it open: one with only bare cells has no such time.
     fn finish(self) -> (AuditNode, Option<(i64, i64)>, bool) {
         let Node {
             step,
@@ -382,6 +398,7 @@ impl Node {
             by_role,
             by_model,
             mut children,
+            worked,
             ..
         } = self;
         metrics.by_day = by_day.finish();
@@ -418,7 +435,7 @@ impl Node {
             metrics,
             children: finished.into_iter().map(|f| f.0).collect(),
         };
-        (node, span, open)
+        (node, span, open && worked)
     }
 }
 

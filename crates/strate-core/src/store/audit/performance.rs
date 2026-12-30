@@ -7,10 +7,14 @@
 //!   main-agent active time (all the work charged to it, in the range or
 //!   not), plus the range's spend with no outcome yet.
 //! - Agents: per role and model, each dispatch with a cell in the range
-//!   once, by outcome; main-agent rows per role and model, flagged.
+//!   once, by outcome; main-agent rows per role and model, flagged. A bare
+//!   dispatch ([`Cells::bare`]: its replies have no usable stamp) counts
+//!   too, under its outcome, with no $ or tokens.
 //! - Bottleneck: per local day and repo, your own time in the loop, a
 //!   blocked proxy (a blocked dispatch's last record to its parent's next
-//!   typed prompt or Agent/SendMessage dispatch, on the day it went quiet),
+//!   typed prompt or Agent/SendMessage dispatch, on the day it went quiet;
+//!   a bare one is a report on its cell's day with no time, as nothing says
+//!   when it went quiet),
 //!   and the permission waits the hooks recorded (#52), on the day each
 //!   started, in its agent's charge's repo. A minute of a session is one of
 //!   these waits only ([`TreeWaits`]).
@@ -21,7 +25,8 @@
 //!
 //! A dispatch with no notification is running while its last record is
 //! within 30 minutes of the store's newest record, so a read is the same
-//! whenever it runs.
+//! whenever it runs. A bare one is running until the store knows it
+//! finished ([`FINISHED_SQL`]): its prompt's age says nothing of its reply.
 
 use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
@@ -36,6 +41,7 @@ use serde::Serialize;
 use super::cells::{self, Cell, Cells};
 use super::gh::Gh;
 use super::{AuditFilter, Tokens, role_key};
+use crate::store::model::FINISHED_SQL;
 use crate::store::{Result, account};
 use crate::time::{Cat, USER_TOOLS, local_day, parse_timestamp};
 
@@ -112,9 +118,10 @@ pub struct AgentRow {
     /// Failed or killed.
     pub failed: i64,
     /// Never notified, and quiet for over 30 minutes before the store's
-    /// newest record.
+    /// newest record; or a bare one the store knows has finished.
     pub no_report: i64,
-    /// Never notified, last heard within those 30 minutes: no outcome yet.
+    /// Never notified, last heard within those 30 minutes, or a bare one
+    /// not known to have finished: no outcome yet.
     pub running: i64,
     /// SendMessage calls to these dispatches.
     pub followups: i64,
@@ -239,7 +246,7 @@ pub fn performance(conn: &Connection, filter: &AuditFilter) -> Result<Performanc
         agents: AgentInfo::load_all(conn)?,
         newest: newest_record(conn)?,
     };
-    let dispatches = read.dispatches(&cells, &in_range);
+    let dispatches = read.dispatches(&cells, &in_range)?;
     let agents = read.agent_rows(&in_range, &dispatches);
     Ok(Performance {
         outcome: read.outcome(&cells, &in_range),
@@ -418,6 +425,8 @@ struct Dispatch<'a> {
     status: Status,
     /// Its charge's repo.
     repo: Option<String>,
+    /// The day of a bare dispatch's cell; `None`: it has a cell in the list.
+    bare: Option<String>,
 }
 
 struct Read<'a> {
@@ -516,11 +525,14 @@ impl Read<'_> {
         }
     }
 
-    /// Each subagent with a cell in the range, once, in cell order.
-    fn dispatches(&self, cells: &Cells, in_range: &[&Cell]) -> Vec<Dispatch<'_>> {
+    /// Each subagent with a cell in the range, once, in cell order, then
+    /// those with a bare one ([`Cells::bare`]).
+    fn dispatches(&self, cells: &Cells, in_range: &[&Cell]) -> Result<Vec<Dispatch<'_>>> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for cell in in_range {
+        let bare = cells.bare.iter().filter(|c| self.range.holds(&c.day));
+        let listed = in_range.iter().map(|c| (*c, None));
+        for (cell, bare) in listed.chain(bare.map(|c| (c, Some(c.day.clone())))) {
             let Some(agent_id) = &cell.agent_id else {
                 continue;
             };
@@ -529,19 +541,36 @@ impl Read<'_> {
                 continue;
             }
             let info = self.agents.get(&key);
+            let status = match info {
+                Some(i) if bare.is_none() || i.outcome.is_some() => self.status(i),
+                None if bare.is_none() => Status::NoReport,
+                _ if self.finished(&cell.session_id, agent_id)? => Status::NoReport,
+                _ => Status::Running,
+            };
             out.push(Dispatch {
                 role: info.map(AgentInfo::role).unwrap_or_default().to_string(),
                 model: info
                     .and_then(|i| i.model.clone())
                     .or_else(|| cell.model.clone())
                     .unwrap_or_default(),
-                status: info.map_or(Status::NoReport, |i| self.status(i)),
+                status,
                 repo: cells.row_of(cell).place.repo().map(str::to_string),
                 info,
                 key,
+                bare,
             });
         }
-        out
+        Ok(out)
+    }
+
+    /// Whether the store knows the subagent finished, whatever its outcome.
+    fn finished(&self, session_id: &str, agent_id: &str) -> Result<bool> {
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM agents AS a
+                 WHERE a.session_id = ?1 AND ifnull(a.agent_id, '') = ?2 AND {FINISHED_SQL})"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        stmt.query_row([session_id, agent_id], |r| r.get(0))
     }
 
     fn status(&self, info: &AgentInfo) -> Status {
@@ -629,6 +658,10 @@ impl Read<'_> {
         let mut trees = self.trees(&permissions);
         let permission_waits = self.permission_waits(&mut days, cells, &permissions, &mut trees)?;
         for d in dispatches.iter().filter(|d| d.status == Status::Blocked) {
+            if let Some(day) = &d.bare {
+                day_row(&mut days, day, d.repo.clone()).blocked_reports += 1;
+                continue;
+            }
             let Some((_, last)) = d.info.and_then(|i| i.last.as_ref()) else {
                 continue;
             };
