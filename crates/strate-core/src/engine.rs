@@ -655,8 +655,9 @@ impl Throttle {
 
 /// When to run discovery, which supplies subagent meta and the dispatch
 /// and teammate edges that transcripts alone do not carry: once after the
-/// initial scan, then when a subagent transcript it has not linked yet
-/// gets records, a few tries per transcript, no more often than `after`.
+/// initial scan, then when a subagent transcript it has not linked yet, or
+/// another transcript of that session, gets records, a few tries per
+/// transcript, no more often than `after`.
 struct Discovery {
     after: Duration,
     last: Option<Instant>,
@@ -691,11 +692,33 @@ impl Discovery {
 
     /// A batch for `path` arrived after the initial scan.
     fn saw(&mut self, path: &Path) {
-        let subagent = path
-            .parent()
+        let parent = path.parent();
+        let subagent = parent
             .and_then(Path::file_name)
             .is_some_and(|dir| dir == "subagents");
-        if !subagent || self.linked.contains(path) {
+        // Where the session's subagents are: `<project>/<session>/subagents`.
+        let subagents = match parent {
+            Some(dir) if subagent => dir.to_path_buf(),
+            _ => path.with_extension("").join("subagents"),
+        };
+        let unlinked = subagent && !self.linked.contains(path);
+        if unlinked && !self.tries.contains_key(path) {
+            // A new worker: its dispatcher may have used its tries up on
+            // ones that are never linked.
+            let main = subagents.parent().map(|s| s.with_extension("jsonl"));
+            let linked = &self.linked;
+            self.tries.retain(|seen, _| {
+                let sibling = seen.parent() == Some(&*subagents) && linked.contains(seen);
+                !sibling && Some(seen) != main.as_ref()
+            });
+        }
+        // The line that dispatched a worker can be written after the pass
+        // the worker asked for, so its dispatcher's batches ask too.
+        let waiting = unlinked
+            || self.tries.keys().any(|seen| {
+                seen != path && seen.parent() == Some(&*subagents) && !self.linked.contains(seen)
+            });
+        if !waiting {
             return;
         }
         let tries = self.tries.entry(path.to_path_buf()).or_default();
@@ -2832,7 +2855,8 @@ mod tests {
         discovery.saw(sub);
         assert_eq!(discovery.wait(t0), None, "given up");
 
-        let linked = Path::new("/cfg/projects/p/s1/subagents/agent-a2.jsonl");
+        // In a session with no unlinked worker it could have dispatched.
+        let linked = Path::new("/cfg/projects/p/s2/subagents/agent-a2.jsonl");
         discovery.linked.insert(linked.to_path_buf());
         discovery.saw(linked);
         assert_eq!(discovery.wait(t0), None, "already linked");
@@ -2843,6 +2867,66 @@ mod tests {
             discovery.wait(t0 + Duration::from_millis(500)),
             Some(Duration::from_millis(1500))
         );
+    }
+
+    /// Whether a batch for `path` makes a pass due; takes the request.
+    fn asks_for_a_pass(discovery: &mut Discovery, path: &str) -> bool {
+        discovery.saw(Path::new(path));
+        std::mem::take(&mut discovery.due)
+    }
+
+    #[test]
+    fn a_dispatchers_batch_retries_its_sessions_unlinked_subagents_a_few_times_only() {
+        let mut discovery = Discovery::new(Duration::ZERO);
+        let main = "/cfg/projects/p/s1.jsonl";
+        let worker = "/cfg/projects/p/s1/subagents/agent-a1.jsonl";
+        let sibling = "/cfg/projects/p/s1/subagents/agent-a2.jsonl";
+        discovery.linked.insert(sibling.into());
+        assert!(!asks_for_a_pass(&mut discovery, main), "no worker yet");
+        assert!(asks_for_a_pass(&mut discovery, worker));
+
+        let other = "/cfg/projects/p/s2.jsonl";
+        assert!(!asks_for_a_pass(&mut discovery, other), "another session");
+        for dispatcher in [main, sibling] {
+            for _ in 0..DISCOVERY_TRIES {
+                assert!(asks_for_a_pass(&mut discovery, dispatcher), "{dispatcher}");
+            }
+            assert!(!asks_for_a_pass(&mut discovery, dispatcher), "given up");
+        }
+
+        discovery.linked.insert(worker.into());
+        discovery.tries.remove(Path::new(main));
+        assert!(!asks_for_a_pass(&mut discovery, main), "all linked");
+    }
+
+    /// Some subagents are never linked, so the tries they used up must not
+    /// count against a later one.
+    #[test]
+    fn a_new_subagent_gives_its_dispatchers_their_tries_again() {
+        let mut discovery = Discovery::new(Duration::ZERO);
+        let main = "/cfg/projects/p/s1.jsonl";
+        let sibling = "/cfg/projects/p/s1/subagents/agent-a2.jsonl";
+        discovery.linked.insert(sibling.into());
+        assert!(asks_for_a_pass(
+            &mut discovery,
+            "/cfg/projects/p/s1/subagents/agent-a1.jsonl"
+        ));
+        for dispatcher in [main, sibling] {
+            while asks_for_a_pass(&mut discovery, dispatcher) {}
+        }
+
+        let new = "/cfg/projects/p/s1/subagents/agent-a3.jsonl";
+        assert!(asks_for_a_pass(&mut discovery, new));
+        for dispatcher in [main, sibling] {
+            assert!(asks_for_a_pass(&mut discovery, dispatcher), "{dispatcher}");
+        }
+        // More of a worker already seen renews nothing.
+        for dispatcher in [main, sibling] {
+            while asks_for_a_pass(&mut discovery, dispatcher) {}
+        }
+        while asks_for_a_pass(&mut discovery, new) {}
+        assert!(!asks_for_a_pass(&mut discovery, main));
+        assert!(!asks_for_a_pass(&mut discovery, sibling));
     }
 
     /// 2026-10-03T10:00:00Z in unix ms, when [`s1_batch`]'s records start.
